@@ -233,6 +233,188 @@ inline std::vector<Cell> build_leaves(const SubdivisionPolicy& p, CountFn count,
     return leaves;
 }
 
+/// 親セルから子セルへ多角形・ソース三角形の添字を伝搬させながら葉を列挙する。
+///
+/// `assign_to_cell` / `overlaps_cell` の単調性（子に属する ⟹ 親にも属する）により、
+/// `build_leaves` と**同一の葉集合・同一の順序・同一の割り当て**を $O(\text{leaves} \cdot N)$ を
+/// 避けて得る。
+struct FilteredLeaf {
+    Cell cell;
+    std::vector<std::uint32_t> poly_ids;
+    std::vector<std::pair<std::uint32_t, std::uint32_t>> src_tris;
+};
+
+template <class PolyAabbFn, class PolyOwnerFn, class PolySrcFn, class SrcAabbFn>
+inline std::vector<FilteredLeaf> build_leaves_filtered(
+    const SubdivisionPolicy& p, std::size_t n_polys, PolyAabbFn poly_aabb, PolyOwnerFn poly_owner,
+    PolySrcFn poly_src, const std::vector<std::uint8_t>& nsi,
+    const std::vector<std::size_t>& src_tri_counts, SrcAabbFn src_aabb,
+    bool half_open_presence = false, std::size_t* single_src_splits = nullptr,
+    std::size_t* count_calls = nullptr, std::size_t* count_tests = nullptr) {
+    struct Node {
+        Cell cell;
+        std::vector<std::uint32_t> poly_ids;
+        std::vector<std::pair<std::uint32_t, std::uint32_t>> src_tris;
+    };
+
+    const Cell root_cell{0, 0, 0, 0};
+    const CellBox root_box = box_of(root_cell);
+
+    Node root;
+    root.cell = root_cell;
+    root.poly_ids.reserve(n_polys);
+    for (std::uint32_t i = 0; i < static_cast<std::uint32_t>(n_polys); ++i) {
+        if (assign_to_cell(poly_aabb(i), root_box)) root.poly_ids.push_back(i);
+    }
+    if (!root.poly_ids.empty()) {
+        std::size_t total_tris = 0;
+        for (std::size_t c : src_tri_counts) total_tris += c;
+        root.src_tris.reserve(total_tris);
+        for (std::uint32_t s = 0; s < static_cast<std::uint32_t>(src_tri_counts.size()); ++s) {
+            const std::uint32_t nt = static_cast<std::uint32_t>(src_tri_counts[s]);
+            for (std::uint32_t j = 0; j < nt; ++j) {
+                const Aabb& bb = src_aabb(s, j);
+                const bool hit =
+                    half_open_presence ? assign_to_cell(bb, root_box) : overlaps_cell(bb, root_box);
+                if (hit) root.src_tris.emplace_back(s, j);
+            }
+        }
+    }
+
+    std::vector<FilteredLeaf> leaves;
+    std::vector<Node> stack;
+    stack.push_back(std::move(root));
+
+    while (!stack.empty()) {
+        Node node = std::move(stack.back());
+        stack.pop_back();
+        const Cell c = node.cell;
+
+        bool split = false;
+        if (c.depth < p.max_depth) {
+            if (p.uniform) {
+                split = true;
+            } else {
+                if (count_calls != nullptr) ++*count_calls;
+                if (count_tests != nullptr) *count_tests += node.poly_ids.size();
+                std::size_t na = 0, nb = 0;
+                constexpr std::uint32_t kNoSrc = static_cast<std::uint32_t>(-1);
+                std::uint32_t only_src = kNoSrc;
+                bool single_src = true;
+                for (std::uint32_t pid : node.poly_ids) {
+                    if (poly_owner(pid) == 0) {
+                        ++na;
+                    } else {
+                        ++nb;
+                    }
+                    const std::uint32_t s = poly_src(pid);
+                    if (only_src == kNoSrc) {
+                        only_src = s;
+                    } else if (only_src != s) {
+                        single_src = false;
+                    }
+                }
+                const bool bsp_skipped =
+                    single_src && only_src != kNoSrc && only_src < nsi.size() && nsi[only_src] != 0;
+                const std::size_t n = na + nb;
+                if (na > 0 && nb > 0) {
+                    split = (n > p.leaf_threshold);
+                } else {
+                    split = (n > 0) && !bsp_skipped && (p.single_src_sq != kNoSingleSplit) &&
+                            (n * n > p.single_src_sq);
+                    if (split && single_src_splits != nullptr) ++*single_src_splits;
+                }
+            }
+        }
+
+        if (!split) {
+            leaves.push_back(
+                FilteredLeaf{c, std::move(node.poly_ids), std::move(node.src_tris)});
+            continue;
+        }
+
+        // 1 パスで 8 子へ振り分け（各軸の中点との 6 比較）
+        const CellBox pbox = box_of(c);
+        const std::int64_t mid[3] = {
+            pbox.lo[0] + ((pbox.hi[0] - pbox.lo[0]) >> 1),
+            pbox.lo[1] + ((pbox.hi[1] - pbox.lo[1]) >> 1),
+            pbox.lo[2] + ((pbox.hi[2] - pbox.lo[2]) >> 1),
+        };
+
+        std::array<Node, 8> child;
+        for (int t = 0; t < 8; ++t) {
+            child[t].cell =
+                Cell{c.depth + 1, c.i * 2 + static_cast<std::uint32_t>(t & 1),
+                     c.j * 2 + static_cast<std::uint32_t>((t >> 1) & 1),
+                     c.k * 2 + static_cast<std::uint32_t>((t >> 2) & 1)};
+        }
+
+        for (std::uint32_t pid : node.poly_ids) {
+            const Aabb& bb = poly_aabb(pid);
+#if defined(KRISITE_MUTATION_CLOSED_CELLS)
+            const int x0 = (bb.lo[0] <= mid[0]) ? 0 : 1;
+            const int y0 = (bb.lo[1] <= mid[1]) ? 0 : 1;
+            const int z0 = (bb.lo[2] <= mid[2]) ? 0 : 1;
+#else
+            const int x0 = (bb.lo[0] < mid[0]) ? 0 : 1;
+            const int y0 = (bb.lo[1] < mid[1]) ? 0 : 1;
+            const int z0 = (bb.lo[2] < mid[2]) ? 0 : 1;
+#endif
+            const int x1 = (bb.hi[0] >= mid[0]) ? 1 : 0;
+            const int y1 = (bb.hi[1] >= mid[1]) ? 1 : 0;
+            const int z1 = (bb.hi[2] >= mid[2]) ? 1 : 0;
+            for (int zz = z0; zz <= z1; ++zz)
+                for (int yy = y0; yy <= y1; ++yy)
+                    for (int xx = x0; xx <= x1; ++xx)
+                        child[xx | (yy << 1) | (zz << 2)].poly_ids.push_back(pid);
+        }
+
+        // poly_ids が空の子は soup_boolean で即リターンするため src_tris は不要
+        unsigned active_mask = 0;
+        for (int t = 0; t < 8; ++t) {
+            if (!child[t].poly_ids.empty()) active_mask |= (1u << t);
+        }
+        if (active_mask != 0) {
+            for (const auto& ref : node.src_tris) {
+                const Aabb& bb = src_aabb(ref.first, ref.second);
+                int x0, y0, z0;
+                if (half_open_presence) {
+#if defined(KRISITE_MUTATION_CLOSED_CELLS)
+                    x0 = (bb.lo[0] <= mid[0]) ? 0 : 1;
+                    y0 = (bb.lo[1] <= mid[1]) ? 0 : 1;
+                    z0 = (bb.lo[2] <= mid[2]) ? 0 : 1;
+#else
+                    x0 = (bb.lo[0] < mid[0]) ? 0 : 1;
+                    y0 = (bb.lo[1] < mid[1]) ? 0 : 1;
+                    z0 = (bb.lo[2] < mid[2]) ? 0 : 1;
+#endif
+                } else {
+                    x0 = (bb.lo[0] <= mid[0]) ? 0 : 1;
+                    y0 = (bb.lo[1] <= mid[1]) ? 0 : 1;
+                    z0 = (bb.lo[2] <= mid[2]) ? 0 : 1;
+                }
+                const int x1 = (bb.hi[0] >= mid[0]) ? 1 : 0;
+                const int y1 = (bb.hi[1] >= mid[1]) ? 1 : 0;
+                const int z1 = (bb.hi[2] >= mid[2]) ? 1 : 0;
+                for (int zz = z0; zz <= z1; ++zz)
+                    for (int yy = y0; yy <= y1; ++yy)
+                        for (int xx = x0; xx <= x1; ++xx) {
+                            const int idx = xx | (yy << 1) | (zz << 2);
+                            if (active_mask & (1u << idx)) child[idx].src_tris.push_back(ref);
+                        }
+            }
+        }
+
+        for (int t = 0; t < 8; ++t) {
+            stack.push_back(std::move(child[t]));
+        }
+    }
+
+    std::sort(leaves.begin(), leaves.end(),
+              [](const FilteredLeaf& a, const FilteredLeaf& b) { return a.cell < b.cell; });
+    return leaves;
+}
+
 /// 葉の添字を**最大深度の解像度**に正規化する（`SPEC-phase1.md` §5.4 の局所性）。
 ///
 /// 深さが混ざると添字がそのままでは比べられません。最大深度の格子に写して比べます。
