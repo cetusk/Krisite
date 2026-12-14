@@ -6,9 +6,8 @@
 #ifndef KRISITE_GEOM_PREDICATES_HPP
 #define KRISITE_GEOM_PREDICATES_HPP
 
-#include <cmath>
-
 #include <bit>
+#include <cmath>
 #include <cstddef>
 
 #include "krisite/arith/fixed_int.hpp"
@@ -20,7 +19,8 @@
 
 #if defined(__FAST_MATH__) || defined(_M_FP_FAST) || \
     (defined(__FINITE_MATH_ONLY__) && __FINITE_MATH_ONLY__)
-#error "Krisite requires strict IEEE-754 arithmetic (no -ffast-math / /fp:fast / -ffinite-math-only)."
+#error \
+    "Krisite requires strict IEEE-754 arithmetic (no -ffast-math / /fp:fast / -ffinite-math-only)."
 #endif
 
 namespace krisite::geom {
@@ -384,7 +384,8 @@ inline int side(const PlaneD& pl, const HPointD& v) noexcept {
     KRISITE_CHECK(!arith::is_zero(v.w), "side: HPoint の w == 0（不変条件違反）");
 #if !defined(KRISITE_COUNT_PREDICATES)
     {
-        // 厳密 IEEE-754 binary64 FP フィルタ（不確定または非有限なら下の厳密多倍長へフォールバック）
+        // 厳密 IEEE-754 binary64 FP
+        // フィルタ（不確定または非有限なら下の厳密多倍長へフォールバック）
         const double p0 = detail::to_double_approx(pl.a) * detail::to_double_approx(v.x);
         const double p1 = detail::to_double_approx(pl.b) * detail::to_double_approx(v.y);
         const double p2 = detail::to_double_approx(pl.c) * detail::to_double_approx(v.z);
@@ -540,8 +541,8 @@ inline std::uint64_t proj_mod_add(std::uint64_t a, std::uint64_t b) noexcept {
 inline std::uint64_t proj_mod_mul(std::uint64_t a, std::uint64_t b) noexcept {
 #if defined(__SIZEOF_INT128__)
     const unsigned __int128 prod = static_cast<unsigned __int128>(a) * b;
-    std::uint64_t s = (static_cast<std::uint64_t>(prod) & kProjModP) +
-                      static_cast<std::uint64_t>(prod >> 61);
+    std::uint64_t s =
+        (static_cast<std::uint64_t>(prod) & kProjModP) + static_cast<std::uint64_t>(prod >> 61);
     s = (s & kProjModP) + (s >> 61);
     return (s >= kProjModP) ? (s - kProjModP) : s;
 #else

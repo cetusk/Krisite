@@ -40,7 +40,7 @@ namespace krisite::csg {
 /// 出力メッシュ（構成点 + 三角形）。`boolean.hpp` の `BoolMesh` と同じ形です。
 /// **細分した辺 1 本の由来**（`DESIGN-phase5-vertex-level.md` §9.3）。
 struct EdgeSplitSource {
-    std::uint32_t v = 0, w = 0;            ///< 細分した辺の両端（細分の【前】の番号）
+    std::uint32_t v = 0, w = 0;  ///< 細分した辺の両端（細分の【前】の番号）
     PlaneId p1 = kNoPlane, p2 = kNoPlane;  ///< 辺の載る直線を張る 2 枚
     PlaneId p3 = kNoPlane, p4 = kNoPlane;  ///< v だけ / w だけを通る 1 枚ずつ
     std::int8_t sign = 0;                  ///< $Q = P_3 + \mathrm{sign}\cdot P_4$
@@ -561,7 +561,8 @@ inline SoupMesh to_mesh(const PolySoup& s, const ToMeshOptions& opt = {},
     std::vector<char> pt_hashed(point_key.size());
     const auto construct_work = [&](std::size_t id, unsigned) {
         const auto& k = point_key[id];
-        const geom::HPointD p = geom::intersect3(s.table.at(k[0]), s.table.at(k[1]), s.table.at(k[2]));
+        const geom::HPointD p =
+            geom::intersect3(s.table.at(k[0]), s.table.at(k[1]), s.table.at(k[2]));
         KRISITE_CHECK(!arith::is_zero(p.w), "to_mesh: 構成点の w == 0（退化交点）");
         points[id] = p;
         approx[id] = geom::detail::make_approx_pt(p);
@@ -586,7 +587,8 @@ inline SoupMesh to_mesh(const PolySoup& s, const ToMeshOptions& opt = {},
     const std::size_t n_pts = points.size();
     std::size_t n_shards = 1;
     if (nthreads > 1 && n_pts >= 2048) {
-        while (n_shards < 256 && n_shards * 2 <= static_cast<std::size_t>(nthreads) * 2) n_shards <<= 1;
+        while (n_shards < 256 && n_shards * 2 <= static_cast<std::size_t>(nthreads) * 2)
+            n_shards <<= 1;
     }
     const std::size_t shard_mask = n_shards - 1;
     std::vector<std::vector<std::uint32_t>> shard_ids(n_shards);
@@ -653,7 +655,8 @@ inline SoupMesh to_mesh(const PolySoup& s, const ToMeshOptions& opt = {},
 
     std::vector<std::uint32_t> shard_base(n_shards + 1, 0);
     for (std::size_t sidx = 0; sidx < n_shards; ++sidx) {
-        shard_base[sidx + 1] = shard_base[sidx] + static_cast<std::uint32_t>(shard_groups[sidx].size());
+        shard_base[sidx + 1] =
+            shard_base[sidx] + static_cast<std::uint32_t>(shard_groups[sidx].size());
     }
     std::vector<MergeGroup> groups;
     groups.reserve(shard_base[n_shards] + unhashed_ids.size());

@@ -329,8 +329,7 @@ inline std::vector<FilteredLeaf> build_leaves_filtered(
         }
 
         if (!split) {
-            leaves.push_back(
-                FilteredLeaf{c, std::move(node.poly_ids), std::move(node.src_tris)});
+            leaves.push_back(FilteredLeaf{c, std::move(node.poly_ids), std::move(node.src_tris)});
             continue;
         }
 
@@ -344,10 +343,9 @@ inline std::vector<FilteredLeaf> build_leaves_filtered(
 
         std::array<Node, 8> child;
         for (int t = 0; t < 8; ++t) {
-            child[t].cell =
-                Cell{c.depth + 1, c.i * 2 + static_cast<std::uint32_t>(t & 1),
-                     c.j * 2 + static_cast<std::uint32_t>((t >> 1) & 1),
-                     c.k * 2 + static_cast<std::uint32_t>((t >> 2) & 1)};
+            child[t].cell = Cell{c.depth + 1, c.i * 2 + static_cast<std::uint32_t>(t & 1),
+                                 c.j * 2 + static_cast<std::uint32_t>((t >> 1) & 1),
+                                 c.k * 2 + static_cast<std::uint32_t>((t >> 2) & 1)};
         }
 
         for (std::uint32_t pid : node.poly_ids) {

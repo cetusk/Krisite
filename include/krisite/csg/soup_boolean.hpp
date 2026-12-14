@@ -27,9 +27,9 @@
 #include <array>
 #include <chrono>
 #include <map>
-#include <unordered_map>
 #include <mutex>
 #include <tuple>
+#include <unordered_map>
 #include <vector>
 #if defined(KRISITE_DEBUG_SOUP)
 #include <cstdio>
@@ -486,8 +486,7 @@ inline PolySoup boolean(const PolySoup& X, const PolySoup& Y, BoolOp op, const B
         policy, polys.size(),
         [&](std::uint32_t idx) -> const octree::Aabb& { return polys[idx].aabb; },
         [&](std::uint32_t idx) -> int { return polys[idx].frag.owner; },
-        [&](std::uint32_t idx) -> std::uint32_t { return polys[idx].src; },
-        out.nsi, src_tri_counts,
+        [&](std::uint32_t idx) -> std::uint32_t { return polys[idx].src; }, out.nsi, src_tri_counts,
         [&](std::uint32_t s, std::uint32_t j) -> const octree::Aabb& { return src_aabb[s][j]; },
         kHalfOpenPresence, &st.single_src_splits, &st.leaves_count_calls, &st.leaves_count_tests);
     st.ms_leaves_count =
@@ -889,10 +888,10 @@ inline PolySoup boolean(const PolySoup& X, const PolySoup& Y, BoolOp op, const B
             if (opt.leaf_cull_out != nullptr) (*opt.leaf_cull_out)[li] = sp_ref.size();
         }
         // max_planes_per_cell は診断フック（leaf_cull_out）の有無に依らず一定の意味論を保つ
-        st.max_planes_per_cell = std::max(
-            st.max_planes_per_cell,
-            opt.local_bsp ? cell_tri_groups.size()
-                          : (opt.cull_planes ? culled.size() : all_split.size()));
+        st.max_planes_per_cell =
+            std::max(st.max_planes_per_cell,
+                     opt.local_bsp ? cell_tri_groups.size()
+                                   : (opt.cull_planes ? culled.size() : all_split.size()));
         const std::vector<PlaneId>& split_planes = opt.cull_planes ? culled : all_split;
 
         // ---- 局所 BSP の切断集合（`SPEC-phase3.md` §5.4）★ ----------------------
@@ -963,7 +962,8 @@ inline PolySoup boolean(const PolySoup& X, const PolySoup& Y, BoolOp op, const B
             for (std::size_t ci = 0; ci < cps.size(); ++ci) {
                 const CellPlane& cp = cps[ci];
                 if (cp.id == frag.support) continue;
-#if !defined(KRISITE_FRAGMENT_CUTBITS) && !defined(KRISITE_EXPERIMENT_REGION_HIST) &&     !defined(KRISITE_COUNT_PREDICATES)
+#if !defined(KRISITE_FRAGMENT_CUTBITS) && !defined(KRISITE_EXPERIMENT_REGION_HIST) && \
+    !defined(KRISITE_COUNT_PREDICATES)
                 if (cps.size() == 6) {
                     const int ax = static_cast<int>(ci >> 1);
                     if ((ci & 1u) == 0u) {
@@ -1359,7 +1359,8 @@ inline PolySoup boolean(const PolySoup& X, const PolySoup& Y, BoolOp op, const B
                     }
                 } else {
                     std::uint32_t found = 0xFFFFFFFFu;
-                    for (std::uint32_t u = 0; u < static_cast<std::uint32_t>(uniq_reps.size()); ++u) {
+                    for (std::uint32_t u = 0; u < static_cast<std::uint32_t>(uniq_reps.size());
+                         ++u) {
                         if (geom::h_equal(lp[uniq_reps[u]], lp[i])) {
                             found = u;
                             break;
@@ -1383,8 +1384,8 @@ inline PolySoup boolean(const PolySoup& X, const PolySoup& Y, BoolOp op, const B
                 uapprox[u] = geom::detail::make_approx_pt(lp[uniq_reps[u]]);
             }
             std::sort(uord.begin(), uord.end(), [&](std::uint32_t a, std::uint32_t b) {
-                return geom::detail::approx_lex_less(lp[uniq_reps[a]], uapprox[a],
-                                                     lp[uniq_reps[b]], uapprox[b]);
+                return geom::detail::approx_lex_less(lp[uniq_reps[a]], uapprox[a], lp[uniq_reps[b]],
+                                                     uapprox[b]);
             });
             std::vector<std::uint32_t> u_to_cid(uniq_reps.size());
             const octree::CellBox bx = octree::box_of(leaves[li]);

@@ -62,8 +62,8 @@ struct SplitStats {
     /// **radial sort が組を作れた辺**（`unresolved` に数えません）
     std::size_t radial_resolved = 0;
     /// radial sort でも決まらなかった辺の内訳
-    std::size_t radial_all_coplanar = 0;     ///< 全部の平面が平行（方向が作れない）
-    std::size_t radial_same_angle = 0;       ///< 同じ角度の半平面が 2 枚以上
+    std::size_t radial_all_coplanar = 0;  ///< 全部の平面が平行（方向が作れない）
+    std::size_t radial_same_angle = 0;    ///< 同じ角度の半平面が 2 枚以上
     std::size_t radial_not_alternating = 0;  ///< 向きが交互になっていない
 
     // ---- 診断から立てた予測 ----
@@ -128,7 +128,7 @@ struct SplitStats {
         std::size_t inc_a = 0, inc_b = 0;        ///< 分裂前に接する三角形の数
         std::size_t excess_a = 0, excess_b = 0;  ///< 接する過剰辺（次数 ≥3）の本数
         std::size_t fans2_a = 0, fans2_b = 0;    ///< **次数 2 の辺だけ**で数えた扇
-        std::size_t fans_a = 0, fans_b = 0;      ///< **組も入れて**数えた扇（実際の値）
+        std::size_t fans_a = 0, fans_b = 0;  ///< **組も入れて**数えた扇（実際の値）
         /// **radial sort が作った組**（次数 4 なら 2 組 × 2 枚）。
         /// **三角形の番号は分裂の前後で変わりません**（`split_contacts` は添字を
         /// 書き換えるだけ）。呼び出し側で分裂前のメッシュと突き合わせられます
@@ -365,7 +365,7 @@ inline bool radial_pair(const TriList& tris, const RadialGeom& g, VertexId u, Ve
 
 /// **分裂の前後の位相のうち、検算に要るものだけ**（`split_topology` の戻り値）。
 struct SplitTopo {
-    bool edge_manifold = true;    ///< 出力のすべての無向辺がちょうど 2 面に接する
+    bool edge_manifold = true;  ///< 出力のすべての無向辺がちょうど 2 面に接する
     bool vertex_manifold = true;  ///< 出力のすべての頂点まわりが単一の扇
     std::size_t v_before = 0;     ///< 分裂の前に参照されている頂点数
     std::size_t v_after = 0;      ///< 分裂の後に参照されている頂点数
@@ -741,7 +741,8 @@ inline std::vector<Tri> split_contacts(
             // ここに到達しています。**Phase 2 では「到達するか分からない」配置でした。**
             ++st.radial_attempted;
             std::vector<std::vector<std::size_t>> groups;
-            if (detail::radial_pair(tris, *geom, kv.first.first, kv.first.second, std::vector<std::size_t>(kv.second.begin(), kv.second.end()),
+            if (detail::radial_pair(tris, *geom, kv.first.first, kv.first.second,
+                                    std::vector<std::size_t>(kv.second.begin(), kv.second.end()),
                                     &groups, &st)) {
                 edge_groups[kv.first] = std::move(groups);
                 continue;
