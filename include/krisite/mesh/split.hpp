@@ -628,9 +628,16 @@ inline std::vector<Tri> split_contacts(
         TriSpan second;
     };
     struct FlatEdgeMap {
+        FlatEdgeMap() = default;
+        FlatEdgeMap(const FlatEdgeMap&) = delete;
+        FlatEdgeMap& operator=(const FlatEdgeMap&) = delete;
+        FlatEdgeMap(FlatEdgeMap&&) = delete;
+        FlatEdgeMap& operator=(FlatEdgeMap&&) = delete;
         std::vector<std::size_t> tri_data;
         std::vector<FlatEdgeEntry> entries;
         void build(const std::vector<Tri>& ts) {
+            entries.clear();
+            tri_data.clear();
             struct RawE {
                 VertexId a, b;
                 std::size_t tri;

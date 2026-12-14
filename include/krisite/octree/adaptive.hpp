@@ -241,6 +241,7 @@ inline std::vector<Cell> build_leaves(const SubdivisionPolicy& p, CountFn count,
 struct FilteredLeaf {
     Cell cell;
     std::vector<std::uint32_t> poly_ids;
+    /// `poly_ids` が非空の葉のみ格納される（空の葉は呼び出し側で即リターンするため省略）。
     std::vector<std::pair<std::uint32_t, std::uint32_t>> src_tris;
 };
 

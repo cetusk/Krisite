@@ -27,6 +27,7 @@
 #include <array>
 #include <chrono>
 #include <map>
+#include <unordered_map>
 #include <mutex>
 #include <tuple>
 #include <vector>
@@ -886,10 +887,12 @@ inline PolySoup boolean(const PolySoup& X, const PolySoup& Y, BoolOp op, const B
             st.split_plane_slots += all_split.size();
             st.split_planes_used += sp_ref.size();
             if (opt.leaf_cull_out != nullptr) (*opt.leaf_cull_out)[li] = sp_ref.size();
-            st.max_planes_per_cell = std::max(st.max_planes_per_cell, sp_ref.size());
-        } else {
-            st.max_planes_per_cell = std::max(st.max_planes_per_cell, cell_tri_groups.size());
         }
+        // max_planes_per_cell は診断フック（leaf_cull_out）の有無に依らず一定の意味論を保つ
+        st.max_planes_per_cell = std::max(
+            st.max_planes_per_cell,
+            opt.local_bsp ? cell_tri_groups.size()
+                          : (opt.cull_planes ? culled.size() : all_split.size()));
         const std::vector<PlaneId>& split_planes = opt.cull_planes ? culled : all_split;
 
         // ---- 局所 BSP の切断集合（`SPEC-phase3.md` §5.4）★ ----------------------

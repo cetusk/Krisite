@@ -562,6 +562,7 @@ inline SoupMesh to_mesh(const PolySoup& s, const ToMeshOptions& opt = {},
     const auto construct_work = [&](std::size_t id, unsigned) {
         const auto& k = point_key[id];
         const geom::HPointD p = geom::intersect3(s.table.at(k[0]), s.table.at(k[1]), s.table.at(k[2]));
+        KRISITE_CHECK(!arith::is_zero(p.w), "to_mesh: 構成点の w == 0（退化交点）");
         points[id] = p;
         approx[id] = geom::detail::make_approx_pt(p);
         std::uint64_t h = 0;
@@ -585,7 +586,7 @@ inline SoupMesh to_mesh(const PolySoup& s, const ToMeshOptions& opt = {},
     const std::size_t n_pts = points.size();
     std::size_t n_shards = 1;
     if (nthreads > 1 && n_pts >= 2048) {
-        while (n_shards * 2 <= static_cast<std::size_t>(nthreads) * 2) n_shards <<= 1;
+        while (n_shards < 256 && n_shards * 2 <= static_cast<std::size_t>(nthreads) * 2) n_shards <<= 1;
     }
     const std::size_t shard_mask = n_shards - 1;
     std::vector<std::vector<std::uint32_t>> shard_ids(n_shards);

@@ -18,8 +18,9 @@
 #include "krisite/geom/point.hpp"
 #include "krisite/geom/widths.hpp"
 
-#if defined(__FAST_MATH__)
-#error "Krisite requires strict IEEE-754 arithmetic for provable FP predicate filters; do not compile with -ffast-math."
+#if defined(__FAST_MATH__) || defined(_M_FP_FAST) || \
+    (defined(__FINITE_MATH_ONLY__) && __FINITE_MATH_ONLY__)
+#error "Krisite requires strict IEEE-754 arithmetic (no -ffast-math / /fp:fast / -ffinite-math-only)."
 #endif
 
 namespace krisite::geom {
@@ -183,7 +184,7 @@ namespace detail {
 /// 相対誤差は $|\hat{v} - v| \le (N + 1) \cdot 2^{-53} |\hat{v}|$ で上界される。
 template <std::size_t N>
 inline double to_double_approx(const arith::fixed_int<N>& v) noexcept {
-    static_assert(N >= 1, "to_double_approx: N >= 1");
+    static_assert(N >= 1 && N <= 15, "to_double_approx: 1 <= N <= 15 (no binary64 overflow)");
     if constexpr (N == 1) {
         return static_cast<double>(static_cast<std::int64_t>(v.limb[0]));
     } else {
@@ -473,7 +474,7 @@ inline int cmp_axis_int(const HPointD& h, std::int64_t c, Axis ax) noexcept {
         const double diff = dx - cw;
         const double mag = std::fabs(dx) + std::fabs(cw);
         if (std::isfinite(mag) && std::fabs(diff) > detail::kFpFilterEps * mag) {
-            const int sw = (dw > 0.0) ? 1 : -1;
+            const int sw = (dw >= 0.0) ? 1 : -1;
             return (diff > 0.0) ? sw : -sw;
         }
     }
@@ -632,6 +633,8 @@ struct ApproxPt {
 };
 
 inline ApproxPt make_approx_pt(const HPointD& p) noexcept {
+    static_assert(limbs::kHomoW <= 8 && limbs::kHomoXyz <= 8,
+                  "make_approx_pt: limb width must avoid binary64 overflow/subnormal");
     const double dw = to_double_approx(p.w);
     const double inv_w = 1.0 / dw;
     const double ax = to_double_approx(p.x) * inv_w;
