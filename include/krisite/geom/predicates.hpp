@@ -6,6 +6,8 @@
 #ifndef KRISITE_GEOM_PREDICATES_HPP
 #define KRISITE_GEOM_PREDICATES_HPP
 
+#include <cmath>
+
 #include <bit>
 #include <cstddef>
 
@@ -15,6 +17,10 @@
 #include "krisite/geom/plane.hpp"
 #include "krisite/geom/point.hpp"
 #include "krisite/geom/widths.hpp"
+
+#if defined(__FAST_MATH__)
+#error "Krisite requires strict IEEE-754 arithmetic for provable FP predicate filters; do not compile with -ffast-math."
+#endif
 
 namespace krisite::geom {
 
@@ -167,6 +173,58 @@ inline int side(const PlaneD& pl, const IPoint& p) noexcept {
 ///
 /// ビット幅: N・V が 9b+19、d*w が 9b+17、総和 9b+20 → §3.1 / widths.hpp bits::kSide
 /// side() の被符号値 N・V + d*w（SPEC §8.4 のビット幅実測で使う）。
+namespace detail {
+
+/// 厳密 IEEE-754 binary64 近似変換（相殺なし・全符号付き値および最小値で安全）。
+///
+/// 負数は 2 の補数から非負の絶対値リム列へ直してから上位リムから積算するため、
+/// すべての加算項が同符号となり桁落ちが発生しない。
+/// $N \le 6$ では $64 N \le 384 \ll 1023$ のため overflow/underflow せず、
+/// 相対誤差は $|\hat{v} - v| \le (N + 1) \cdot 2^{-53} |\hat{v}|$ で上界される。
+template <std::size_t N>
+inline double to_double_approx(const arith::fixed_int<N>& v) noexcept {
+    static_assert(N >= 1, "to_double_approx: N >= 1");
+    if constexpr (N == 1) {
+        return static_cast<double>(static_cast<std::int64_t>(v.limb[0]));
+    } else {
+        const std::uint64_t sign_ext =
+            static_cast<std::uint64_t>(static_cast<std::int64_t>(v.limb[0]) >> 63);
+        bool fits_i64 = true;
+        for (std::size_t i = 1; i < N; ++i) {
+            if (v.limb[i] != sign_ext) {
+                fits_i64 = false;
+                break;
+            }
+        }
+        if (fits_i64) {
+            return static_cast<double>(static_cast<std::int64_t>(v.limb[0]));
+        }
+        const bool neg = arith::is_negative(v);
+        std::uint64_t mag[N];
+        if (!neg) {
+            for (std::size_t i = 0; i < N; ++i) mag[i] = v.limb[i];
+        } else {
+            std::uint64_t carry = 1;
+            for (std::size_t i = 0; i < N; ++i) {
+                const std::uint64_t inv = ~v.limb[i];
+                mag[i] = inv + carry;
+                carry = (mag[i] < inv) ? 1u : 0u;
+            }
+        }
+        constexpr double kTwo64 = 18446744073709551616.0;  // 2^64（2 進浮動小数で厳密）
+        double acc = static_cast<double>(mag[N - 1]);
+        for (std::size_t i = N - 1; i-- > 0;) {
+            acc = acc * kTwo64 + static_cast<double>(mag[i]);
+        }
+        return neg ? -acc : acc;
+    }
+}
+
+/// binary64 FP フィルタの保守的誤差係数（32 * 2^-53; 証明済み最悪上界 13u の 2.4 倍以上）。
+inline constexpr double kFpFilterEps = 32.0 * 1.1102230246251565e-16;
+
+}  // namespace detail
+
 inline arith::fixed_int<limbs::kSide> side_value(const PlaneD& pl, const HPointD& v) noexcept {
     using namespace arith;
     constexpr std::size_t LS = limbs::kSide;
@@ -323,6 +381,22 @@ inline void record_side_dispatch(const PlaneD& pl, const HPointD& v) noexcept {
 inline int side(const PlaneD& pl, const HPointD& v) noexcept {
     KRISITE_COUNT(side_calls);
     KRISITE_CHECK(!arith::is_zero(v.w), "side: HPoint の w == 0（不変条件違反）");
+#if !defined(KRISITE_COUNT_PREDICATES)
+    {
+        // 厳密 IEEE-754 binary64 FP フィルタ（不確定または非有限なら下の厳密多倍長へフォールバック）
+        const double p0 = detail::to_double_approx(pl.a) * detail::to_double_approx(v.x);
+        const double p1 = detail::to_double_approx(pl.b) * detail::to_double_approx(v.y);
+        const double p2 = detail::to_double_approx(pl.c) * detail::to_double_approx(v.z);
+        const double dw = detail::to_double_approx(v.w);
+        const double p3 = detail::to_double_approx(pl.d) * dw;
+        const double sum = (p0 + p1) + (p2 + p3);
+        const double mag = (std::fabs(p0) + std::fabs(p1)) + (std::fabs(p2) + std::fabs(p3));
+        if (std::isfinite(mag) && std::fabs(sum) > detail::kFpFilterEps * mag) {
+            const int sw = (dw > 0.0) ? 1 : -1;
+            return (sum > 0.0) ? sw : -sw;
+        }
+    }
+#endif
     const auto val = side_value(pl, v);
 #if defined(KRISITE_COUNT_PREDICATES)
     detail::record_side_width(val);
@@ -392,6 +466,17 @@ inline arith::fixed_int<limbs::kAxisIntCmp> cmp_axis_int_value(const HPointD& h,
 
 /// 同上の符号。**`w` の符号を掛けます**（構成点の `w` は負になり得ます）。
 inline int cmp_axis_int(const HPointD& h, std::int64_t c, Axis ax) noexcept {
+    {
+        const double dx = detail::to_double_approx(detail::component(h, ax));
+        const double dw = detail::to_double_approx(h.w);
+        const double cw = static_cast<double>(c) * dw;
+        const double diff = dx - cw;
+        const double mag = std::fabs(dx) + std::fabs(cw);
+        if (std::isfinite(mag) && std::fabs(diff) > detail::kFpFilterEps * mag) {
+            const int sw = (dw > 0.0) ? 1 : -1;
+            return (diff > 0.0) ? sw : -sw;
+        }
+    }
     const int s = arith::sign(cmp_axis_int_value(h, c, ax));
     return (arith::sign(h.w) >= 0) ? s : -s;
 }
@@ -424,6 +509,17 @@ inline int cmp_h(const HPointD& h1, const HPointD& h2, Axis ax) noexcept {
     if (cmp(h1.w, h2.w) == 0) {
         // (x1 - x2) / w1 の符号
         return cmp(x1, x2) * sw1;
+    }
+
+    {
+        // 厳密 IEEE-754 binary64 FP フィルタ（w2*x1 - w1*x2 の符号。不確定なら多倍長へ）
+        const double p1 = detail::to_double_approx(h2.w) * detail::to_double_approx(x1);
+        const double p2 = detail::to_double_approx(h1.w) * detail::to_double_approx(x2);
+        const double diff = p1 - p2;
+        const double mag = std::fabs(p1) + std::fabs(p2);
+        if (std::isfinite(mag) && std::fabs(diff) > detail::kFpFilterEps * mag) {
+            return (diff > 0.0) ? (sw1 * sw2) : -(sw1 * sw2);
+        }
     }
 
     // 一般形。ビット幅は 13b+27 → widths.hpp bits::kCmpH（§3.1 の表には無い量）

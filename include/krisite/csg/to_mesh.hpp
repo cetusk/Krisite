@@ -496,10 +496,53 @@ inline SoupMesh to_mesh(const PolySoup& s, const ToMeshOptions& opt = {},
     //
     // 第1段: 平面3つ組をキーに引く。第2段: 値が厳密に等しい点を併合する。
     // **4 平面以上が 1 点で交わると 3つ組が違っても同じ点になる**ので、第2段が要ります。
-    std::map<std::array<PlaneId, 3>, std::uint32_t> by_key;
-    std::vector<geom::HPointD> points;
+    struct TripleSlot {
+        std::array<PlaneId, 3> key{kNoPlane, kNoPlane, kNoPlane};
+        std::uint32_t id = 0xFFFFFFFFu;
+    };
+    auto hash_triple = [](const std::array<PlaneId, 3>& k) noexcept -> std::size_t {
+        std::uint64_t x = static_cast<std::uint64_t>(k[0]) * 0x9e3779b97f4a7c15ULL;
+        x ^= static_cast<std::uint64_t>(k[1]) * 0xbf58476d1ce4e5b9ULL;
+        x ^= static_cast<std::uint64_t>(k[2]) * 0x94d049bb133111ebULL;
+        x ^= x >> 30;
+        x *= 0xbf58476d1ce4e5b9ULL;
+        return static_cast<std::size_t>(x ^ (x >> 27));
+    };
+    std::size_t init_cap = 64;
+    const std::size_t est = s.polys.size() * 4;
+    while (init_cap < est) init_cap <<= 1;
+    std::vector<TripleSlot> key_table(init_cap);
     std::vector<std::array<PlaneId, 3>> point_key;
+    point_key.reserve(s.polys.size() * 2);
     std::vector<std::vector<std::uint32_t>> raw(s.polys.size());
+
+    auto intern_key = [&](const std::array<PlaneId, 3>& k) -> std::uint32_t {
+        if ((point_key.size() + 1) * 10 >= key_table.size() * 7) {
+            std::vector<TripleSlot> nt(key_table.size() * 2);
+            const std::size_t nmask = nt.size() - 1;
+            for (const TripleSlot& sl : key_table) {
+                if (sl.id == 0xFFFFFFFFu) continue;
+                std::size_t idx = hash_triple(sl.key) & nmask;
+                while (nt[idx].id != 0xFFFFFFFFu) idx = (idx + 1) & nmask;
+                nt[idx] = sl;
+            }
+            key_table.swap(nt);
+        }
+        const std::size_t mask = key_table.size() - 1;
+        std::size_t idx = hash_triple(k) & mask;
+        while (true) {
+            TripleSlot& sl = key_table[idx];
+            if (sl.id == 0xFFFFFFFFu) {
+                const auto id = static_cast<std::uint32_t>(point_key.size());
+                point_key.push_back(k);
+                sl.key = k;
+                sl.id = id;
+                return id;
+            }
+            if (sl.key == k) return sl.id;
+            idx = (idx + 1) & mask;
+        }
+    };
 
     for (std::size_t pi = 0; pi < s.polys.size(); ++pi) {
         const Fragment& f = s.polys[pi].frag;
@@ -508,26 +551,49 @@ inline SoupMesh to_mesh(const PolySoup& s, const ToMeshOptions& opt = {},
         for (std::size_t i = 0; i < n; ++i) {
             std::array<PlaneId, 3> k{f.support, f.edge[(i + n - 1) % n], f.edge[i]};
             std::sort(k.begin(), k.end());
-            auto it = by_key.find(k);
-            if (it == by_key.end()) {
-                const auto id = static_cast<std::uint32_t>(points.size());
-                points.push_back(fragment_vertex(s.table, f, i));
-                // **3 つ組を控えます**（`IMPL-phase5.md` §50）。
-                // 頂点の同一性の第 1 段の鍵で、**異常な辺の端点を調べるのに要ります**
-                point_key.push_back(k);
-                it = by_key.emplace(k, id).first;
-            }
-            raw[pi].push_back(it->second);
+            raw[pi].push_back(intern_key(k));
         }
+    }
+
+    std::vector<geom::HPointD> points(point_key.size());
+    const auto construct_work = [&](std::size_t id, unsigned) {
+        const auto& k = point_key[id];
+        points[id] = geom::intersect3(s.table.at(k[0]), s.table.at(k[1]), s.table.at(k[2]));
+    };
+    if (nthreads > 1 && point_key.size() >= 256) {
+        pool.run(point_key.size(), construct_work);
+    } else {
+        for (std::size_t id = 0; id < point_key.size(); ++id) construct_work(id, 0u);
     }
     st.constructed_points = points.size();
     st.ms_construct = lap(t_stage);
 
     std::vector<std::uint32_t> order(points.size());
     for (std::uint32_t i = 0; i < order.size(); ++i) order[i] = i;
-    std::sort(order.begin(), order.end(), [&](std::uint32_t a, std::uint32_t b) {
+    const auto cmp_pts = [&](std::uint32_t a, std::uint32_t b) {
         return geom::lex_less(points[a], points[b]);
-    });
+    };
+    if (nthreads > 1 && order.size() >= 2048) {
+        const std::size_t chunks = std::min<std::size_t>(nthreads, order.size() / 512);
+        std::vector<std::size_t> cuts(chunks + 1);
+        for (std::size_t c = 0; c <= chunks; ++c) cuts[c] = (order.size() * c) / chunks;
+        pool.run(chunks, [&](std::size_t c, unsigned) {
+            std::sort(order.begin() + static_cast<std::ptrdiff_t>(cuts[c]),
+                      order.begin() + static_cast<std::ptrdiff_t>(cuts[c + 1]), cmp_pts);
+        });
+        for (std::size_t step = 1; step < chunks; step <<= 1) {
+            for (std::size_t c = 0; c + step < chunks; c += step * 2) {
+                const std::size_t lo = cuts[c];
+                const std::size_t mid = cuts[c + step];
+                const std::size_t hi = cuts[std::min(c + step * 2, chunks)];
+                std::inplace_merge(order.begin() + static_cast<std::ptrdiff_t>(lo),
+                                   order.begin() + static_cast<std::ptrdiff_t>(mid),
+                                   order.begin() + static_cast<std::ptrdiff_t>(hi), cmp_pts);
+            }
+        }
+    } else {
+        std::sort(order.begin(), order.end(), cmp_pts);
+    }
     std::vector<std::uint32_t> remap(points.size());
     for (std::size_t i = 0; i < order.size();) {
         std::size_t j = i;

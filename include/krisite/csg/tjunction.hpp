@@ -306,46 +306,71 @@ public:
         }
 
         // ---- 2. 頂点を葉に配る。**閉じた箱**なので、面に載る頂点は複数の葉に入る ----
-        std::vector<std::vector<std::uint32_t>> bucket(leaf_id.size());
-        for (std::uint32_t v = 0; v < verts.size(); ++v) {
+        struct VertLeaves {
+            std::uint32_t ids[8];
+            std::uint8_t n = 0;
+            std::uint32_t tests = 0;
+        };
+        std::vector<VertLeaves> v_leaves(verts.size());
+        const auto locate_work = [&](std::size_t v_idx, unsigned) {
+            const std::uint32_t v = static_cast<std::uint32_t>(v_idx);
+            VertLeaves& vl = v_leaves[v];
             std::uint32_t lo3[3], hi3[3];
+            std::uint32_t tcnt = 0;
             for (int ax = 0; ax < 3; ++ax) {
                 const geom::Axis A = (ax == 0)   ? geom::Axis::X
                                      : (ax == 1) ? geom::Axis::Y
                                                  : geom::Axis::Z;
-                // 最大深度の格子で、cell_bound(dmax, m) <= v となる最大の m
                 std::uint32_t lo = 0, hi = 1u << dmax;
                 while (lo < hi) {
                     const std::uint32_t mid = lo + (hi - lo + 1) / 2;
-                    if (locate_tests != nullptr) ++*locate_tests;
-                    if (geom::side(geom::plane_axis_aligned(A, octree::cell_bound(dmax, mid)),
-                                   verts[v]) >= 0) {
+                    ++tcnt;
+                    if (geom::cmp_axis_int(verts[v], octree::cell_bound(dmax, mid), A) >= 0) {
                         lo = mid;
                     } else {
                         hi = mid - 1;
                     }
                 }
                 const std::uint32_t m = (lo >= (1u << dmax)) ? (1u << dmax) - 1 : lo;
-                if (locate_tests != nullptr) ++*locate_tests;
+                ++tcnt;
                 const bool on_line =
-                    geom::side(geom::plane_axis_aligned(A, octree::cell_bound(dmax, m)),
-                               verts[v]) == 0;
+                    geom::cmp_axis_int(verts[v], octree::cell_bound(dmax, m), A) == 0;
                 lo3[ax] = (on_line && m > 0) ? m - 1 : m;
                 hi3[ax] = m;
             }
+            vl.tests = tcnt;
             for (std::uint32_t i = lo3[0]; i <= hi3[0]; ++i)
                 for (std::uint32_t j = lo3[1]; j <= hi3[1]; ++j)
                     for (std::uint32_t k = lo3[2]; k <= hi3[2]; ++k) {
-                        // 最大深度のセルから、それを含む葉へ上る（葉は空間を分割する）
                         for (unsigned d = 0; d <= dmax; ++d) {
                             const unsigned sh = dmax - d;
                             auto it = leaf_id.find(leaf_key(d, i >> sh, j >> sh, k >> sh));
                             if (it == leaf_id.end()) continue;
-                            std::vector<std::uint32_t>& b = bucket[it->second];
-                            if (b.empty() || b.back() != v) b.push_back(v);
+                            const std::uint32_t lid = it->second;
+                            bool dup = false;
+                            for (std::uint8_t u = 0; u < vl.n; ++u) {
+                                if (vl.ids[u] == lid) {
+                                    dup = true;
+                                    break;
+                                }
+                            }
+                            if (!dup) vl.ids[vl.n++] = lid;
                             break;
                         }
                     }
+        };
+        if (pool != nullptr) {
+            pool->run(verts.size(), locate_work);
+        } else {
+            for (std::size_t v = 0; v < verts.size(); ++v) locate_work(v, 0u);
+        }
+        std::vector<std::vector<std::uint32_t>> bucket(leaf_id.size());
+        for (std::uint32_t v = 0; v < static_cast<std::uint32_t>(verts.size()); ++v) {
+            const VertLeaves& vl = v_leaves[v];
+            if (locate_tests != nullptr) *locate_tests += vl.tests;
+            for (std::uint8_t u = 0; u < vl.n; ++u) {
+                bucket[vl.ids[u]].push_back(v);
+            }
         }
 
         // ---- 3. (葉, 支持平面) の組ごとに、載っている頂点を集める ----
