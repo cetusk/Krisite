@@ -7,6 +7,7 @@
 #define KRISITE_GEOM_PREDICATES_HPP
 
 #include <bit>
+#include <cmath>
 #include <cstddef>
 
 #include "krisite/arith/fixed_int.hpp"
@@ -15,6 +16,12 @@
 #include "krisite/geom/plane.hpp"
 #include "krisite/geom/point.hpp"
 #include "krisite/geom/widths.hpp"
+
+#if defined(__FAST_MATH__) || defined(_M_FP_FAST) || \
+    (defined(__FINITE_MATH_ONLY__) && __FINITE_MATH_ONLY__)
+#error \
+    "Krisite requires strict IEEE-754 arithmetic (no -ffast-math / /fp:fast / -ffinite-math-only)."
+#endif
 
 namespace krisite::geom {
 
@@ -167,6 +174,58 @@ inline int side(const PlaneD& pl, const IPoint& p) noexcept {
 ///
 /// ビット幅: N・V が 9b+19、d*w が 9b+17、総和 9b+20 → §3.1 / widths.hpp bits::kSide
 /// side() の被符号値 N・V + d*w（SPEC §8.4 のビット幅実測で使う）。
+namespace detail {
+
+/// 厳密 IEEE-754 binary64 近似変換（相殺なし・全符号付き値および最小値で安全）。
+///
+/// 負数は 2 の補数から非負の絶対値リム列へ直してから上位リムから積算するため、
+/// すべての加算項が同符号となり桁落ちが発生しない。
+/// $N \le 6$ では $64 N \le 384 \ll 1023$ のため overflow/underflow せず、
+/// 相対誤差は $|\hat{v} - v| \le (N + 1) \cdot 2^{-53} |\hat{v}|$ で上界される。
+template <std::size_t N>
+inline double to_double_approx(const arith::fixed_int<N>& v) noexcept {
+    static_assert(N >= 1 && N <= 15, "to_double_approx: 1 <= N <= 15 (no binary64 overflow)");
+    if constexpr (N == 1) {
+        return static_cast<double>(static_cast<std::int64_t>(v.limb[0]));
+    } else {
+        const std::uint64_t sign_ext =
+            static_cast<std::uint64_t>(static_cast<std::int64_t>(v.limb[0]) >> 63);
+        bool fits_i64 = true;
+        for (std::size_t i = 1; i < N; ++i) {
+            if (v.limb[i] != sign_ext) {
+                fits_i64 = false;
+                break;
+            }
+        }
+        if (fits_i64) {
+            return static_cast<double>(static_cast<std::int64_t>(v.limb[0]));
+        }
+        const bool neg = arith::is_negative(v);
+        std::uint64_t mag[N];
+        if (!neg) {
+            for (std::size_t i = 0; i < N; ++i) mag[i] = v.limb[i];
+        } else {
+            std::uint64_t carry = 1;
+            for (std::size_t i = 0; i < N; ++i) {
+                const std::uint64_t inv = ~v.limb[i];
+                mag[i] = inv + carry;
+                carry = (mag[i] < inv) ? 1u : 0u;
+            }
+        }
+        constexpr double kTwo64 = 18446744073709551616.0;  // 2^64（2 進浮動小数で厳密）
+        double acc = static_cast<double>(mag[N - 1]);
+        for (std::size_t i = N - 1; i-- > 0;) {
+            acc = acc * kTwo64 + static_cast<double>(mag[i]);
+        }
+        return neg ? -acc : acc;
+    }
+}
+
+/// binary64 FP フィルタの保守的誤差係数（32 * 2^-53; 証明済み最悪上界 13u の 2.4 倍以上）。
+inline constexpr double kFpFilterEps = 32.0 * 1.1102230246251565e-16;
+
+}  // namespace detail
+
 inline arith::fixed_int<limbs::kSide> side_value(const PlaneD& pl, const HPointD& v) noexcept {
     using namespace arith;
     constexpr std::size_t LS = limbs::kSide;
@@ -323,6 +382,23 @@ inline void record_side_dispatch(const PlaneD& pl, const HPointD& v) noexcept {
 inline int side(const PlaneD& pl, const HPointD& v) noexcept {
     KRISITE_COUNT(side_calls);
     KRISITE_CHECK(!arith::is_zero(v.w), "side: HPoint の w == 0（不変条件違反）");
+#if !defined(KRISITE_COUNT_PREDICATES)
+    {
+        // 厳密 IEEE-754 binary64 FP
+        // フィルタ（不確定または非有限なら下の厳密多倍長へフォールバック）
+        const double p0 = detail::to_double_approx(pl.a) * detail::to_double_approx(v.x);
+        const double p1 = detail::to_double_approx(pl.b) * detail::to_double_approx(v.y);
+        const double p2 = detail::to_double_approx(pl.c) * detail::to_double_approx(v.z);
+        const double dw = detail::to_double_approx(v.w);
+        const double p3 = detail::to_double_approx(pl.d) * dw;
+        const double sum = (p0 + p1) + (p2 + p3);
+        const double mag = (std::fabs(p0) + std::fabs(p1)) + (std::fabs(p2) + std::fabs(p3));
+        if (std::isfinite(mag) && std::fabs(sum) > detail::kFpFilterEps * mag) {
+            const int sw = (dw > 0.0) ? 1 : -1;
+            return (sum > 0.0) ? sw : -sw;
+        }
+    }
+#endif
     const auto val = side_value(pl, v);
 #if defined(KRISITE_COUNT_PREDICATES)
     detail::record_side_width(val);
@@ -392,6 +468,17 @@ inline arith::fixed_int<limbs::kAxisIntCmp> cmp_axis_int_value(const HPointD& h,
 
 /// 同上の符号。**`w` の符号を掛けます**（構成点の `w` は負になり得ます）。
 inline int cmp_axis_int(const HPointD& h, std::int64_t c, Axis ax) noexcept {
+    {
+        const double dx = detail::to_double_approx(detail::component(h, ax));
+        const double dw = detail::to_double_approx(h.w);
+        const double cw = static_cast<double>(c) * dw;
+        const double diff = dx - cw;
+        const double mag = std::fabs(dx) + std::fabs(cw);
+        if (std::isfinite(mag) && std::fabs(diff) > detail::kFpFilterEps * mag) {
+            const int sw = (dw >= 0.0) ? 1 : -1;
+            return (diff > 0.0) ? sw : -sw;
+        }
+    }
     const int s = arith::sign(cmp_axis_int_value(h, c, ax));
     return (arith::sign(h.w) >= 0) ? s : -s;
 }
@@ -426,9 +513,158 @@ inline int cmp_h(const HPointD& h1, const HPointD& h2, Axis ax) noexcept {
         return cmp(x1, x2) * sw1;
     }
 
+    {
+        // 厳密 IEEE-754 binary64 FP フィルタ（w2*x1 - w1*x2 の符号。不確定なら多倍長へ）
+        const double p1 = detail::to_double_approx(h2.w) * detail::to_double_approx(x1);
+        const double p2 = detail::to_double_approx(h1.w) * detail::to_double_approx(x2);
+        const double diff = p1 - p2;
+        const double mag = std::fabs(p1) + std::fabs(p2);
+        if (std::isfinite(mag) && std::fabs(diff) > detail::kFpFilterEps * mag) {
+            return (diff > 0.0) ? (sw1 * sw2) : -(sw1 * sw2);
+        }
+    }
+
     // 一般形。ビット幅は 13b+27 → widths.hpp bits::kCmpH（§3.1 の表には無い量）
     return sign(cmp_h_value(h1, h2, ax)) * sw1 * sw2;
 }
+
+namespace detail {
+
+inline constexpr std::uint64_t kProjModP = (std::uint64_t{1} << 61) - 1;  // Mersenne prime 2^61 - 1
+
+inline std::uint64_t proj_mod_add(std::uint64_t a, std::uint64_t b) noexcept {
+    std::uint64_t s = a + b;
+    s = (s & kProjModP) + (s >> 61);
+    return (s >= kProjModP) ? (s - kProjModP) : s;
+}
+
+inline std::uint64_t proj_mod_mul(std::uint64_t a, std::uint64_t b) noexcept {
+#if defined(__SIZEOF_INT128__)
+    const unsigned __int128 prod = static_cast<unsigned __int128>(a) * b;
+    std::uint64_t s =
+        (static_cast<std::uint64_t>(prod) & kProjModP) + static_cast<std::uint64_t>(prod >> 61);
+    s = (s & kProjModP) + (s >> 61);
+    return (s >= kProjModP) ? (s - kProjModP) : s;
+#else
+    const std::uint64_t a_lo = a & 0xFFFFFFFFULL, a_hi = a >> 32;
+    const std::uint64_t b_lo = b & 0xFFFFFFFFULL, b_hi = b >> 32;
+    const std::uint64_t p0 = a_lo * b_lo;
+    const std::uint64_t p1 = a_lo * b_hi + a_hi * b_lo;
+    const std::uint64_t p2 = a_hi * b_hi;
+    std::uint64_t r = (p0 & kProjModP) + (p0 >> 61);
+    r = (r & kProjModP) + (r >> 61);
+    const std::uint64_t p1_lo = (p1 & ((1ULL << 29) - 1)) << 32;
+    const std::uint64_t p1_hi = p1 >> 29;
+    r = proj_mod_add(r, p1_lo);
+    r = proj_mod_add(r, (p1_hi & kProjModP) + (p1_hi >> 61));
+    const std::uint64_t p2_shifted = ((p2 & ((1ULL << 58) - 1)) << 3) + (p2 >> 58);
+    r = proj_mod_add(r, (p2_shifted & kProjModP) + (p2_shifted >> 61));
+    return r;
+#endif
+}
+
+inline std::uint64_t proj_mod_inv(std::uint64_t a) noexcept {
+    std::int64_t t = 0, newt = 1;
+    std::int64_t r = static_cast<std::int64_t>(kProjModP);
+    std::int64_t newr = static_cast<std::int64_t>(a);
+    while (newr != 0) {
+        const std::int64_t q = r / newr;
+        const std::int64_t tmp_t = t - q * newt;
+        t = newt;
+        newt = tmp_t;
+        const std::int64_t tmp_r = r - q * newr;
+        r = newr;
+        newr = tmp_r;
+    }
+    if (t < 0) t += static_cast<std::int64_t>(kProjModP);
+    return static_cast<std::uint64_t>(t);
+}
+
+template <std::size_t N>
+inline std::uint64_t proj_reduce_mod_p(const arith::fixed_int<N>& v) noexcept {
+    const bool neg = arith::is_negative(v);
+    std::uint64_t mag[N];
+    if (!neg) {
+        for (std::size_t i = 0; i < N; ++i) mag[i] = v.limb[i];
+    } else {
+        std::uint64_t carry = 1;
+        for (std::size_t i = 0; i < N; ++i) {
+            const std::uint64_t inv = ~v.limb[i];
+            mag[i] = inv + carry;
+            carry = (mag[i] < inv) ? 1u : 0u;
+        }
+    }
+    std::uint64_t acc = 0;
+    for (std::size_t i = N; i-- > 0;) {
+        const std::uint64_t m = mag[i];
+        const std::uint64_t r = (m & kProjModP) + (m >> 61);
+        const std::uint64_t rm = (r >= kProjModP) ? (r - kProjModP) : r;
+        const std::uint64_t a8 = (acc << 3);
+        const std::uint64_t a8r = (a8 & kProjModP) + (a8 >> 61);
+        acc = proj_mod_add((a8r >= kProjModP) ? (a8r - kProjModP) : a8r, rm);
+    }
+    if (acc == 0 || !neg) return acc;
+    return kProjModP - acc;
+}
+
+inline std::uint64_t proj_splitmix64(std::uint64_t x) noexcept {
+    x += 0x9e3779b97f4a7c15ULL;
+    x = (x ^ (x >> 30)) * 0xbf58476d1ce4e5b9ULL;
+    x = (x ^ (x >> 27)) * 0x94d049bb133111ebULL;
+    return x ^ (x >> 31);
+}
+
+inline bool hpoint_projective_hash(const HPointD& p, std::uint64_t* out_hash) noexcept {
+    const std::uint64_t rw = proj_reduce_mod_p(p.w);
+    if (rw == 0) return false;
+    const std::uint64_t inv = proj_mod_inv(rw);
+    const std::uint64_t nx = proj_mod_mul(proj_reduce_mod_p(p.x), inv);
+    const std::uint64_t ny = proj_mod_mul(proj_reduce_mod_p(p.y), inv);
+    const std::uint64_t nz = proj_mod_mul(proj_reduce_mod_p(p.z), inv);
+    std::uint64_t h = proj_splitmix64(nx ^ 0x100000001b3ULL);
+    h = proj_splitmix64(h ^ ny);
+    h = proj_splitmix64(h ^ nz);
+    *out_hash = h;
+    return true;
+}
+
+struct ApproxPt {
+    double c[3];
+    bool finite;
+};
+
+inline ApproxPt make_approx_pt(const HPointD& p) noexcept {
+    static_assert(limbs::kHomoW <= 8 && limbs::kHomoXyz <= 8,
+                  "make_approx_pt: limb width must avoid binary64 overflow/subnormal");
+    const double dw = to_double_approx(p.w);
+    const double inv_w = 1.0 / dw;
+    const double ax = to_double_approx(p.x) * inv_w;
+    const double ay = to_double_approx(p.y) * inv_w;
+    const double az = to_double_approx(p.z) * inv_w;
+    return ApproxPt{{ax, ay, az}, std::isfinite(ax) && std::isfinite(ay) && std::isfinite(az)};
+}
+
+inline bool approx_lex_less(const HPointD& a, const ApproxPt& pa, const HPointD& b,
+                            const ApproxPt& pb) noexcept {
+    constexpr double kEps = 64.0 * 1.1102230246251565e-16;
+    if (pa.finite && pb.finite) {
+        for (int ax = 0; ax < 3; ++ax) {
+            const double diff = pa.c[ax] - pb.c[ax];
+            const double mag = std::fabs(pa.c[ax]) + std::fabs(pb.c[ax]);
+            if (std::fabs(diff) > kEps * mag) return diff < 0.0;
+            const int c = cmp_h(a, b, static_cast<Axis>(ax));
+            if (c != 0) return c < 0;
+        }
+        return false;
+    }
+    for (int ax = 0; ax < 3; ++ax) {
+        const int c = cmp_h(a, b, static_cast<Axis>(ax));
+        if (c != 0) return c < 0;
+    }
+    return false;
+}
+
+}  // namespace detail
 
 /// 頂点テーブル用の全順序。X → Y → Z の辞書式。
 inline int cmp_h_lex(const HPointD& h1, const HPointD& h2) noexcept {

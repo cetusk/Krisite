@@ -62,8 +62,8 @@ struct SplitStats {
     /// **radial sort が組を作れた辺**（`unresolved` に数えません）
     std::size_t radial_resolved = 0;
     /// radial sort でも決まらなかった辺の内訳
-    std::size_t radial_all_coplanar = 0;     ///< 全部の平面が平行（方向が作れない）
-    std::size_t radial_same_angle = 0;       ///< 同じ角度の半平面が 2 枚以上
+    std::size_t radial_all_coplanar = 0;  ///< 全部の平面が平行（方向が作れない）
+    std::size_t radial_same_angle = 0;    ///< 同じ角度の半平面が 2 枚以上
     std::size_t radial_not_alternating = 0;  ///< 向きが交互になっていない
 
     // ---- 診断から立てた予測 ----
@@ -128,7 +128,7 @@ struct SplitStats {
         std::size_t inc_a = 0, inc_b = 0;        ///< 分裂前に接する三角形の数
         std::size_t excess_a = 0, excess_b = 0;  ///< 接する過剰辺（次数 ≥3）の本数
         std::size_t fans2_a = 0, fans2_b = 0;    ///< **次数 2 の辺だけ**で数えた扇
-        std::size_t fans_a = 0, fans_b = 0;      ///< **組も入れて**数えた扇（実際の値）
+        std::size_t fans_a = 0, fans_b = 0;  ///< **組も入れて**数えた扇（実際の値）
         /// **radial sort が作った組**（次数 4 なら 2 組 × 2 枚）。
         /// **三角形の番号は分裂の前後で変わりません**（`split_contacts` は添字を
         /// 書き換えるだけ）。呼び出し側で分裂前のメッシュと突き合わせられます
@@ -365,7 +365,7 @@ inline bool radial_pair(const TriList& tris, const RadialGeom& g, VertexId u, Ve
 
 /// **分裂の前後の位相のうち、検算に要るものだけ**（`split_topology` の戻り値）。
 struct SplitTopo {
-    bool edge_manifold = true;    ///< 出力のすべての無向辺がちょうど 2 面に接する
+    bool edge_manifold = true;  ///< 出力のすべての無向辺がちょうど 2 面に接する
     bool vertex_manifold = true;  ///< 出力のすべての頂点まわりが単一の扇
     std::size_t v_before = 0;     ///< 分裂の前に参照されている頂点数
     std::size_t v_after = 0;      ///< 分裂の後に参照されている頂点数
@@ -613,13 +613,74 @@ inline std::vector<Tri> split_contacts(
     };
     auto t_edges = clk::now();
 
-    // ---- 無向辺 → 接する三角形 ----
-    std::map<std::pair<VertexId, VertexId>, std::vector<std::size_t>> edge_tris;
-    for (std::size_t t = 0; t < tris.size(); ++t) {
-        for (int k = 0; k < 3; ++k) {
-            edge_tris[detail::undirected(tris[t][k], tris[t][(k + 1) % 3])].push_back(t);
+    // ---- 無向辺 → 接する三角形（フラット CSR 配列。std::map のノード確保を排除）----
+    struct TriSpan {
+        const std::size_t* ptr = nullptr;
+        std::size_t len = 0;
+        const std::size_t* begin() const noexcept { return ptr; }
+        const std::size_t* end() const noexcept { return ptr + len; }
+        std::size_t size() const noexcept { return len; }
+        bool empty() const noexcept { return len == 0; }
+        std::size_t operator[](std::size_t i) const noexcept { return ptr[i]; }
+    };
+    struct FlatEdgeEntry {
+        std::pair<VertexId, VertexId> first;
+        TriSpan second;
+    };
+    struct FlatEdgeMap {
+        FlatEdgeMap() = default;
+        FlatEdgeMap(const FlatEdgeMap&) = delete;
+        FlatEdgeMap& operator=(const FlatEdgeMap&) = delete;
+        FlatEdgeMap(FlatEdgeMap&&) = delete;
+        FlatEdgeMap& operator=(FlatEdgeMap&&) = delete;
+        std::vector<std::size_t> tri_data;
+        std::vector<FlatEdgeEntry> entries;
+        void build(const std::vector<Tri>& ts) {
+            entries.clear();
+            tri_data.clear();
+            struct RawE {
+                VertexId a, b;
+                std::size_t tri;
+            };
+            std::vector<RawE> raw;
+            raw.reserve(ts.size() * 3);
+            for (std::size_t t = 0; t < ts.size(); ++t) {
+                for (int k = 0; k < 3; ++k) {
+                    const auto u = detail::undirected(ts[t][k], ts[t][(k + 1) % 3]);
+                    raw.push_back(RawE{u.first, u.second, t});
+                }
+            }
+            std::sort(raw.begin(), raw.end(), [](const RawE& x, const RawE& y) {
+                if (x.a != y.a) return x.a < y.a;
+                if (x.b != y.b) return x.b < y.b;
+                return x.tri < y.tri;
+            });
+            tri_data.resize(raw.size());
+            for (std::size_t i = 0; i < raw.size(); ++i) tri_data[i] = raw[i].tri;
+            entries.reserve(raw.size() / 2 + 1);
+            const std::size_t* base = tri_data.data();
+            for (std::size_t i = 0; i < raw.size();) {
+                std::size_t j = i + 1;
+                while (j < raw.size() && raw[j].a == raw[i].a && raw[j].b == raw[i].b) ++j;
+                entries.push_back(FlatEdgeEntry{{raw[i].a, raw[i].b}, TriSpan{base + i, j - i}});
+                i = j;
+            }
         }
-    }
+        std::size_t size() const noexcept { return entries.size(); }
+        auto begin() const noexcept { return entries.begin(); }
+        auto end() const noexcept { return entries.end(); }
+        auto find(const std::pair<VertexId, VertexId>& key) const noexcept {
+            auto it = std::lower_bound(
+                entries.begin(), entries.end(), key,
+                [](const FlatEdgeEntry& e, const std::pair<VertexId, VertexId>& k) {
+                    return e.first < k;
+                });
+            if (it != entries.end() && it->first == key) return it;
+            return entries.end();
+        }
+    };
+    FlatEdgeMap edge_tris;
+    edge_tris.build(tris);
 
     // ---- 頂点 → 接する三角形 ----
     std::vector<std::vector<std::size_t>> at(vertex_count);
@@ -680,7 +741,8 @@ inline std::vector<Tri> split_contacts(
             // ここに到達しています。**Phase 2 では「到達するか分からない」配置でした。**
             ++st.radial_attempted;
             std::vector<std::vector<std::size_t>> groups;
-            if (detail::radial_pair(tris, *geom, kv.first.first, kv.first.second, kv.second,
+            if (detail::radial_pair(tris, *geom, kv.first.first, kv.first.second,
+                                    std::vector<std::size_t>(kv.second.begin(), kv.second.end()),
                                     &groups, &st)) {
                 edge_groups[kv.first] = std::move(groups);
                 continue;
@@ -788,7 +850,7 @@ inline std::vector<Tri> split_contacts(
                 // 並列に読むと表を壊します（`const` な `find` で引きます）
                 const auto eit = edge_tris.find(key);
                 if (eit == edge_tris.end()) continue;
-                const std::vector<std::size_t>& sh = eit->second;
+                const auto& sh = eit->second;
                 if (sh.size() == 2) {
                     // 多様体な辺は扇を繋ぐ
                     const std::size_t i0 = index_of(sh[0]), i1 = index_of(sh[1]);

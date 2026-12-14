@@ -29,6 +29,7 @@
 #include <map>
 #include <mutex>
 #include <tuple>
+#include <unordered_map>
 #include <vector>
 #if defined(KRISITE_DEBUG_SOUP)
 #include <cstdio>
@@ -473,39 +474,26 @@ inline PolySoup boolean(const PolySoup& X, const PolySoup& Y, BoolOp op, const B
     const octree::SubdivisionPolicy policy{opt.depth, !opt.adaptive, opt.leaf_threshold,
                                            opt.single_src_sq};
     KRISITE_ALLOC_TAG(2);  // 葉の列挙
-    const std::vector<octree::Cell> leaves = octree::build_leaves(
-        policy,
-        [&](const octree::Cell& c, std::size_t* na, std::size_t* nb, bool* bsp_skipped) {
-            const auto t_cnt = Clock::now();
-            ++st.leaves_count_calls;
-            st.leaves_count_tests += polys.size();
-            const octree::CellBox cb = octree::box_of(c);
-            *na = 0;
-            *nb = 0;
-            // **局所 BSP が省かれる葉かどうか**を、葉の中の判定（下の `skip_bsp`）と
-            // **同じ形**で求めます。**片方だけを直すと、割る規則が空回りします。**
-            constexpr std::uint32_t kNoSrc = static_cast<std::uint32_t>(-1);
-            std::uint32_t only_src = kNoSrc;
-            bool single_src = true;
-            for (const Poly& q : polys) {
-                if (!octree::assign_to_cell(q.aabb, cb)) continue;
-                if (q.frag.owner == 0) {
-                    ++*na;
-                } else {
-                    ++*nb;
-                }
-                if (only_src == kNoSrc) {
-                    only_src = q.src;
-                } else if (only_src != q.src) {
-                    single_src = false;
-                }
-            }
-            *bsp_skipped = single_src && only_src != kNoSrc && only_src < out.nsi.size() &&
-                           out.nsi[only_src] != 0;
-            st.ms_leaves_count +=
-                std::chrono::duration<double, std::milli>(Clock::now() - t_cnt).count();
-        },
-        &st.single_src_splits);
+    std::vector<std::size_t> src_tri_counts(n_src);
+    for (std::size_t i = 0; i < n_src; ++i) src_tri_counts[i] = src_aabb[i].size();
+#if defined(KRISITE_MUTATION_HALF_OPEN_PRESENCE)
+    constexpr bool kHalfOpenPresence = true;
+#else
+    constexpr bool kHalfOpenPresence = false;
+#endif
+    const auto t_leaves_cnt = Clock::now();
+    std::vector<octree::FilteredLeaf> filtered_leaves = octree::build_leaves_filtered(
+        policy, polys.size(),
+        [&](std::uint32_t idx) -> const octree::Aabb& { return polys[idx].aabb; },
+        [&](std::uint32_t idx) -> int { return polys[idx].frag.owner; },
+        [&](std::uint32_t idx) -> std::uint32_t { return polys[idx].src; }, out.nsi, src_tri_counts,
+        [&](std::uint32_t s, std::uint32_t j) -> const octree::Aabb& { return src_aabb[s][j]; },
+        kHalfOpenPresence, &st.single_src_splits, &st.leaves_count_calls, &st.leaves_count_tests);
+    st.ms_leaves_count =
+        std::chrono::duration<double, std::milli>(Clock::now() - t_leaves_cnt).count();
+    std::vector<octree::Cell> leaves;
+    leaves.reserve(filtered_leaves.size());
+    for (const auto& fl : filtered_leaves) leaves.push_back(fl.cell);
     st.leaf_depth_min = opt.depth;
     for (const octree::Cell& c : leaves) {
         st.leaf_depth_min = std::min(st.leaf_depth_min, c.depth);
@@ -700,22 +688,12 @@ inline PolySoup boolean(const PolySoup& X, const PolySoup& Y, BoolOp op, const B
             return ms;
         };
 
+        const auto& pre_polys = filtered_leaves[li].poly_ids;
         std::vector<std::size_t> here;
-        for (std::size_t i = 0; i < polys.size(); ++i) {
-            if (!octree::assign_to_cell(polys[i].aabb, cbox)) continue;
-            // **10-a**（`DESIGN-phase5-hotspots.md` §10）。AABB を通ったものだけ、
-            // **支持平面がセルの閉領域を横切るか**を見ます。
-            //
-            // **平面は無限なので保守的です。** 平面が横切らなければ、その平面上にある
-            // 三角形も交わらないので、**クリップは必ず空になります。落ちる断片はありません。**
-            //
-            // **ここは「どのセルで処理するか」だけです。**
-            // 切断平面の候補（`all_split` の絞り込み）にも、存在判定（early-out）にも
-            // 触っていません。**役割が違います**（`BoolOptions::exact_assign` の注記）。
+        here.reserve(pre_polys.size());
+        for (std::uint32_t i : pre_polys) {
             if (opt.exact_assign) {
                 const geom::PlaneD& pl = out.table.at(polys[i].frag.support);
-                // **退化した平面は絞りません。** 法線が 0 だと `plane_crosses_box` は
-                // `d == 0` のときしか真を返さず、絞り込みが保守的でなくなります。
                 if (!geom::is_degenerate(pl) && !geom::plane_crosses_box(pl, cbox.lo, cbox.hi)) {
                     ++st.assign_rejected_plane;
                     continue;
@@ -747,26 +725,42 @@ inline PolySoup boolean(const PolySoup& X, const PolySoup& Y, BoolOp op, const B
         std::vector<std::size_t> count(n_src, 0);
         bool single_src_cell = false;
         std::size_t single_src_index = 0;
-        std::map<PlaneId, std::vector<std::pair<std::uint32_t, std::uint32_t>>> cell_tri_by_plane;
-        for (std::size_t i = 0; i < n_src; ++i) {
-            for (std::size_t j = 0; j < src_aabb[i].size(); ++j) {
-#if defined(KRISITE_MUTATION_HALF_OPEN_PRESENCE)
-                // 変異 17: 「存在するか」を**割り当てと同じ半開区間**で見る（実際の誤り）。
-                // 面がセルの上側境界に乗る配置でしか出ません。
-                if (!octree::assign_to_cell(src_aabb[i][j], cbox)) continue;
-#else
-                if (!octree::overlaps_cell(src_aabb[i][j], cbox)) continue;
-#endif
-                ++count[i];
-                const PlaneId pid = tri_plane[i][j];
-                if (pid != kNoPlane) {
-                    cell_tri_by_plane[pid].push_back(
-                        {static_cast<std::uint32_t>(i), static_cast<std::uint32_t>(j)});
-                }
+        struct TriPlaneRef {
+            PlaneId pid;
+            std::uint32_t src;
+            std::uint32_t tri;
+        };
+        const auto& pre_tris = filtered_leaves[li].src_tris;
+        std::vector<TriPlaneRef> flat_tri_planes;
+        flat_tri_planes.reserve(pre_tris.size());
+        for (const auto& ref : pre_tris) {
+            ++count[ref.first];
+            const PlaneId pid = tri_plane[ref.first][ref.second];
+            if (pid != kNoPlane) {
+                flat_tri_planes.push_back(TriPlaneRef{pid, ref.first, ref.second});
             }
         }
+        std::sort(flat_tri_planes.begin(), flat_tri_planes.end(),
+                  [](const TriPlaneRef& a, const TriPlaneRef& b) {
+                      if (a.pid != b.pid) return a.pid < b.pid;
+                      if (a.src != b.src) return a.src < b.src;
+                      return a.tri < b.tri;
+                  });
+        struct PlaneGroupRange {
+            PlaneId pid;
+            std::uint32_t begin;
+            std::uint32_t end;
+        };
+        std::vector<PlaneGroupRange> cell_tri_groups;
+        for (std::uint32_t idx = 0; idx < static_cast<std::uint32_t>(flat_tri_planes.size());) {
+            const PlaneId pid = flat_tri_planes[idx].pid;
+            std::uint32_t jdx = idx + 1;
+            while (jdx < flat_tri_planes.size() && flat_tri_planes[jdx].pid == pid) ++jdx;
+            cell_tri_groups.push_back(PlaneGroupRange{pid, idx, jdx});
+            idx = jdx;
+        }
         // **無次元群**（`PERF.md` §1.8）: この葉に居る**相異なる支持平面**の数
-        st.leaf_planes_total += cell_tri_by_plane.size();
+        st.leaf_planes_total += cell_tri_groups.size();
         st.ms_arr_present += a_lap();
         // **葉に入った三角形の数を記録します**（`SPEC-phase5.md` の CP1.5）。
         // **EMBER §4.5.3 が最適化しているのはこの量**（部分問題の多角形数）で、
@@ -879,18 +873,26 @@ inline PolySoup boolean(const PolySoup& X, const PolySoup& Y, BoolOp op, const B
 
         // 分割平面の絞り込み（`SPEC-phase2.md` §2.3）
         std::vector<PlaneId> culled;
-        if (opt.cull_planes) {
-            const std::int64_t* clo = cbox.lo;
-            const std::int64_t* chi = cbox.hi;
-            for (PlaneId q : all_split) {
-                if (geom::plane_crosses_box(out.table.at(q), clo, chi)) culled.push_back(q);
+        const bool need_global_split = !opt.local_bsp || (opt.leaf_cull_out != nullptr);
+        if (need_global_split) {
+            if (opt.cull_planes) {
+                const std::int64_t* clo = cbox.lo;
+                const std::int64_t* chi = cbox.hi;
+                for (PlaneId q : all_split) {
+                    if (geom::plane_crosses_box(out.table.at(q), clo, chi)) culled.push_back(q);
+                }
             }
+            const std::vector<PlaneId>& sp_ref = opt.cull_planes ? culled : all_split;
+            st.split_plane_slots += all_split.size();
+            st.split_planes_used += sp_ref.size();
+            if (opt.leaf_cull_out != nullptr) (*opt.leaf_cull_out)[li] = sp_ref.size();
         }
+        // max_planes_per_cell は診断フック（leaf_cull_out）の有無に依らず一定の意味論を保つ
+        st.max_planes_per_cell =
+            std::max(st.max_planes_per_cell,
+                     opt.local_bsp ? cell_tri_groups.size()
+                                   : (opt.cull_planes ? culled.size() : all_split.size()));
         const std::vector<PlaneId>& split_planes = opt.cull_planes ? culled : all_split;
-        st.split_plane_slots += all_split.size();
-        st.split_planes_used += split_planes.size();
-        if (opt.leaf_cull_out != nullptr) (*opt.leaf_cull_out)[li] = split_planes.size();
-        st.max_planes_per_cell = std::max(st.max_planes_per_cell, split_planes.size());
 
         // ---- 局所 BSP の切断集合（`SPEC-phase3.md` §5.4）★ ----------------------
         //
@@ -909,14 +911,14 @@ inline PolySoup boolean(const PolySoup& X, const PolySoup& Y, BoolOp op, const B
         // 切断集合は**支持平面だけで決まります。** セル内でメモ化することで、
         // 同じ平面に載る別々の多角形が必ず同じ切り方をすることが保証されます
         // （`region_key` で潰すために要ります）。
-        std::map<PlaneId, std::vector<PlaneId>> cuts_memo;
+        std::unordered_map<PlaneId, std::vector<PlaneId>> cuts_memo;
         auto cuts_for = [&](PlaneId sup) -> const std::vector<PlaneId>& {
             const auto it = cuts_memo.find(sup);
             if (it != cuts_memo.end()) return it->second;
             const geom::PlaneD& sp = out.table.at(sup);
             std::vector<PlaneId> cs;
-            for (const auto& kv : cell_tri_by_plane) {
-                if (kv.first == sup) continue;  // 共平面は §5.4.1（全順序）の担当
+            for (const auto& grp : cell_tri_groups) {
+                if (grp.pid == sup) continue;  // 共平面は §5.4.1（全順序）の担当
                 ++st.bsp_cut_slots;
                 if (single_src_cell) ++st.bsp_cut_slots_single;
                 bool touch = false;
@@ -924,16 +926,17 @@ inline PolySoup boolean(const PolySoup& X, const PolySoup& Y, BoolOp op, const B
                 // 変異 16: **局所 BSP の切断条件を常に偽にする**（1 枚も切らない）。
                 // 断片の相対内部をシートが横切るので、代表点 1 点の分類が壊れます。
 #else
-                for (const auto& ref : kv.second) {
-                    const mesh::TriMesh& m = out.sources[ref.first];
-                    if (detail::tri_touches_plane(sp, m, m.triangles[ref.second])) {
+                for (std::uint32_t k = grp.begin; k < grp.end; ++k) {
+                    const auto& ref = flat_tri_planes[k];
+                    const mesh::TriMesh& m = out.sources[ref.src];
+                    if (detail::tri_touches_plane(sp, m, m.triangles[ref.tri])) {
                         touch = true;
                         break;
                     }
                 }
 #endif
                 if (touch) {
-                    cs.push_back(kv.first);
+                    cs.push_back(grp.pid);
                     ++st.bsp_cuts_used;
                     if (single_src_cell) ++st.bsp_cuts_used_single;
                 } else {
@@ -954,9 +957,22 @@ inline PolySoup boolean(const PolySoup& X, const PolySoup& Y, BoolOp op, const B
         for (std::size_t idx : here) {
             FrTimer frt{opt.measure_frag, tl_fr[tid], Clock::now(), 0};
             Fragment frag = polys[idx].frag;
+            const octree::Aabb& paabb = polys[idx].aabb;
             bool alive = true;
-            for (const CellPlane& cp : cps) {
+            for (std::size_t ci = 0; ci < cps.size(); ++ci) {
+                const CellPlane& cp = cps[ci];
                 if (cp.id == frag.support) continue;
+#if !defined(KRISITE_FRAGMENT_CUTBITS) && !defined(KRISITE_EXPERIMENT_REGION_HIST) && \
+    !defined(KRISITE_COUNT_PREDICATES)
+                if (cps.size() == 6) {
+                    const int ax = static_cast<int>(ci >> 1);
+                    if ((ci & 1u) == 0u) {
+                        if (paabb.lo[ax] >= cbox.lo[ax] && paabb.hi[ax] > cbox.lo[ax]) continue;
+                    } else {
+                        if (paabb.hi[ax] <= cbox.hi[ax] && paabb.lo[ax] < cbox.hi[ax]) continue;
+                    }
+                }
+#endif
                 if (!clip_fragment(out.table, frag, cp.id, cp.keep, cache)) {
                     alive = false;
                     break;
@@ -1047,10 +1063,13 @@ inline PolySoup boolean(const PolySoup& X, const PolySoup& Y, BoolOp op, const B
                 if (skip_mode != 0) {
                     bool touches = false;
                     bool need_exact = false;
-                    const auto it = cell_tri_by_plane.find(q);
-                    if (it != cell_tri_by_plane.end()) {
-                        for (const auto& ref : it->second) {
-                            const octree::Aabb& tb = src_aabb[ref.first][ref.second];
+                    const auto it = std::lower_bound(
+                        cell_tri_groups.begin(), cell_tri_groups.end(), q,
+                        [](const PlaneGroupRange& g, PlaneId pid) { return g.pid < pid; });
+                    if (it != cell_tri_groups.end() && it->pid == q) {
+                        for (std::uint32_t k = it->begin; k < it->end; ++k) {
+                            const auto& ref = flat_tri_planes[k];
+                            const octree::Aabb& tb = src_aabb[ref.src][ref.tri];
                             bool ov = true;
                             for (int t = 0; t < 3 && ov; ++t) {
                                 ov = fbox.lo[t] <= tb.hi[t] && tb.lo[t] <= fbox.hi[t];
@@ -1237,37 +1256,145 @@ inline PolySoup boolean(const PolySoup& X, const PolySoup& Y, BoolOp op, const B
         // **大域に残るのは、境界の類だけの整列と、札の配布です。**
         if (stitch_par) {
             KRISITE_ALLOC_TAG(7);
-            std::map<std::array<PlaneId, 3>, std::uint32_t> lkey;
+            struct LKeySlot {
+                std::array<PlaneId, 3> key{kNoPlane, kNoPlane, kNoPlane};
+                std::uint32_t id = 0xFFFFFFFFu;
+            };
+            auto hash_lkey = [](const std::array<PlaneId, 3>& k) noexcept -> std::size_t {
+                std::uint64_t x = static_cast<std::uint64_t>(k[0]) * 0x9e3779b97f4a7c15ULL;
+                x ^= static_cast<std::uint64_t>(k[1]) * 0xbf58476d1ce4e5b9ULL;
+                x ^= static_cast<std::uint64_t>(k[2]) * 0x94d049bb133111ebULL;
+                x ^= x >> 30;
+                x *= 0xbf58476d1ce4e5b9ULL;
+                return static_cast<std::size_t>(x ^ (x >> 27));
+            };
+            std::size_t lcap = 16;
+            const std::size_t lest = outl.frags.size() * 4;
+            while (lcap < lest) lcap <<= 1;
+            std::vector<LKeySlot> ltab(lcap);
             std::vector<geom::HPointD> lp;
+            lp.reserve(outl.frags.size() * 2);
             outl.lraw_off.reserve(outl.frags.size() + 1);
             for (const Fragment& f : outl.frags) {
                 outl.lraw_off.push_back(static_cast<std::uint32_t>(outl.lraw_items.size()));
                 const std::size_t n = vertex_count(f);
                 for (std::size_t i = 0; i < n; ++i) {
                     const auto k = detail::vertex_key(f, i);
-                    auto it = lkey.find(k);
-                    if (it == lkey.end()) {
-                        it = lkey.emplace(k, static_cast<std::uint32_t>(lp.size())).first;
-                        lp.push_back(fragment_vertex(out.table, f, i, cache));
+                    if ((lp.size() + 1) * 10 >= ltab.size() * 7) {
+                        std::vector<LKeySlot> nt(ltab.size() * 2);
+                        const std::size_t nmask = nt.size() - 1;
+                        for (const LKeySlot& sl : ltab) {
+                            if (sl.id == 0xFFFFFFFFu) continue;
+                            std::size_t pos = hash_lkey(sl.key) & nmask;
+                            while (nt[pos].id != 0xFFFFFFFFu) pos = (pos + 1) & nmask;
+                            nt[pos] = sl;
+                        }
+                        ltab.swap(nt);
                     }
-                    outl.lraw_items.push_back(it->second);
+                    const std::size_t mask = ltab.size() - 1;
+                    std::size_t pos = hash_lkey(k) & mask;
+                    std::uint32_t pid = 0;
+                    while (true) {
+                        LKeySlot& sl = ltab[pos];
+                        if (sl.id == 0xFFFFFFFFu) {
+                            pid = static_cast<std::uint32_t>(lp.size());
+                            sl.key = k;
+                            sl.id = pid;
+                            lp.push_back(fragment_vertex(out.table, f, i, cache));
+                            break;
+                        }
+                        if (sl.key == k) {
+                            pid = sl.id;
+                            break;
+                        }
+                        pos = (pos + 1) & mask;
+                    }
+                    outl.lraw_items.push_back(pid);
                 }
             }
             outl.lraw_off.push_back(static_cast<std::uint32_t>(outl.lraw_items.size()));
-            std::vector<std::uint32_t> ord(lp.size());
-            for (std::uint32_t i = 0; i < ord.size(); ++i) ord[i] = i;
-            std::sort(ord.begin(), ord.end(), [&](std::uint32_t a, std::uint32_t b) {
-                return geom::lex_less(lp[a], lp[b]);
+
+            struct PSlot {
+                std::uint64_t hash = 0;
+                std::uint32_t rep = 0xFFFFFFFFu;
+            };
+            std::size_t pcap = 16;
+            while (pcap < lp.size() * 2) pcap <<= 1;
+            std::vector<PSlot> ptab(pcap);
+            const std::size_t pmask = pcap - 1;
+            std::vector<std::uint32_t> uniq_reps;
+            uniq_reps.reserve(lp.size());
+            std::vector<std::uint32_t> lp_to_u(lp.size());
+            std::vector<std::uint32_t> fallback_u;
+            for (std::uint32_t i = 0; i < static_cast<std::uint32_t>(lp.size()); ++i) {
+                std::uint64_t h = 0;
+                if (geom::detail::hpoint_projective_hash(lp[i], &h)) {
+                    std::size_t pos = static_cast<std::size_t>(h) & pmask;
+                    std::uint32_t found = 0xFFFFFFFFu;
+                    while (true) {
+                        PSlot& sl = ptab[pos];
+                        if (sl.rep == 0xFFFFFFFFu) break;
+                        if (sl.hash == h && geom::h_equal(lp[uniq_reps[sl.rep]], lp[i])) {
+                            found = sl.rep;
+                            break;
+                        }
+                        pos = (pos + 1) & pmask;
+                    }
+                    if (found == 0xFFFFFFFFu) {
+                        for (std::uint32_t fu : fallback_u) {
+                            if (geom::h_equal(lp[uniq_reps[fu]], lp[i])) {
+                                found = fu;
+                                break;
+                            }
+                        }
+                    }
+                    if (found == 0xFFFFFFFFu) {
+                        const auto uid = static_cast<std::uint32_t>(uniq_reps.size());
+                        uniq_reps.push_back(i);
+                        ptab[pos] = PSlot{h, uid};
+                        lp_to_u[i] = uid;
+                    } else {
+                        lp_to_u[i] = found;
+                        ++st.merged_by_value;
+                    }
+                } else {
+                    std::uint32_t found = 0xFFFFFFFFu;
+                    for (std::uint32_t u = 0; u < static_cast<std::uint32_t>(uniq_reps.size());
+                         ++u) {
+                        if (geom::h_equal(lp[uniq_reps[u]], lp[i])) {
+                            found = u;
+                            break;
+                        }
+                    }
+                    if (found == 0xFFFFFFFFu) {
+                        const auto uid = static_cast<std::uint32_t>(uniq_reps.size());
+                        uniq_reps.push_back(i);
+                        fallback_u.push_back(uid);
+                        lp_to_u[i] = uid;
+                    } else {
+                        lp_to_u[i] = found;
+                        ++st.merged_by_value;
+                    }
+                }
+            }
+            std::vector<geom::detail::ApproxPt> uapprox(uniq_reps.size());
+            std::vector<std::uint32_t> uord(uniq_reps.size());
+            for (std::uint32_t u = 0; u < static_cast<std::uint32_t>(uniq_reps.size()); ++u) {
+                uord[u] = u;
+                uapprox[u] = geom::detail::make_approx_pt(lp[uniq_reps[u]]);
+            }
+            std::sort(uord.begin(), uord.end(), [&](std::uint32_t a, std::uint32_t b) {
+                return geom::detail::approx_lex_less(lp[uniq_reps[a]], uapprox[a], lp[uniq_reps[b]],
+                                                     uapprox[b]);
             });
-            std::vector<std::uint32_t> cls(lp.size());
+            std::vector<std::uint32_t> u_to_cid(uniq_reps.size());
             const octree::CellBox bx = octree::box_of(leaves[li]);
-            outl.cls_pt.reserve(lp.size());
-            outl.cls_bd.reserve(lp.size());
-            for (std::size_t i = 0; i < ord.size();) {
-                std::size_t j = i;
-                const auto cid = static_cast<std::uint32_t>(outl.cls_pt.size());
-                while (j < ord.size() && geom::h_equal(lp[ord[i]], lp[ord[j]])) cls[ord[j++]] = cid;
-                const geom::HPointD& hp = lp[ord[i]];
+            outl.cls_pt.reserve(uniq_reps.size());
+            outl.cls_bd.reserve(uniq_reps.size());
+            for (std::uint32_t cid = 0; cid < static_cast<std::uint32_t>(uord.size()); ++cid) {
+                const std::uint32_t u = uord[cid];
+                u_to_cid[u] = cid;
+                const geom::HPointD& hp = lp[uniq_reps[u]];
                 bool on_bd = false;
                 for (int t = 0; t < 3 && !on_bd; ++t) {
                     const auto ax = static_cast<geom::Axis>(t);
@@ -1276,10 +1403,8 @@ inline PolySoup boolean(const PolySoup& X, const PolySoup& Y, BoolOp op, const B
                 }
                 outl.cls_pt.push_back(hp);
                 outl.cls_bd.push_back(on_bd ? 1 : 0);
-                st.merged_by_value += (j - i - 1);  // 葉の中で値により併合した数
-                i = j;
             }
-            for (std::uint32_t& v : outl.lraw_items) v = cls[v];
+            for (std::uint32_t& v : outl.lraw_items) v = u_to_cid[lp_to_u[v]];
             st.ms_arr_stitch += a_lap();
         }
         outl.active = !outl.frags.empty();
