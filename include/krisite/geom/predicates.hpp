@@ -526,6 +526,142 @@ inline int cmp_h(const HPointD& h1, const HPointD& h2, Axis ax) noexcept {
     return sign(cmp_h_value(h1, h2, ax)) * sw1 * sw2;
 }
 
+namespace detail {
+
+inline constexpr std::uint64_t kProjModP = (std::uint64_t{1} << 61) - 1;  // Mersenne prime 2^61 - 1
+
+inline std::uint64_t proj_mod_add(std::uint64_t a, std::uint64_t b) noexcept {
+    std::uint64_t s = a + b;
+    s = (s & kProjModP) + (s >> 61);
+    return (s >= kProjModP) ? (s - kProjModP) : s;
+}
+
+inline std::uint64_t proj_mod_mul(std::uint64_t a, std::uint64_t b) noexcept {
+#if defined(__SIZEOF_INT128__)
+    const unsigned __int128 prod = static_cast<unsigned __int128>(a) * b;
+    std::uint64_t s = (static_cast<std::uint64_t>(prod) & kProjModP) +
+                      static_cast<std::uint64_t>(prod >> 61);
+    s = (s & kProjModP) + (s >> 61);
+    return (s >= kProjModP) ? (s - kProjModP) : s;
+#else
+    const std::uint64_t a_lo = a & 0xFFFFFFFFULL, a_hi = a >> 32;
+    const std::uint64_t b_lo = b & 0xFFFFFFFFULL, b_hi = b >> 32;
+    const std::uint64_t p0 = a_lo * b_lo;
+    const std::uint64_t p1 = a_lo * b_hi + a_hi * b_lo;
+    const std::uint64_t p2 = a_hi * b_hi;
+    std::uint64_t r = (p0 & kProjModP) + (p0 >> 61);
+    r = (r & kProjModP) + (r >> 61);
+    const std::uint64_t p1_lo = (p1 & ((1ULL << 29) - 1)) << 32;
+    const std::uint64_t p1_hi = p1 >> 29;
+    r = proj_mod_add(r, p1_lo);
+    r = proj_mod_add(r, (p1_hi & kProjModP) + (p1_hi >> 61));
+    const std::uint64_t p2_shifted = ((p2 & ((1ULL << 58) - 1)) << 3) + (p2 >> 58);
+    r = proj_mod_add(r, (p2_shifted & kProjModP) + (p2_shifted >> 61));
+    return r;
+#endif
+}
+
+inline std::uint64_t proj_mod_inv(std::uint64_t a) noexcept {
+    std::int64_t t = 0, newt = 1;
+    std::int64_t r = static_cast<std::int64_t>(kProjModP);
+    std::int64_t newr = static_cast<std::int64_t>(a);
+    while (newr != 0) {
+        const std::int64_t q = r / newr;
+        const std::int64_t tmp_t = t - q * newt;
+        t = newt;
+        newt = tmp_t;
+        const std::int64_t tmp_r = r - q * newr;
+        r = newr;
+        newr = tmp_r;
+    }
+    if (t < 0) t += static_cast<std::int64_t>(kProjModP);
+    return static_cast<std::uint64_t>(t);
+}
+
+template <std::size_t N>
+inline std::uint64_t proj_reduce_mod_p(const arith::fixed_int<N>& v) noexcept {
+    const bool neg = arith::is_negative(v);
+    std::uint64_t mag[N];
+    if (!neg) {
+        for (std::size_t i = 0; i < N; ++i) mag[i] = v.limb[i];
+    } else {
+        std::uint64_t carry = 1;
+        for (std::size_t i = 0; i < N; ++i) {
+            const std::uint64_t inv = ~v.limb[i];
+            mag[i] = inv + carry;
+            carry = (mag[i] < inv) ? 1u : 0u;
+        }
+    }
+    std::uint64_t acc = 0;
+    for (std::size_t i = N; i-- > 0;) {
+        const std::uint64_t m = mag[i];
+        const std::uint64_t r = (m & kProjModP) + (m >> 61);
+        const std::uint64_t rm = (r >= kProjModP) ? (r - kProjModP) : r;
+        const std::uint64_t a8 = (acc << 3);
+        const std::uint64_t a8r = (a8 & kProjModP) + (a8 >> 61);
+        acc = proj_mod_add((a8r >= kProjModP) ? (a8r - kProjModP) : a8r, rm);
+    }
+    if (acc == 0 || !neg) return acc;
+    return kProjModP - acc;
+}
+
+inline std::uint64_t proj_splitmix64(std::uint64_t x) noexcept {
+    x += 0x9e3779b97f4a7c15ULL;
+    x = (x ^ (x >> 30)) * 0xbf58476d1ce4e5b9ULL;
+    x = (x ^ (x >> 27)) * 0x94d049bb133111ebULL;
+    return x ^ (x >> 31);
+}
+
+inline bool hpoint_projective_hash(const HPointD& p, std::uint64_t* out_hash) noexcept {
+    const std::uint64_t rw = proj_reduce_mod_p(p.w);
+    if (rw == 0) return false;
+    const std::uint64_t inv = proj_mod_inv(rw);
+    const std::uint64_t nx = proj_mod_mul(proj_reduce_mod_p(p.x), inv);
+    const std::uint64_t ny = proj_mod_mul(proj_reduce_mod_p(p.y), inv);
+    const std::uint64_t nz = proj_mod_mul(proj_reduce_mod_p(p.z), inv);
+    std::uint64_t h = proj_splitmix64(nx ^ 0x100000001b3ULL);
+    h = proj_splitmix64(h ^ ny);
+    h = proj_splitmix64(h ^ nz);
+    *out_hash = h;
+    return true;
+}
+
+struct ApproxPt {
+    double c[3];
+    bool finite;
+};
+
+inline ApproxPt make_approx_pt(const HPointD& p) noexcept {
+    const double dw = to_double_approx(p.w);
+    const double inv_w = 1.0 / dw;
+    const double ax = to_double_approx(p.x) * inv_w;
+    const double ay = to_double_approx(p.y) * inv_w;
+    const double az = to_double_approx(p.z) * inv_w;
+    return ApproxPt{{ax, ay, az}, std::isfinite(ax) && std::isfinite(ay) && std::isfinite(az)};
+}
+
+inline bool approx_lex_less(const HPointD& a, const ApproxPt& pa, const HPointD& b,
+                            const ApproxPt& pb) noexcept {
+    constexpr double kEps = 64.0 * 1.1102230246251565e-16;
+    if (pa.finite && pb.finite) {
+        for (int ax = 0; ax < 3; ++ax) {
+            const double diff = pa.c[ax] - pb.c[ax];
+            const double mag = std::fabs(pa.c[ax]) + std::fabs(pb.c[ax]);
+            if (std::fabs(diff) > kEps * mag) return diff < 0.0;
+            const int c = cmp_h(a, b, static_cast<Axis>(ax));
+            if (c != 0) return c < 0;
+        }
+        return false;
+    }
+    for (int ax = 0; ax < 3; ++ax) {
+        const int c = cmp_h(a, b, static_cast<Axis>(ax));
+        if (c != 0) return c < 0;
+    }
+    return false;
+}
+
+}  // namespace detail
+
 /// 頂点テーブル用の全順序。X → Y → Z の辞書式。
 inline int cmp_h_lex(const HPointD& h1, const HPointD& h2) noexcept {
     const int cx = cmp_h(h1, h2, Axis::X);
