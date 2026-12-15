@@ -104,6 +104,7 @@ inline std::string boolean(bool b) {
 
 /// **セル鍵**（Morton を切り詰めません）。
 inline std::string cellkey(const diag::CellKey& c) {
+    if (!c.valid()) return "null";
     return "{" + kv("depth", num((long long)c.depth)) + "," +
            kv("i", num((unsigned long long)c.i)) + "," + kv("j", num((unsigned long long)c.j)) +
            "," + kv("k", num((unsigned long long)c.k)) + "}";
@@ -366,11 +367,19 @@ public:
             fail("開いていません");
             return false;
         }
-        if (std::fflush(f_) != 0) fail("flush に失敗しました");
-        if (std::fclose(f_) != 0) fail("close に失敗しました");
+        const bool flush_ok = (std::fflush(f_) == 0);
+        if (!flush_ok) fail("flush に失敗しました");
+        const bool close_ok = (std::fclose(f_) == 0);
+        if (!close_ok) fail("close に失敗しました");
+        last_close_io_ok_ = flush_ok && close_ok;
         f_ = nullptr;
         return !failed_;
     }
+
+    /// **直近の close() で OS の flush/close 自体が成功したか**（対照用）。
+    bool last_close_io_ok() const noexcept { return last_close_io_ok_; }
+    /// **テスト用: 次の line() で書出し失敗を注入する**（開いた書出し先の失敗固定対照）。
+    void inject_write_fail(bool on) noexcept { inject_write_fail_ = on; }
 
     /// **一度でも失敗したか**（固定された状態）。
     bool failed() const noexcept { return failed_; }
@@ -422,7 +431,7 @@ private:
             return false;
         }
         const std::string s = "{" + kv("rec", q(rec)) + "," + body + "}\n";
-        if (std::fwrite(s.data(), 1, s.size(), f_) != s.size()) {
+        if (inject_write_fail_ || std::fwrite(s.data(), 1, s.size(), f_) != s.size()) {
             fail(std::string("書出しに失敗しました: ") + rec);
             return false;
         }
@@ -438,6 +447,8 @@ private:
     FILE* f_ = nullptr;
     std::string err_;
     bool failed_ = false;
+    bool inject_write_fail_ = false;
+    bool last_close_io_ok_ = false;
 };
 
 }  // namespace krithingi::trace_io

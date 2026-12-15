@@ -57,10 +57,12 @@ KRI_DIAG_ID_TYPE(OutFaceId);  ///< 出口の三角形番号
 /// **セルの鍵。** **Morton 符号を 32 bit へ切り詰めません**（衝突するため）。
 /// **深度と 3 軸の添字**で持ち、**結合順に依存しません**。
 struct CellKey {
-    std::uint8_t depth = 0;
+    static constexpr std::uint8_t kInvalidDepth = 0xFFu;
+    std::uint8_t depth = kInvalidDepth;
     std::uint32_t i = 0, j = 0, k = 0;
-    bool valid() const noexcept { return !(depth == 0 && i == 0 && j == 0 && k == 0); }
+    bool valid() const noexcept { return depth != kInvalidDepth; }
     friend bool operator==(const CellKey& a, const CellKey& b) noexcept {
+        if (!a.valid() && !b.valid()) return true;
         return a.depth == b.depth && a.i == b.i && a.j == b.j && a.k == b.k;
     }
 };
@@ -353,7 +355,7 @@ public:
         if (cap_ == 0) return true;  // 0 は「上限なし」
         std::uint64_t cur = used_.load(std::memory_order_relaxed);
         for (;;) {
-            if (cur + n > cap_) {
+            if (cur > cap_ || n > cap_ - cur) {
                 exhausted_.store(true, std::memory_order_relaxed);
                 return false;
             }
