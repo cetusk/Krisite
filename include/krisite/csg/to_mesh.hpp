@@ -514,7 +514,9 @@ inline SoupMesh to_mesh(const PolySoup& s, const ToMeshOptions& opt = {},
     std::vector<TripleSlot> key_table(init_cap);
     std::vector<std::array<PlaneId, 3>> point_key;
     point_key.reserve(s.polys.size() * 2);
-    std::vector<std::vector<std::uint32_t>> raw(s.polys.size());
+    std::vector<std::uint32_t> raw_off(s.polys.size() + 1, 0);
+    std::vector<std::uint32_t> raw_items;
+    raw_items.reserve(s.polys.size() * 4);
 
     auto intern_key = [&](const std::array<PlaneId, 3>& k) -> std::uint32_t {
         if ((point_key.size() + 1) * 10 >= key_table.size() * 7) {
@@ -545,35 +547,42 @@ inline SoupMesh to_mesh(const PolySoup& s, const ToMeshOptions& opt = {},
     };
 
     for (std::size_t pi = 0; pi < s.polys.size(); ++pi) {
+        raw_off[pi] = static_cast<std::uint32_t>(raw_items.size());
         const Fragment& f = s.polys[pi].frag;
         const std::size_t n = vertex_count(f);
-        raw[pi].reserve(n);
         for (std::size_t i = 0; i < n; ++i) {
             std::array<PlaneId, 3> k{f.support, f.edge[(i + n - 1) % n], f.edge[i]};
             std::sort(k.begin(), k.end());
-            raw[pi].push_back(intern_key(k));
+            raw_items.push_back(intern_key(k));
         }
     }
+    raw_off[s.polys.size()] = static_cast<std::uint32_t>(raw_items.size());
 
     std::vector<geom::HPointD> points(point_key.size());
     std::vector<geom::detail::ApproxPt> approx(point_key.size());
     std::vector<std::uint64_t> pt_hash(point_key.size());
     std::vector<char> pt_hashed(point_key.size());
-    const auto construct_work = [&](std::size_t id, unsigned) {
-        const auto& k = point_key[id];
-        const geom::HPointD p =
-            geom::intersect3(s.table.at(k[0]), s.table.at(k[1]), s.table.at(k[2]));
-        KRISITE_CHECK(!arith::is_zero(p.w), "to_mesh: 構成点の w == 0（退化交点）");
-        points[id] = p;
-        approx[id] = geom::detail::make_approx_pt(p);
-        std::uint64_t h = 0;
-        pt_hashed[id] = geom::detail::hpoint_projective_hash(p, &h) ? 1 : 0;
-        pt_hash[id] = h;
+    const std::size_t n_pk = point_key.size();
+    const std::size_t c_chunks =
+        (nthreads > 1 && n_pk >= 256) ? std::min<std::size_t>(nthreads * 4, n_pk / 64) : 1;
+    const auto construct_chunk = [&](std::size_t c, unsigned) {
+        const std::size_t lo = (n_pk * c) / c_chunks;
+        const std::size_t hi = (n_pk * (c + 1)) / c_chunks;
+        for (std::size_t id = lo; id < hi; ++id) {
+            const auto& k = point_key[id];
+            const geom::HPointD p =
+                geom::intersect3(s.table.at(k[0]), s.table.at(k[1]), s.table.at(k[2]));
+            KRISITE_CHECK(!arith::is_zero(p.w), "to_mesh: 構成点の w == 0（退化交点）");
+            points[id] = p;
+            approx[id] = geom::detail::make_approx_pt(p);
+        }
+        geom::detail::hpoint_projective_hash_batch(points.data() + lo, hi - lo, pt_hash.data() + lo,
+                                                   pt_hashed.data() + lo);
     };
-    if (nthreads > 1 && point_key.size() >= 256) {
-        pool.run(point_key.size(), construct_work);
-    } else {
-        for (std::size_t id = 0; id < point_key.size(); ++id) construct_work(id, 0u);
+    if (c_chunks > 1) {
+        pool.run(c_chunks, construct_chunk, 1);
+    } else if (n_pk > 0) {
+        construct_chunk(0, 0u);
     }
     st.constructed_points = points.size();
     st.ms_construct = lap(t_stage);
@@ -802,8 +811,10 @@ inline SoupMesh to_mesh(const PolySoup& s, const ToMeshOptions& opt = {},
     pool.run(s.polys.size(), [&](std::size_t pi, unsigned tid) {
         const Fragment& f = s.polys[pi].frag;
         std::vector<std::uint32_t> poly;
-        poly.reserve(raw[pi].size());
-        for (std::uint32_t v : raw[pi]) poly.push_back(remap[v]);
+        const std::uint32_t rb = raw_off[pi];
+        const std::uint32_t re = raw_off[pi + 1];
+        poly.reserve(re - rb);
+        for (std::uint32_t ri = rb; ri < re; ++ri) poly.push_back(remap[raw_items[ri]]);
         if (poly.size() < 3) return;
         std::vector<PlaneId> edge = f.edge;
         TJunctionStats& t = tl_t[tid];

@@ -739,6 +739,57 @@ inline bool hpoint_projective_hash(const HPointD& p, std::uint64_t* out_hash) no
     return true;
 }
 
+/// Montgomery バッチ逆元により、複数点の射影ハッシュを一括計算する。
+/// 各点の出力ハッシュは `hpoint_projective_hash` とビット単位で完全に同一。
+template <class GetPt>
+inline void hpoint_projective_hash_batch_get(std::size_t n, GetPt&& get_pt, std::uint64_t* out_hash,
+                                             char* out_ok) noexcept {
+    constexpr std::size_t kBlk = 256;
+    std::uint64_t rw[kBlk];
+    std::uint64_t pref[kBlk];
+    std::uint16_t nz_idx[kBlk];
+    for (std::size_t base = 0; base < n; base += kBlk) {
+        const std::size_t m = ((n - base) < kBlk) ? (n - base) : kBlk;
+        std::size_t k = 0;
+        std::uint64_t acc = 1;
+        for (std::size_t j = 0; j < m; ++j) {
+            const std::uint64_t r = proj_reduce_mod_p(get_pt(base + j).w);
+            rw[j] = r;
+            if (r == 0) {
+                out_ok[base + j] = 0;
+                out_hash[base + j] = 0;
+            } else {
+                nz_idx[k] = static_cast<std::uint16_t>(j);
+                acc = (k == 0) ? r : proj_mod_mul(acc, r);
+                pref[k] = acc;
+                ++k;
+            }
+        }
+        if (k == 0) continue;
+        std::uint64_t inv_all = proj_mod_inv(acc);
+        for (std::size_t t = k; t-- > 0;) {
+            const std::size_t j = nz_idx[t];
+            const std::uint64_t inv = (t == 0) ? inv_all : proj_mod_mul(inv_all, pref[t - 1]);
+            inv_all = proj_mod_mul(inv_all, rw[j]);
+            const HPointD& p = get_pt(base + j);
+            const std::uint64_t nx = proj_mod_mul(proj_reduce_mod_p(p.x), inv);
+            const std::uint64_t ny = proj_mod_mul(proj_reduce_mod_p(p.y), inv);
+            const std::uint64_t nz = proj_mod_mul(proj_reduce_mod_p(p.z), inv);
+            std::uint64_t h = proj_splitmix64(nx ^ 0x100000001b3ULL);
+            h = proj_splitmix64(h ^ ny);
+            h = proj_splitmix64(h ^ nz);
+            out_hash[base + j] = h;
+            out_ok[base + j] = 1;
+        }
+    }
+}
+
+inline void hpoint_projective_hash_batch(const HPointD* pts, std::size_t n, std::uint64_t* out_hash,
+                                         char* out_ok) noexcept {
+    hpoint_projective_hash_batch_get(
+        n, [pts](std::size_t i) noexcept -> const HPointD& { return pts[i]; }, out_hash, out_ok);
+}
+
 struct ApproxPt {
     double c[3];
     bool finite;

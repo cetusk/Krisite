@@ -1914,9 +1914,13 @@ inline PolySoup boolean(const PolySoup& X, const PolySoup& Y, BoolOp op, const B
             uniq_reps.reserve(lp.size());
             std::vector<std::uint32_t> lp_to_u(lp.size());
             std::vector<std::uint32_t> fallback_u;
+            std::vector<std::uint64_t> lp_hash(lp.size());
+            std::vector<char> lp_ok(lp.size());
+            geom::detail::hpoint_projective_hash_batch(lp.data(), lp.size(), lp_hash.data(),
+                                                       lp_ok.data());
             for (std::uint32_t i = 0; i < static_cast<std::uint32_t>(lp.size()); ++i) {
-                std::uint64_t h = 0;
-                if (geom::detail::hpoint_projective_hash(lp[i], &h)) {
+                const std::uint64_t h = lp_hash[i];
+                if (lp_ok[i] != 0) {
                     std::size_t pos = static_cast<std::size_t>(h) & pmask;
                     std::uint32_t found = 0xFFFFFFFFu;
                     while (true) {
@@ -1984,10 +1988,31 @@ inline PolySoup boolean(const PolySoup& X, const PolySoup& Y, BoolOp op, const B
                 u_to_cid[u] = cid;
                 const geom::HPointD& hp = lp[uniq_reps[u]];
                 bool on_bd = false;
-                for (int t = 0; t < 3 && !on_bd; ++t) {
-                    const auto ax = static_cast<geom::Axis>(t);
-                    on_bd = geom::cmp_axis_int(hp, bx.lo[t], ax) == 0 ||
-                            geom::cmp_axis_int(hp, bx.hi[t], ax) == 0;
+#if !defined(KRISITE_COUNT_PREDICATES)
+                const geom::detail::ApproxPt& ap = uapprox[u];
+                if (ap.finite) {
+                    constexpr double kBdEps = 64.0 * 1.1102230246251565e-16;
+                    for (int t = 0; t < 3 && !on_bd; ++t) {
+                        const double cv = ap.c[t];
+                        const double dlo = static_cast<double>(bx.lo[t]);
+                        const double dhi = static_cast<double>(bx.hi[t]);
+                        const bool near_lo =
+                            std::fabs(cv - dlo) <= kBdEps * (std::fabs(cv) + std::fabs(dlo));
+                        const bool near_hi =
+                            std::fabs(cv - dhi) <= kBdEps * (std::fabs(cv) + std::fabs(dhi));
+                        if (!near_lo && !near_hi) continue;
+                        const auto ax = static_cast<geom::Axis>(t);
+                        on_bd = (near_lo && geom::cmp_axis_int(hp, bx.lo[t], ax) == 0) ||
+                                (near_hi && geom::cmp_axis_int(hp, bx.hi[t], ax) == 0);
+                    }
+                } else
+#endif
+                {
+                    for (int t = 0; t < 3 && !on_bd; ++t) {
+                        const auto ax = static_cast<geom::Axis>(t);
+                        on_bd = geom::cmp_axis_int(hp, bx.lo[t], ax) == 0 ||
+                                geom::cmp_axis_int(hp, bx.hi[t], ax) == 0;
+                    }
                 }
                 outl.cls_pt.push_back(hp);
                 outl.cls_bd.push_back(on_bd ? 1 : 0);
@@ -2270,15 +2295,21 @@ inline PolySoup boolean(const PolySoup& X, const PolySoup& Y, BoolOp op, const B
             const std::size_t n_bd = bd.size();
             std::vector<std::uint64_t> bd_hash(n_bd);
             std::vector<char> bd_hashed(n_bd);
-            const auto hash_work = [&](std::size_t i, unsigned) {
-                std::uint64_t h = 0;
-                bd_hashed[i] = geom::detail::hpoint_projective_hash(*bd[i].p, &h) ? 1 : 0;
-                bd_hash[i] = h;
+            const std::size_t hchunks = (nthreads > 1 && n_bd >= 1024)
+                                            ? std::min<std::size_t>(nthreads * 4, n_bd / 256)
+                                            : 1;
+            const auto hash_chunk = [&](std::size_t c, unsigned) {
+                const std::size_t lo = (n_bd * c) / hchunks;
+                const std::size_t hi = (n_bd * (c + 1)) / hchunks;
+                geom::detail::hpoint_projective_hash_batch_get(
+                    hi - lo,
+                    [&](std::size_t i) noexcept -> const geom::HPointD& { return *bd[lo + i].p; },
+                    bd_hash.data() + lo, bd_hashed.data() + lo);
             };
-            if (nthreads > 1) {
-                pool.run(n_bd, hash_work);
+            if (hchunks > 1) {
+                pool.run(hchunks, hash_chunk, 1);
             } else {
-                for (std::size_t i = 0; i < n_bd; ++i) hash_work(i, 0u);
+                hash_chunk(0, 0u);
             }
             bool any_unhashed = false;
             for (std::size_t i = 0; i < n_bd; ++i) {
