@@ -635,33 +635,102 @@ inline std::vector<Tri> split_contacts(
         FlatEdgeMap& operator=(FlatEdgeMap&&) = delete;
         std::vector<std::size_t> tri_data;
         std::vector<FlatEdgeEntry> entries;
-        void build(const std::vector<Tri>& ts) {
+        void build(const std::vector<Tri>& ts, std::size_t vertex_count, par::ThreadPool* pool) {
             entries.clear();
             tri_data.clear();
+            const std::size_t n_raw = ts.size() * 3;
+            if (n_raw == 0) return;
             struct RawE {
                 VertexId a, b;
-                std::size_t tri;
+                std::uint32_t tri;
             };
-            std::vector<RawE> raw;
-            raw.reserve(ts.size() * 3);
-            for (std::size_t t = 0; t < ts.size(); ++t) {
-                for (int k = 0; k < 3; ++k) {
-                    const auto u = detail::undirected(ts[t][k], ts[t][(k + 1) % 3]);
-                    raw.push_back(RawE{u.first, u.second, t});
-                }
-            }
-            std::sort(raw.begin(), raw.end(), [](const RawE& x, const RawE& y) {
+            const auto cmp_raw = [](const RawE& x, const RawE& y) {
                 if (x.a != y.a) return x.a < y.a;
                 if (x.b != y.b) return x.b < y.b;
                 return x.tri < y.tri;
-            });
-            tri_data.resize(raw.size());
-            for (std::size_t i = 0; i < raw.size(); ++i) tri_data[i] = raw[i].tri;
-            entries.reserve(raw.size() / 2 + 1);
+            };
+            std::vector<RawE> raw(n_raw);
+            const bool use_par = (pool != nullptr && pool->size() > 1 && ts.size() >= 2048 &&
+                                  vertex_count > 0 && ts.size() <= 0xFFFFFFFFu);
+            if (use_par) {
+                // 単調バケット分割（a の範囲で分割するためマージ不要）+ 並列ソート
+                const std::size_t nb = std::min<std::size_t>(pool->size() * 4, vertex_count);
+                auto bkt_of = [nb, vertex_count](VertexId a) noexcept -> std::size_t {
+                    const std::size_t b =
+                        static_cast<std::size_t>((static_cast<std::uint64_t>(a) * nb) /
+                                                 static_cast<std::uint64_t>(vertex_count));
+                    return (b < nb) ? b : (nb - 1);
+                };
+                const std::size_t nchunks = pool->size();
+                std::vector<std::vector<std::size_t>> ccounts(nchunks,
+                                                              std::vector<std::size_t>(nb, 0));
+                pool->run(
+                    nchunks,
+                    [&](std::size_t c, unsigned) {
+                        const std::size_t t0 = (ts.size() * c) / nchunks;
+                        const std::size_t t1 = (ts.size() * (c + 1)) / nchunks;
+                        auto& cnt = ccounts[c];
+                        for (std::size_t t = t0; t < t1; ++t) {
+                            const Tri& tr = ts[t];
+                            for (int k = 0; k < 3; ++k) {
+                                const auto u = detail::undirected(tr[k], tr[(k + 1) % 3]);
+                                ++cnt[bkt_of(u.first)];
+                            }
+                        }
+                    },
+                    1);
+                std::vector<std::size_t> b_off(nb + 1, 0);
+                std::vector<std::vector<std::size_t>> cpos(nchunks,
+                                                           std::vector<std::size_t>(nb, 0));
+                std::size_t acc = 0;
+                for (std::size_t b = 0; b < nb; ++b) {
+                    b_off[b] = acc;
+                    for (std::size_t c = 0; c < nchunks; ++c) {
+                        cpos[c][b] = acc;
+                        acc += ccounts[c][b];
+                    }
+                }
+                b_off[nb] = acc;
+                pool->run(
+                    nchunks,
+                    [&](std::size_t c, unsigned) {
+                        const std::size_t t0 = (ts.size() * c) / nchunks;
+                        const std::size_t t1 = (ts.size() * (c + 1)) / nchunks;
+                        auto& pos = cpos[c];
+                        for (std::size_t t = t0; t < t1; ++t) {
+                            const Tri& tr = ts[t];
+                            const auto ti = static_cast<std::uint32_t>(t);
+                            for (int k = 0; k < 3; ++k) {
+                                const auto u = detail::undirected(tr[k], tr[(k + 1) % 3]);
+                                raw[pos[bkt_of(u.first)]++] = RawE{u.first, u.second, ti};
+                            }
+                        }
+                    },
+                    1);
+                pool->run(
+                    nb,
+                    [&](std::size_t b, unsigned) {
+                        std::sort(raw.begin() + static_cast<std::ptrdiff_t>(b_off[b]),
+                                  raw.begin() + static_cast<std::ptrdiff_t>(b_off[b + 1]), cmp_raw);
+                    },
+                    1);
+            } else {
+                std::size_t p = 0;
+                for (std::size_t t = 0; t < ts.size(); ++t) {
+                    for (int k = 0; k < 3; ++k) {
+                        const auto u = detail::undirected(ts[t][k], ts[t][(k + 1) % 3]);
+                        raw[p++] = RawE{u.first, u.second, static_cast<std::uint32_t>(t)};
+                    }
+                }
+                std::sort(raw.begin(), raw.end(), cmp_raw);
+            }
+            tri_data.resize(n_raw);
+            for (std::size_t i = 0; i < n_raw; ++i) tri_data[i] = raw[i].tri;
+            entries.reserve(n_raw / 2 + 1);
             const std::size_t* base = tri_data.data();
-            for (std::size_t i = 0; i < raw.size();) {
+            for (std::size_t i = 0; i < n_raw;) {
                 std::size_t j = i + 1;
-                while (j < raw.size() && raw[j].a == raw[i].a && raw[j].b == raw[i].b) ++j;
+                while (j < n_raw && raw[j].a == raw[i].a && raw[j].b == raw[i].b) ++j;
                 entries.push_back(FlatEdgeEntry{{raw[i].a, raw[i].b}, TriSpan{base + i, j - i}});
                 i = j;
             }
@@ -680,13 +749,35 @@ inline std::vector<Tri> split_contacts(
         }
     };
     FlatEdgeMap edge_tris;
-    edge_tris.build(tris);
+    edge_tris.build(tris, vertex_count, pool);
 
-    // ---- 頂点 → 接する三角形 ----
-    std::vector<std::vector<std::size_t>> at(vertex_count);
-    for (std::size_t t = 0; t < tris.size(); ++t) {
-        for (int k = 0; k < 3; ++k) at[tris[t][k]].push_back(t);
-    }
+    // ---- 頂点 → 接する三角形（フラット CSR 配列。頂点ごとのヒープ確保を排除）----
+    struct FlatVertTris {
+        std::vector<std::size_t> off;
+        std::vector<std::size_t> data;
+        void build(const std::vector<Tri>& ts, std::size_t vcnt) {
+            off.assign(vcnt + 1, 0);
+            for (std::size_t t = 0; t < ts.size(); ++t) {
+                ++off[ts[t][0] + 1];
+                ++off[ts[t][1] + 1];
+                ++off[ts[t][2] + 1];
+            }
+            for (std::size_t v = 0; v < vcnt; ++v) off[v + 1] += off[v];
+            data.resize(off[vcnt]);
+            std::vector<std::size_t> cur(off.begin(),
+                                         off.begin() + static_cast<std::ptrdiff_t>(vcnt));
+            for (std::size_t t = 0; t < ts.size(); ++t) {
+                data[cur[ts[t][0]]++] = t;
+                data[cur[ts[t][1]]++] = t;
+                data[cur[ts[t][2]]++] = t;
+            }
+        }
+        TriSpan operator[](std::size_t v) const noexcept {
+            return TriSpan{data.data() + off[v], off[v + 1] - off[v]};
+        }
+    };
+    FlatVertTris at;
+    at.build(tris, vertex_count);
 
     SplitStats st;
     st.ms_edges = ms_since(t_edges);
@@ -809,7 +900,7 @@ inline std::vector<Tri> split_contacts(
 
     const auto compute = [&](std::size_t v, unsigned tid) {
         fan_tid_seen[tid] = 1;
-        const std::vector<std::size_t>& inc = at[v];
+        const TriSpan inc = at[v];
         if (inc.size() < 2) return;
 #if defined(KRISITE_MUTATION_NO_EDGE_SPLIT)
         // SPEC-phase2 §9.3 の変異 8a: **辺の分裂だけを無効化**（頂点分裂は残す）。
@@ -915,7 +1006,7 @@ inline std::vector<Tri> split_contacts(
     const auto assign_ids = [&](std::size_t v) {
         const FanPlan& fp = plan[v];
         if (fp.fans <= 1) return;
-        const std::vector<std::size_t>& inc = at[v];
+        const TriSpan inc = at[v];
 
         ++st.split_vertices;
         st.max_fans = std::max(st.max_fans, fp.fans);
@@ -1079,7 +1170,7 @@ inline std::vector<Tri> split_contacts(
                                       std::size_t* fans2, std::size_t* fans) {
                     const std::size_t vv = static_cast<std::size_t>(v);
                     if (vv >= vertex_count) return;
-                    const std::vector<std::size_t>& lst = at[vv];
+                    const TriSpan lst = at[vv];
                     *inc = lst.size();
                     const auto idx = [&lst](std::size_t t) {
                         for (std::size_t i = 0; i < lst.size(); ++i) {
