@@ -47,6 +47,7 @@ krisite_add_test(predicates     geom/test_predicates.cpp)
 krisite_add_test(degenerate     geom/test_degenerate.cpp)
 krisite_add_test(plane_order    geom/test_plane_order.cpp)
 krisite_add_test(plane_box      geom/test_plane_box.cpp)
+krisite_add_test(quantize       geom/test_quantize.cpp)
 krisite_add_test(topology      mesh/test_topology.cpp)
 # **分裂の検証（増分計算）が従来経路と一致すること**（`IMPL-v2.md` §2）。
 # **コーパスは「偽を返す側」を一度も踏まない**ので、機会を作る入力をここに置く。
@@ -105,6 +106,7 @@ krisite_add_test(winding csg/test_winding.cpp)
 krisite_add_test(convex        csg/test_convex.cpp)
 # **並列化**（SPEC-phase4 §7）。決定性が主検出器。
 krisite_add_test(parallel      csg/test_parallel.cpp)
+krisite_add_test(query         csg/test_query.cpp)
 # **この検査は CPU を要求します**（`SPEC-phase4.md` §7.3）。
 #
 # 8 スレッドのプールが**実際に並列に走ったか**を統計で確かめる検査があり、

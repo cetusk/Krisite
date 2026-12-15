@@ -2,15 +2,16 @@
 #
 # Phase 0: 固定幅厳密整数演算と平面ベース述語（docs/SPEC-phase0.md）
 cmake_minimum_required(VERSION 3.20)
-project(Krisite VERSION 0.1.0 LANGUAGES CXX
+project(Krisite VERSION 0.2.0 LANGUAGES CXX
         DESCRIPTION "Exact, plane-based geometry for point clouds and meshes")
 
 # ---- オプション（README.md「CMake オプション」の表）--------------------------
 
-set(KRISITE_COORD_BITS 21 CACHE STRING "入力座標のビット幅 b")
+set(KRISITE_COORD_BITS 26 CACHE STRING "入力座標のビット幅 b")
 option(KRISITE_BUILD_TESTS "テストのビルド" ON)
 option(KRISITE_BUILD_TESTS_WITH_GMP "GMP 差分テスト（LGPL、テスト専用）" OFF)
 option(KRISITE_BUILD_BENCH "ベンチマークのビルド" OFF)
+option(KRISITE_BUILD_EXAMPLES "利用例のビルド" OFF)
 option(KRISITE_ENABLE_CUDA "オプションの CUDA GPU バックエンド（nvcc が必要、--fmad=false）" OFF)
 option(KRISITE_CHECKED_ARITH "全演算のオーバーフロー検査（Debug では自動で ON）" OFF)
 option(KRISITE_BUILD_MUTANTS "変異テスト（SPEC-phase1 §10.5）のビルド" OFF)
@@ -222,6 +223,10 @@ endif()
 
 if(KRISITE_BUILD_BENCH)
     add_subdirectory(bench)
+endif()
+
+if(KRISITE_BUILD_EXAMPLES)
+    add_subdirectory(examples)
 endif()
 
 message(STATUS "Krisite: b = ${KRISITE_COORD_BITS}, "

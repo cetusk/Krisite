@@ -1,6 +1,11 @@
-// Krisite — まとめてのインクルード（Phase 0）
+// Krisite — 公開アンブレラヘッダ（Phase 6 / v0.2.0）
 //
 // Krisite — exact, plane-based geometry for point clouds and meshes
+//
+// 既定の公開経路（Phase 3–6: PolySoup / soup_boolean / to_mesh / query / quantize /
+// self_intersect / ThreadPool / 任意の CUDA GPU バックエンド境界）をまとめて提供します。
+// Phase 1–2 の二項正解器経路が必要な場合のみ `krisite/csg/boolean.hpp` を個別に
+// インクルードしてください。
 #ifndef KRISITE_KRISITE_HPP
 #define KRISITE_KRISITE_HPP
 
@@ -8,17 +13,21 @@
 #include "krisite/arith/intrinsics.hpp"
 #include "krisite/arith/ops.hpp"
 #include "krisite/config.hpp"
-#include "krisite/csg/boolean.hpp"
-#include "krisite/csg/faces.hpp"
-#include "krisite/csg/fragment.hpp"
 #include "krisite/csg/plane_table.hpp"
+#include "krisite/csg/polysoup.hpp"
+#include "krisite/csg/query.hpp"
+#include "krisite/csg/soup_boolean.hpp"
+#include "krisite/csg/to_mesh.hpp"
 #include "krisite/geom/plane.hpp"
 #include "krisite/geom/point.hpp"
 #include "krisite/geom/predicates.hpp"
+#include "krisite/geom/quantize.hpp"
 #include "krisite/geom/widths.hpp"
+#include "krisite/gpu/gpu_backend.hpp"
+#include "krisite/mesh/self_intersect.hpp"
 #include "krisite/mesh/topology.hpp"
 #include "krisite/mesh/tri_mesh.hpp"
-#include "krisite/octree/uniform_grid.hpp"
+#include "krisite/par/thread_pool.hpp"
 
 namespace kri = krisite;
 

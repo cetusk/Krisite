@@ -139,7 +139,7 @@ ctest --test-dir build --output-on-failure
 
 | Option | Default | Meaning |
 |---|---|---|
-| `KRISITE_COORD_BITS` | 21 | Input coordinate bit width `b` |
+| `KRISITE_COORD_BITS` | **26** | Input coordinate bit width `b` (default 26; `21` remains selectable for 64-bit Morton codecs) |
 | `KRISITE_CHECKED_ARITH` | ON in Debug | Overflow checking on every operation (independent of `NDEBUG`) |
 | `KRISITE_BUILD_TESTS` | ON | Build the tests |
 | `KRISITE_BUILD_TESTS_WITH_GMP` | **OFF** | GMP differential tests (LGPL, tests only) |
@@ -148,6 +148,7 @@ ctest --test-dir build --output-on-failure
 | `KRISITE_DEFAULT_ADAPTIVE` | OFF | Make adaptive subdivision the default |
 | `KRISITE_DEFAULT_THREADS` | 1 | Default for `BoolOptions::threads` |
 | `KRISITE_BUILD_BENCH` | OFF | Build the benchmarks |
+| `KRISITE_BUILD_EXAMPLES` | OFF | Build usage examples (`examples/basic_boolean.cpp`) |
 | `KRISITE_ENABLE_CUDA` | **OFF** | Optional CUDA GPU backend (requires `nvcc`, `--fmad=false`, bit-exact with CPU) |
 | `KRISITE_INSTALL` | ON when top-level | Generate header-only package install/export targets |
 
