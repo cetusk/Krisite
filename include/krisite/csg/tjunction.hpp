@@ -27,6 +27,7 @@
 
 #include <algorithm>
 #include <array>
+#include <cmath>
 #include <cstdint>
 #include <map>
 #include <unordered_map>
@@ -257,7 +258,7 @@ public:
                const std::vector<octree::Aabb>& box, const std::vector<PlaneId>& support,
                const std::vector<std::uint8_t>& cell_depth, par::ThreadPool* pool = nullptr,
                std::size_t* locate_tests = nullptr, std::size_t* group_tests = nullptr,
-               bool sort_candidates = true) {
+               bool sort_candidates = true, const geom::detail::ApproxPt* v_approx = nullptr) {
         slot_.assign(box.size(), kNoGroup);
         group_.clear();
         if (box.empty() || verts.empty()) return false;
@@ -306,46 +307,87 @@ public:
         }
 
         // ---- 2. 頂点を葉に配る。**閉じた箱**なので、面に載る頂点は複数の葉に入る ----
-        std::vector<std::vector<std::uint32_t>> bucket(leaf_id.size());
-        for (std::uint32_t v = 0; v < verts.size(); ++v) {
+        struct VertLeaves {
+            std::uint32_t ids[8];
+            std::uint8_t n = 0;
+            std::uint32_t tests = 0;
+        };
+        std::vector<VertLeaves> v_leaves(verts.size());
+        const auto locate_work = [&](std::size_t v_idx, unsigned) {
+            const std::uint32_t v = static_cast<std::uint32_t>(v_idx);
+            VertLeaves& vl = v_leaves[v];
             std::uint32_t lo3[3], hi3[3];
+            std::uint32_t tcnt = 0;
+            const std::uint32_t ncells = 1u << dmax;
+            const std::int64_t step = (1LL << kCoordBits) >> dmax;
             for (int ax = 0; ax < 3; ++ax) {
                 const geom::Axis A = (ax == 0)   ? geom::Axis::X
                                      : (ax == 1) ? geom::Axis::Y
                                                  : geom::Axis::Z;
-                // 最大深度の格子で、cell_bound(dmax, m) <= v となる最大の m
-                std::uint32_t lo = 0, hi = 1u << dmax;
-                while (lo < hi) {
-                    const std::uint32_t mid = lo + (hi - lo + 1) / 2;
-                    if (locate_tests != nullptr) ++*locate_tests;
-                    if (geom::side(geom::plane_axis_aligned(A, octree::cell_bound(dmax, mid)),
-                                   verts[v]) >= 0) {
-                        lo = mid;
-                    } else {
-                        hi = mid - 1;
+                std::int64_t fl = 0, ce = 0;
+                if (geom::axis_floor_ceil(verts[v], A, fl, ce)) {
+                    ++tcnt;
+                    std::uint32_t m = 0;
+                    if (fl > kCoordMin) {
+                        const std::uint64_t q = static_cast<std::uint64_t>(fl - kCoordMin) /
+                                                static_cast<std::uint64_t>(step);
+                        m = (q >= ncells) ? (ncells - 1) : static_cast<std::uint32_t>(q);
                     }
+                    const bool on_line = (fl == ce) && (fl == octree::cell_bound(dmax, m));
+                    lo3[ax] = (on_line && m > 0) ? m - 1 : m;
+                    hi3[ax] = m;
+                } else {
+                    std::uint32_t lo = 0, hi = ncells;
+                    while (lo < hi) {
+                        const std::uint32_t mid = lo + (hi - lo + 1) / 2;
+                        ++tcnt;
+                        if (geom::cmp_axis_int(verts[v], octree::cell_bound(dmax, mid), A) >= 0) {
+                            lo = mid;
+                        } else {
+                            hi = mid - 1;
+                        }
+                    }
+                    const std::uint32_t m = (lo >= ncells) ? (ncells - 1) : lo;
+                    ++tcnt;
+                    const bool on_line =
+                        geom::cmp_axis_int(verts[v], octree::cell_bound(dmax, m), A) == 0;
+                    lo3[ax] = (on_line && m > 0) ? m - 1 : m;
+                    hi3[ax] = m;
                 }
-                const std::uint32_t m = (lo >= (1u << dmax)) ? (1u << dmax) - 1 : lo;
-                if (locate_tests != nullptr) ++*locate_tests;
-                const bool on_line =
-                    geom::side(geom::plane_axis_aligned(A, octree::cell_bound(dmax, m)),
-                               verts[v]) == 0;
-                lo3[ax] = (on_line && m > 0) ? m - 1 : m;
-                hi3[ax] = m;
             }
+            vl.tests = tcnt;
             for (std::uint32_t i = lo3[0]; i <= hi3[0]; ++i)
                 for (std::uint32_t j = lo3[1]; j <= hi3[1]; ++j)
                     for (std::uint32_t k = lo3[2]; k <= hi3[2]; ++k) {
-                        // 最大深度のセルから、それを含む葉へ上る（葉は空間を分割する）
                         for (unsigned d = 0; d <= dmax; ++d) {
                             const unsigned sh = dmax - d;
                             auto it = leaf_id.find(leaf_key(d, i >> sh, j >> sh, k >> sh));
                             if (it == leaf_id.end()) continue;
-                            std::vector<std::uint32_t>& b = bucket[it->second];
-                            if (b.empty() || b.back() != v) b.push_back(v);
+                            const std::uint32_t lid = it->second;
+                            bool dup = false;
+                            for (std::uint8_t u = 0; u < vl.n; ++u) {
+                                if (vl.ids[u] == lid) {
+                                    dup = true;
+                                    break;
+                                }
+                            }
+                            if (!dup) vl.ids[vl.n++] = lid;
                             break;
                         }
                     }
+        };
+        if (pool != nullptr) {
+            pool->run(verts.size(), locate_work);
+        } else {
+            for (std::size_t v = 0; v < verts.size(); ++v) locate_work(v, 0u);
+        }
+        std::vector<std::vector<std::uint32_t>> bucket(leaf_id.size());
+        for (std::uint32_t v = 0; v < static_cast<std::uint32_t>(verts.size()); ++v) {
+            const VertLeaves& vl = v_leaves[v];
+            if (locate_tests != nullptr) *locate_tests += vl.tests;
+            for (std::uint8_t u = 0; u < vl.n; ++u) {
+                bucket[vl.ids[u]].push_back(v);
+            }
         }
 
         // ---- 3. (葉, 支持平面) の組ごとに、載っている頂点を集める ----
@@ -368,27 +410,57 @@ public:
         const auto work = [&](std::size_t g, unsigned) {
             const geom::PlaneD& pl = table.at(gkey[g].second);
             std::vector<std::uint32_t>& out = group_[g];
-            for (std::uint32_t v : bucket[gkey[g].first]) {
-                if (geom::side(pl, verts[v]) == 0) out.push_back(v);
+#if !defined(KRISITE_COUNT_PREDICATES)
+            if (v_approx != nullptr) {
+                const double da = geom::detail::to_double_approx(pl.a);
+                const double db = geom::detail::to_double_approx(pl.b);
+                const double dc = geom::detail::to_double_approx(pl.c);
+                const double dd = geom::detail::to_double_approx(pl.d);
+                constexpr double kSideEps = 128.0 * 1.1102230246251565e-16;
+                for (std::uint32_t v : bucket[gkey[g].first]) {
+                    const geom::detail::ApproxPt& ap = v_approx[v];
+                    if (ap.finite) {
+                        const double p0 = da * ap.c[0];
+                        const double p1 = db * ap.c[1];
+                        const double p2 = dc * ap.c[2];
+                        const double sum = (p0 + p1) + (p2 + dd);
+                        const double mag =
+                            (std::fabs(p0) + std::fabs(p1)) + (std::fabs(p2) + std::fabs(dd));
+                        if (std::isfinite(mag) && std::fabs(sum) > kSideEps * mag) continue;
+                    }
+                    if (geom::side(pl, verts[v]) == 0) out.push_back(v);
+                }
+            } else
+#endif
+            {
+                for (std::uint32_t v : bucket[gkey[g].first]) {
+                    if (geom::side(pl, verts[v]) == 0) out.push_back(v);
+                }
             }
-            // ---- ★ 候補を X 軸で整列する（`DESIGN-phase5-hotspots.md` §13、案 (b2)）----
-            //
-            // **T 解決の照合は、多角形の X 区間の外にある候補を全部飛ばせます。**
-            // **整列してあれば二分探索で飛ばせるので、群ごとに 1 回整列すれば、
-            // その群の全多角形で使い回せます**（群あたり 5.6〜13.7 多角形）。
-            //
-            // **軸は X に固定します**（`SPEC-phase5.md` §5.11）。
-            // **3 軸の削減率がほぼ同じ**（83.6 / 83.9 / 83.9、95.8 / 95.2 / 95.8）で、
-            // **実行時に選ぶと非決定的になります**（削減率は測らないと分からない）。
-            //
-            // **同じ X を持つ候補は頂点 ID で決めます。** `cmp_h` は同値に順序を
-            // 付けないので、**決めないと入力の並び次第で順序が変わります**
-            // （`SPEC-phase4.md` §4.4 と同じ形）。
             if (sort_candidates) {
-                std::sort(out.begin(), out.end(), [&verts](std::uint32_t a, std::uint32_t b) {
-                    const int c = geom::cmp_h(verts[a], verts[b], geom::Axis::X);
-                    return (c != 0) ? (c < 0) : (a < b);
-                });
+#if !defined(KRISITE_COUNT_PREDICATES)
+                if (v_approx != nullptr) {
+                    constexpr double kCmpEps = 64.0 * 1.1102230246251565e-16;
+                    std::sort(out.begin(), out.end(),
+                              [&verts, v_approx](std::uint32_t a, std::uint32_t b) {
+                                  const geom::detail::ApproxPt& pa = v_approx[a];
+                                  const geom::detail::ApproxPt& pb = v_approx[b];
+                                  if (pa.finite && pb.finite) {
+                                      const double diff = pa.c[0] - pb.c[0];
+                                      const double mag = std::fabs(pa.c[0]) + std::fabs(pb.c[0]);
+                                      if (std::fabs(diff) > kCmpEps * mag) return diff < 0.0;
+                                  }
+                                  const int c = geom::cmp_h(verts[a], verts[b], geom::Axis::X);
+                                  return (c != 0) ? (c < 0) : (a < b);
+                              });
+                } else
+#endif
+                {
+                    std::sort(out.begin(), out.end(), [&verts](std::uint32_t a, std::uint32_t b) {
+                        const int c = geom::cmp_h(verts[a], verts[b], geom::Axis::X);
+                        return (c != 0) ? (c < 0) : (a < b);
+                    });
+                }
             }
             // **計測は群ごとのスロットに書きます**（並列区間なので原子操作を避ける。
             // `__atomic_*` は GCC / Clang の組み込みで、**MSVC にありません**）
@@ -490,7 +562,8 @@ inline TPolygon insert_t_vertices_with(
     const std::vector<std::uint32_t>& cand_in, const std::vector<PlaneId>& edge,
     const std::vector<std::uint32_t>& poly, TJunctionStats* stats = nullptr,
     const std::vector<char>* from_cache = nullptr, bool scan_per_edge = false,
-    bool count_box_reject = false, bool sorted_cand = false) {
+    bool count_box_reject = false, bool sorted_cand = false,
+    const geom::detail::ApproxPt* v_approx = nullptr) {
     KRISITE_CHECK(poly.size() == edge.size(), "insert_t_vertices: 頂点数と辺数が違う");
     const std::size_t n = poly.size();
 
@@ -600,18 +673,24 @@ inline TPolygon insert_t_vertices_with(
             if (geom::cmp_h(verts[poly[j]], verts[poly[hi_i]], geom::Axis::X) > 0) hi_i = j;
         }
         // **閉区間 [lo, hi]。** 端と同じ X を持つ候補も残します
-        const auto lower =
-            std::lower_bound(cand_in.begin(), cand_in.end(), poly[lo_i],
-                             [&verts, stats](std::uint32_t a, std::uint32_t key) {
-                                 if (stats) ++stats->box_cmp_tests;
-                                 return geom::cmp_h(verts[a], verts[key], geom::Axis::X) < 0;
-                             });
-        const auto upper =
-            std::upper_bound(cand_in.begin(), cand_in.end(), poly[hi_i],
-                             [&verts, stats](std::uint32_t key, std::uint32_t a) {
-                                 if (stats) ++stats->box_cmp_tests;
-                                 return geom::cmp_h(verts[key], verts[a], geom::Axis::X) < 0;
-                             });
+        const auto cmp_x_lt = [&](std::uint32_t a, std::uint32_t b) {
+            if (stats) ++stats->box_cmp_tests;
+#if !defined(KRISITE_COUNT_PREDICATES)
+            if (v_approx != nullptr) {
+                constexpr double kCmpEps = 64.0 * 1.1102230246251565e-16;
+                const geom::detail::ApproxPt& pa = v_approx[a];
+                const geom::detail::ApproxPt& pb = v_approx[b];
+                if (pa.finite && pb.finite) {
+                    const double diff = pa.c[0] - pb.c[0];
+                    const double mag = std::fabs(pa.c[0]) + std::fabs(pb.c[0]);
+                    if (std::fabs(diff) > kCmpEps * mag) return diff < 0.0;
+                }
+            }
+#endif
+            return geom::cmp_h(verts[a], verts[b], geom::Axis::X) < 0;
+        };
+        const auto lower = std::lower_bound(cand_in.begin(), cand_in.end(), poly[lo_i], cmp_x_lt);
+        const auto upper = std::upper_bound(cand_in.begin(), cand_in.end(), poly[hi_i], cmp_x_lt);
         c_begin = static_cast<std::size_t>(lower - cand_in.begin());
         c_end = static_cast<std::size_t>(upper - cand_in.begin());
         if (stats) stats->cand_skipped_by_range += cand_in.size() - (c_end - c_begin);
@@ -619,18 +698,69 @@ inline TPolygon insert_t_vertices_with(
 
     if (!cand_in.empty() && !scan_per_edge) {
         if (stats) ++stats->cand_scans;
-        for (std::size_t ci = c_begin; ci < c_end; ++ci) {
-            const std::uint32_t v = cand_in[ci];
+#if !defined(KRISITE_COUNT_PREDICATES)
+        if (v_approx != nullptr && c_begin < c_end) {
+            struct EdgePlaneD {
+                double a, b, c, d;
+                const geom::PlaneD* pl;
+            };
+            EdgePlaneD stack_eps[16];
+            std::vector<EdgePlaneD> heap_eps;
+            EdgePlaneD* eps = stack_eps;
+            if (n > 16) {
+                heap_eps.resize(n);
+                eps = heap_eps.data();
+            }
             for (std::size_t j = 0; j < n; ++j) {
-                const std::uint32_t a = poly[j];
-                const std::uint32_t b = poly[(j + 1) % n];
-                if (v == a || v == b) continue;
-                if (stats) ++stats->side_tests;
-                if (geom::side(table.at(edge[j]), verts[v]) != 0) continue;
-                if (stats) ++stats->between_tests;
-                if (detail::strictly_between(verts[a], verts[b], verts[v])) {
-                    on_edge[j].push_back(v);
-                    break;
+                const geom::PlaneD& pl = table.at(edge[j]);
+                eps[j] = EdgePlaneD{geom::detail::to_double_approx(pl.a),
+                                    geom::detail::to_double_approx(pl.b),
+                                    geom::detail::to_double_approx(pl.c),
+                                    geom::detail::to_double_approx(pl.d), &pl};
+            }
+            constexpr double kSideEps = 128.0 * 1.1102230246251565e-16;
+            for (std::size_t ci = c_begin; ci < c_end; ++ci) {
+                const std::uint32_t v = cand_in[ci];
+                const geom::detail::ApproxPt& ap = v_approx[v];
+                for (std::size_t j = 0; j < n; ++j) {
+                    const std::uint32_t a = poly[j];
+                    const std::uint32_t b = poly[(j + 1) % n];
+                    if (v == a || v == b) continue;
+                    if (stats) ++stats->side_tests;
+                    if (ap.finite) {
+                        const EdgePlaneD& ep = eps[j];
+                        const double p0 = ep.a * ap.c[0];
+                        const double p1 = ep.b * ap.c[1];
+                        const double p2 = ep.c * ap.c[2];
+                        const double sum = (p0 + p1) + (p2 + ep.d);
+                        const double mag =
+                            (std::fabs(p0) + std::fabs(p1)) + (std::fabs(p2) + std::fabs(ep.d));
+                        if (std::isfinite(mag) && std::fabs(sum) > kSideEps * mag) continue;
+                    }
+                    if (geom::side(*eps[j].pl, verts[v]) != 0) continue;
+                    if (stats) ++stats->between_tests;
+                    if (detail::strictly_between(verts[a], verts[b], verts[v])) {
+                        on_edge[j].push_back(v);
+                        break;
+                    }
+                }
+            }
+        } else
+#endif
+        {
+            for (std::size_t ci = c_begin; ci < c_end; ++ci) {
+                const std::uint32_t v = cand_in[ci];
+                for (std::size_t j = 0; j < n; ++j) {
+                    const std::uint32_t a = poly[j];
+                    const std::uint32_t b = poly[(j + 1) % n];
+                    if (v == a || v == b) continue;
+                    if (stats) ++stats->side_tests;
+                    if (geom::side(table.at(edge[j]), verts[v]) != 0) continue;
+                    if (stats) ++stats->between_tests;
+                    if (detail::strictly_between(verts[a], verts[b], verts[v])) {
+                        on_edge[j].push_back(v);
+                        break;
+                    }
                 }
             }
         }

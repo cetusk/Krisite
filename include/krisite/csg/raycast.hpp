@@ -214,6 +214,7 @@ inline void winding_split(const mesh::TriMesh& m, const Point& p, const geom::Pl
     *c_back = 0;
     int sheet_strict = 0, n_strict = 0, sheet_edge = 0;
     bool any_edge = false;
+    std::size_t sheet_edge_max_j = 0;
 
     // **レイの軸は、基準平面の法線が非零な軸から選びます。**
     // レイがシートと平行だと、どちら側が跨ぐかを決められません（実際に踏みました）。
@@ -228,22 +229,28 @@ inline void winding_split(const mesh::TriMesh& m, const Point& p, const geom::Pl
     const RayIndex* idx = sup.index[static_cast<int>(along)];
     if (idx != nullptr && !idx->ready()) idx = nullptr;
 
+    const geom::Axis uu = detail::proj_u(along);
+    const geom::Axis vv = detail::proj_v(along);
+    std::int64_t p_fl[3] = {0, 0, 0}, p_ce[3] = {0, 0, 0};
+    bool have_fc = false;
+    if (sup.prefilter || idx != nullptr) {
+        have_fc = geom::axis_floor_ceil(p, geom::Axis::X, p_fl[0], p_ce[0]) &&
+                  geom::axis_floor_ceil(p, geom::Axis::Y, p_fl[1], p_ce[1]) &&
+                  geom::axis_floor_ceil(p, geom::Axis::Z, p_fl[2], p_ce[2]);
+    }
+    const int ai = static_cast<int>(along);
+    const int ui = static_cast<int>(uu);
+    const int vi = static_cast<int>(vv);
+
     auto visit = [&](std::size_t j) {
         const mesh::Tri& t = m.triangles[j];
         const geom::IPoint& a = m.vertices[t[0]];
         const geom::IPoint& b = m.vertices[t[1]];
         const geom::IPoint& c = m.vertices[t[2]];
-        const geom::PlaneD pl =
-            (sup.planes != nullptr) ? sup.planes[j] : geom::plane_from_triangle(a, b, c);
-        if (geom::is_degenerate(pl)) return;
 
         // ---- ★ D-2 → D-1 の前判定（`prefilter` が真のときだけ）--------------------
-        //
-        // **順序は D-2 が先です。** 1 回の比較で 42〜45% を落としてから、
-        // D-1 の 2.3〜2.7 回を残りに掛けるほうが安い（`BENCH.md` の実測）。
+        // 平面 `sup.planes[j]`（112B）を触る前に 5 回の整数比較で 99% の非交差候補を落とす。
         if (sup.prefilter) {
-            // **D-2**: 三角形が丸ごとレイの手前にあるなら、前方では交わりません。
-            // **境界は残します**（`>` であって `>=` ではない）。
             std::int64_t amax = static_cast<std::int64_t>(detail::comp(a, along));
             {
                 const std::int64_t b1 = static_cast<std::int64_t>(detail::comp(b, along));
@@ -251,24 +258,43 @@ inline void winding_split(const mesh::TriMesh& m, const Point& p, const geom::Pl
                 if (b1 > amax) amax = b1;
                 if (c1 > amax) amax = c1;
             }
-            if (geom::cmp_axis_int(p, amax, along) > 0) return;
-            // **D-1**: 投影した AABB の外なら交わりません。**境界は残します。**
-            const geom::Axis uu = detail::proj_u(along), vv = detail::proj_v(along);
+            if (have_fc) {
+                if (p_ce[ai] > amax) return;
+            } else {
+                if (geom::cmp_axis_int(p, amax, along) > 0) return;
+            }
             std::int64_t ulo = static_cast<std::int64_t>(detail::comp(a, uu)), uhi = ulo;
             std::int64_t vlo = static_cast<std::int64_t>(detail::comp(a, vv)), vhi = vlo;
-            for (const geom::IPoint* qq : {&b, &c}) {
-                const std::int64_t cu = static_cast<std::int64_t>(detail::comp(*qq, uu));
-                const std::int64_t cv = static_cast<std::int64_t>(detail::comp(*qq, vv));
-                if (cu < ulo) ulo = cu;
-                if (cu > uhi) uhi = cu;
-                if (cv < vlo) vlo = cv;
-                if (cv > vhi) vhi = cv;
+            const std::int64_t bu = static_cast<std::int64_t>(detail::comp(b, uu));
+            const std::int64_t cu = static_cast<std::int64_t>(detail::comp(c, uu));
+            if (bu < ulo) ulo = bu;
+            if (bu > uhi) uhi = bu;
+            if (cu < ulo) ulo = cu;
+            if (cu > uhi) uhi = cu;
+            if (have_fc) {
+                if (p_fl[ui] < ulo || p_ce[ui] > uhi) return;
+            } else {
+                if (geom::cmp_axis_int(p, ulo, uu) < 0) return;
+                if (geom::cmp_axis_int(p, uhi, uu) > 0) return;
             }
-            if (geom::cmp_axis_int(p, ulo, uu) < 0) return;
-            if (geom::cmp_axis_int(p, uhi, uu) > 0) return;
-            if (geom::cmp_axis_int(p, vlo, vv) < 0) return;
-            if (geom::cmp_axis_int(p, vhi, vv) > 0) return;
+            const std::int64_t bv = static_cast<std::int64_t>(detail::comp(b, vv));
+            const std::int64_t cv = static_cast<std::int64_t>(detail::comp(c, vv));
+            if (bv < vlo) vlo = bv;
+            if (bv > vhi) vhi = bv;
+            if (cv < vlo) vlo = cv;
+            if (cv > vhi) vhi = cv;
+            if (have_fc) {
+                if (p_fl[vi] < vlo || p_ce[vi] > vhi) return;
+            } else {
+                if (geom::cmp_axis_int(p, vlo, vv) < 0) return;
+                if (geom::cmp_axis_int(p, vhi, vv) > 0) return;
+            }
         }
+
+        geom::PlaneD pl_tmp;
+        const geom::PlaneD& pl =
+            (sup.planes != nullptr) ? sup.planes[j] : (pl_tmp = geom::plane_from_triangle(a, b, c));
+        if (geom::is_degenerate(pl)) return;
 
         if (sup.kept != nullptr) ++*sup.kept;
 
@@ -358,8 +384,11 @@ inline void winding_split(const mesh::TriMesh& m, const Point& p, const geom::Pl
             sheet_strict += contrib;
             ++n_strict;
         } else {
-            any_edge = true;
-            sheet_edge = contrib;
+            if (!any_edge || j >= sheet_edge_max_j) {
+                any_edge = true;
+                sheet_edge_max_j = j;
+                sheet_edge = contrib;
+            }
         }
     };
 
@@ -368,30 +397,37 @@ inline void winding_split(const mesh::TriMesh& m, const Point& p, const geom::Pl
         for (std::size_t j = 0; j < m.triangles.size(); ++j) visit(j);
         visited = m.triangles.size();
     } else {
-        // **昇順にマージします。** `sheet_edge` は「最後に見た 1 枚」で決まるので、
-        // **全走査と同じ順序でなければ出力が変わり得ます。**
-        //
-        // 段は互いに素なので、段ごとの区間を k 路マージすれば昇順になります
-        // （段は 11 以下。`uint32` の比較 11 回は、述語 1 回より十分安い）。
-        const std::uint32_t* cur[kRayIndexMaxLevels];
-        const std::uint32_t* end[kRayIndexMaxLevels];
+        // `sheet_edge` は最大三角形番号 `sheet_edge_max_j` で一意に決まるため、
+        // k 路マージを廃し、各段の連続 `RayItem` 配列をそのまま走査する。
+        const RayIndex::RayItem* cur[kRayIndexMaxLevels];
+        const RayIndex::RayItem* end[kRayIndexMaxLevels];
         const std::size_t nl = idx->candidates_levels();
-        idx->candidates(p, cur, end);
-        for (;;) {
-            std::size_t best = nl;
-            std::uint32_t bv = 0;
-            for (std::size_t l = 0; l < nl; ++l) {
-                if (cur[l] == end[l]) continue;
-                if (best == nl || *cur[l] < bv) {
-                    best = l;
-                    bv = *cur[l];
+        idx->candidates(p, cur, end, have_fc, p_fl);
+        const bool fast_item_filter = sup.prefilter && have_fc;
+        const std::int64_t ce_a = p_ce[ai];
+        const std::int64_t fl_u = p_fl[ui], ce_u = p_ce[ui];
+        const std::int64_t fl_v = p_fl[vi], ce_v = p_ce[vi];
+        for (std::size_t l = 0; l < nl; ++l) {
+            const RayIndex::RayItem* it = cur[l];
+            const RayIndex::RayItem* const last = end[l];
+            const std::size_t cnt = static_cast<std::size_t>(last - it);
+            if (cnt == 0) continue;
+            visited += cnt;
+            if (sup.per_level != nullptr) sup.per_level[l] += cnt;
+            if (fast_item_filter) {
+                for (; it != last; ++it) {
+                    if (ce_a > static_cast<std::int64_t>(it->amax) ||
+                        fl_u < static_cast<std::int64_t>(it->ulo) ||
+                        ce_u > static_cast<std::int64_t>(it->uhi) ||
+                        fl_v < static_cast<std::int64_t>(it->vlo) ||
+                        ce_v > static_cast<std::int64_t>(it->vhi)) {
+                        continue;
+                    }
+                    visit(it->tri);
                 }
+            } else {
+                for (; it != last; ++it) visit(it->tri);
             }
-            if (best == nl) break;
-            ++cur[best];
-            if (sup.per_level != nullptr) ++sup.per_level[best];
-            visit(bv);
-            ++visited;
         }
     }
     if (sup.tested != nullptr) *sup.tested += visited;
@@ -441,25 +477,38 @@ inline bool point_inside(const mesh::TriMesh& m, const Point& p, const RaySuppor
         for (std::size_t j = 0; j < m.triangles.size(); ++j) visit(j);
         visited = m.triangles.size();
     } else {
-        const std::uint32_t* cur[kRayIndexMaxLevels];
-        const std::uint32_t* end[kRayIndexMaxLevels];
+        std::int64_t p_fl[3] = {0, 0, 0}, p_ce[3] = {0, 0, 0};
+        const bool have_fc = geom::axis_floor_ceil(p, geom::Axis::X, p_fl[0], p_ce[0]) &&
+                             geom::axis_floor_ceil(p, geom::Axis::Y, p_fl[1], p_ce[1]) &&
+                             geom::axis_floor_ceil(p, geom::Axis::Z, p_fl[2], p_ce[2]);
+        const RayIndex::RayItem* cur[kRayIndexMaxLevels];
+        const RayIndex::RayItem* end[kRayIndexMaxLevels];
         const std::size_t nl = idx->candidates_levels();
-        idx->candidates(p, cur, end);
-        for (;;) {
-            std::size_t best = nl;
-            std::uint32_t bv = 0;
-            for (std::size_t l = 0; l < nl; ++l) {
-                if (cur[l] == end[l]) continue;
-                if (best == nl || *cur[l] < bv) {
-                    best = l;
-                    bv = *cur[l];
+        idx->candidates(p, cur, end, have_fc, p_fl);
+        for (std::size_t l = 0; l < nl; ++l) {
+            const RayIndex::RayItem* it = cur[l];
+            const RayIndex::RayItem* const last = end[l];
+            const std::size_t cnt = static_cast<std::size_t>(last - it);
+            if (cnt == 0) continue;
+            visited += cnt;
+            if (sup.per_level != nullptr) sup.per_level[l] += cnt;
+            if (have_fc) {
+                const std::int64_t ce_x = p_ce[0];
+                const std::int64_t fl_y = p_fl[1], ce_y = p_ce[1];
+                const std::int64_t fl_z = p_fl[2], ce_z = p_ce[2];
+                for (; it != last; ++it) {
+                    if (ce_x > static_cast<std::int64_t>(it->amax) ||
+                        fl_y < static_cast<std::int64_t>(it->ulo) ||
+                        ce_y > static_cast<std::int64_t>(it->uhi) ||
+                        fl_z < static_cast<std::int64_t>(it->vlo) ||
+                        ce_z > static_cast<std::int64_t>(it->vhi)) {
+                        continue;
+                    }
+                    visit(it->tri);
                 }
+            } else {
+                for (; it != last; ++it) visit(it->tri);
             }
-            if (best == nl) break;
-            ++cur[best];
-            if (sup.per_level != nullptr) ++sup.per_level[best];
-            visit(bv);
-            ++visited;
         }
     }
     if (sup.tested != nullptr) *sup.tested += visited;

@@ -53,9 +53,11 @@ if(MSVC)
     # /utf-8: ソースも実行文字集合も UTF-8。日本語のコメントと文字列リテラルが
     #         ランナーのコードページに引きずられて化けるのを防ぐ（C4819 も消える）。
     # /Zc:__cplusplus: __cplusplus を実際の規格値にする。
-    target_compile_options(krisite INTERFACE /W4 /permissive- /utf-8 /Zc:__cplusplus)
+    # /fp:precise: binary64 FP フィルタの誤差上界を厳密に保つため FMA 縮約や近似を禁止。
+    target_compile_options(krisite INTERFACE /W4 /permissive- /utf-8 /Zc:__cplusplus /fp:precise)
 else()
-    target_compile_options(krisite INTERFACE -Wall -Wextra)
+    # -ffp-contract=off: binary64 FP フィルタの厳密 IEEE-754 誤差上界を保つ。
+    target_compile_options(krisite INTERFACE -Wall -Wextra -ffp-contract=off)
 endif()
 
 # ---- GMP（テスト専用。ライブラリ本体には絶対にリンクしない）------------------
