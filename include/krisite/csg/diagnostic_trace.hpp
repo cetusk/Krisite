@@ -26,7 +26,7 @@
 
 #include <atomic>
 #include <cstddef>
-#include <iterator>   // std::make_move_iterator（**間接 include に依存しません**）
+#include <iterator>  // std::make_move_iterator（**間接 include に依存しません**）
 #include <string>
 #include <utility>
 #include <vector>
@@ -41,10 +41,10 @@ inline constexpr std::uint32_t kNoId = 0xFFFFFFFFu;
 // 識別子。**型を分けます**（`CLAUDE.md`「位置引数が多く型が同じ小関数は、
 // 規律ではなく設計で守ってください」）。
 // ---------------------------------------------------------------------------
-#define KRI_DIAG_ID_TYPE(Name)                                                      \
-    struct Name {                                                                   \
-        std::uint32_t v = kNoId;                                                    \
-        constexpr bool valid() const noexcept { return v != kNoId; }                \
+#define KRI_DIAG_ID_TYPE(Name)                                                           \
+    struct Name {                                                                        \
+        std::uint32_t v = kNoId;                                                         \
+        constexpr bool valid() const noexcept { return v != kNoId; }                     \
         friend constexpr bool operator==(Name a, Name b) noexcept { return a.v == b.v; } \
     }
 
@@ -71,8 +71,8 @@ struct CellKey {
 /// **演算・段・セル鍵・仕事内番号**を含めて 1 つの参照とし、
 /// **結合の順序に依存しない**形にします（§5.10.14.149 §2）。
 struct Ref {
-    std::uint8_t op = 0;      ///< `Op` の値
-    std::uint8_t stage = 0;   ///< `Stage` の値
+    std::uint8_t op = 0;     ///< `Op` の値
+    std::uint8_t stage = 0;  ///< `Stage` の値
     CellKey cell{};
     std::uint32_t local = kNoId;  ///< 仕事内番号（**単独では同一性ではありません**）
     bool valid() const noexcept { return local != kNoId; }
@@ -86,17 +86,17 @@ enum class Op : std::uint8_t { kUnion = 0, kIsect = 1, kDiffAB = 2, kDiffBA = 3 
 
 /// 段。**段の開始と終了を保存**し、**未到達を「違反 0」にしません**。
 enum class Stage : std::uint8_t {
-    kPrepare = 0,     ///< 変換・量子化
-    kFromMesh,        ///< 入口（スープの生成）
-    kAssign,          ///< セルへの割当て
-    kArrange,         ///< 配置生成
-    kStitch,          ///< 縫合
-    kClassify,        ///< 分類
-    kEmit,            ///< 出力多角形の採否
-    kToMesh,          ///< 三角形化
-    kSplitContacts,   ///< 接触分裂
-    kRepair,          ///< 修復
-    kVerify,          ///< 検算
+    kPrepare = 0,    ///< 変換・量子化
+    kFromMesh,       ///< 入口（スープの生成）
+    kAssign,         ///< セルへの割当て
+    kArrange,        ///< 配置生成
+    kStitch,         ///< 縫合
+    kClassify,       ///< 分類
+    kEmit,           ///< 出力多角形の採否
+    kToMesh,         ///< 三角形化
+    kSplitContacts,  ///< 接触分裂
+    kRepair,         ///< 修復
+    kVerify,         ///< 検算
 };
 
 /// 段の状態。**「未着手 / 処理中 / 処理終了 / 保存確認済み」を区別します**（§4）。
@@ -104,33 +104,33 @@ enum class StageState : std::uint8_t { kNotStarted = 0, kRunning, kFinished, kSa
 
 /// 断片・領域に対して行った判断。**破棄側も残します**（§3 D）。
 enum class Decision : std::uint8_t {
-    kGenerated = 0,   ///< 生成した
-    kExcluded,        ///< その段で除外した（分類へ来なかった）
-    kAdopted,         ///< 採用した
-    kDiscarded,       ///< 破棄した
-    kFlipped,         ///< 向きを反転した
-    kMergedAway,      ///< 重複としてまとめた
-    kEmptyClip,       ///< クリップで空になった
+    kGenerated = 0,  ///< 生成した
+    kExcluded,       ///< その段で除外した（分類へ来なかった）
+    kAdopted,        ///< 採用した
+    kDiscarded,      ///< 破棄した
+    kFlipped,        ///< 向きを反転した
+    kMergedAway,     ///< 重複としてまとめた
+    kEmptyClip,      ///< クリップで空になった
 };
 
 /// 判断の理由。**「なぜ」を文字列の自由記述にしません**（集計と照合ができるように）。
 enum class Reason : std::uint8_t {
     kUnset = 0,
-    kIndicatorFalse,      ///< 指示関数が偽
-    kIndicatorBothSame,   ///< 表裏で指示関数が同じ（現行は先に return する枝）
-    kEarlyOutKnown,       ///< early-out で既知の巻き数から確定
-    kOutsideCell,         ///< セルに存在しない
-    kClippedEmpty,        ///< クリップの結果が空
-    kDuplicateCoplanar,   ///< 共平面の重複
-    kCollinearFace,       ///< 共線（`from_mesh` の除去）
-    kSameIndexAfterQuant, ///< 量子化で同一索引になった（**`kCollinearFace` と混ぜません**）
-    kDegenerateArea,      ///< 面積 0
-    kForcedFromCell,      ///< 供給セルから強制された値
-    kWindingSplit,        ///< 巻き数の分裂で分けた
-    kRepairAccepted,      ///< 修復を採用
-    kRepairRejected,      ///< 修復を却下
-    kContactResolved,     ///< 接触を解いた
-    kContactUnresolved,   ///< 接触が未解決
+    kIndicatorFalse,       ///< 指示関数が偽
+    kIndicatorBothSame,    ///< 表裏で指示関数が同じ（現行は先に return する枝）
+    kEarlyOutKnown,        ///< early-out で既知の巻き数から確定
+    kOutsideCell,          ///< セルに存在しない
+    kClippedEmpty,         ///< クリップの結果が空
+    kDuplicateCoplanar,    ///< 共平面の重複
+    kCollinearFace,        ///< 共線（`from_mesh` の除去）
+    kSameIndexAfterQuant,  ///< 量子化で同一索引になった（**`kCollinearFace` と混ぜません**）
+    kDegenerateArea,       ///< 面積 0
+    kForcedFromCell,       ///< 供給セルから強制された値
+    kWindingSplit,         ///< 巻き数の分裂で分けた
+    kRepairAccepted,       ///< 修復を採用
+    kRepairRejected,       ///< 修復を却下
+    kContactResolved,      ///< 接触を解いた
+    kContactUnresolved,    ///< 接触が未解決
 };
 
 // ---------------------------------------------------------------------------
@@ -167,7 +167,7 @@ struct CellRec {
     std::uint8_t depth = 0;
     bool both_sources_present = false;
     bool early_out_taken = false;
-    SourceId early_out_source{};      ///< early-out に使った source
+    SourceId early_out_source{};  ///< early-out に使った source
     std::int32_t early_out_winding = 0;
     bool early_out_winding_known = false;  ///< **0 を「未確定」と混ぜません**
     std::uint32_t polys_assigned = 0;
@@ -176,15 +176,15 @@ struct CellRec {
 
 /// 断片の 1 判断（§3 D）。**捨てたものにも元の識別子と理由を残します。**
 struct FragRec {
-    Ref frag{};             ///< **結合順に依存しない参照**
+    Ref frag{};  ///< **結合順に依存しない参照**
     Op op{};
     Stage stage{};
     CellKey cell{};
     SourceId source{};
-    SrcFaceId src_face{};   ///< 元入力の面（**元出現へ辿る対応**）
-    PolyId in_poly{};       ///< 入力多角形
-    PolyId out_poly{};      ///< 出力多角形（採用時のみ有効）
-    Ref parent{};           ///< 分割の親
+    SrcFaceId src_face{};  ///< 元入力の面（**元出現へ辿る対応**）
+    PolyId in_poly{};      ///< 入力多角形
+    PolyId out_poly{};     ///< 出力多角形（採用時のみ有効）
+    Ref parent{};          ///< 分割の親
     Decision decision{};
     Reason reason = Reason::kUnset;
     bool flipped_before = false;
@@ -206,10 +206,10 @@ enum class WindingPath : std::uint8_t {
 struct RegionSourceRec {
     SourceId source{};
     WindingPath path = WindingPath::kNotEvaluated;
-    bool evaluated = false;          ///< **実施状態**（未実施と値 0 を分けます）
+    bool evaluated = false;  ///< **実施状態**（未実施と値 0 を分けます）
     std::int32_t w_front = 0, w_back = 0;
-    CellKey forced_from{};           ///< `kForced` のときの供給セル
-    std::int32_t w_other = 0;        ///< `kWindingSplit` のとき
+    CellKey forced_from{};     ///< `kForced` のときの供給セル
+    std::int32_t w_other = 0;  ///< `kWindingSplit` のとき
     std::int32_t c_front = 0, c_back = 0;
     /// **計算式の接続**。どの値からこの `w_front` / `w_back` を得たかの短い式。
     /// **再計算ではなく、判断に使った値の写しです。**
@@ -221,11 +221,11 @@ struct RegionRec {
     Ref region{};
     Op op{};
     CellKey cell{};
-    std::vector<Ref> frags;            ///< 構成断片
-    Ref representative{};              ///< 選んだ代表
-    ExactValue support_plane;          ///< 支持平面の係数（厳密）
-    bool used_point = false;           ///< 代表点を使ったか
-    ExactValue point;                  ///< 実際の代表点（同次。使わないなら空）
+    std::vector<Ref> frags;                   ///< 構成断片
+    Ref representative{};                     ///< 選んだ代表
+    ExactValue support_plane;                 ///< 支持平面の係数（厳密）
+    bool used_point = false;                  ///< 代表点を使ったか
+    ExactValue point;                         ///< 実際の代表点（同次。使わないなら空）
     std::vector<RegionSourceRec> per_source;  ///< **source ごと**（上の理由）
     bool indicator_front = false, indicator_back = false;
     Decision decision{};
@@ -236,14 +236,14 @@ struct RegionRec {
 /// 出口（§3 E）。**三角形化 → 接触分裂 → 修復の前後**を、元索引で結びます。
 struct ExitRec {
     Op op{};
-    Stage stage{};                     ///< kToMesh / kSplitContacts / kRepair
-    OutFaceId out_face{};              ///< **元索引**
-    PolyId tri_poly{};                 ///< 由来の多角形
+    Stage stage{};         ///< kToMesh / kSplitContacts / kRepair
+    OutFaceId out_face{};  ///< **元索引**
+    PolyId tri_poly{};     ///< 由来の多角形
     SourceId tri_src{};
     std::uint32_t tri_tag = 0;
     std::vector<ExactValue> vertex_planes;  ///< 頂点の構成平面（厳密）
-    bool from_edge_split = false;      ///< 細分点が `edge_split` 由来か
-    OutFaceId before{};                ///< 前の段での対応（複製・細分の前）
+    bool from_edge_split = false;           ///< 細分点が `edge_split` 由来か
+    OutFaceId before{};                     ///< 前の段での対応（複製・細分の前）
     Decision decision{};
     Reason reason = Reason::kUnset;
 };
@@ -251,8 +251,8 @@ struct ExitRec {
 /// 接触のうち **辺**（§3 E）。**正常に解けた接触も残します。**
 struct EdgeContactRec {
     Op op{};
-    std::uint32_t edge_u = 0, edge_v = 0;   ///< **元索引**の辺
-    std::vector<OutFaceId> branches;        ///< 過剰辺の巡回順（この順で保存）
+    std::uint32_t edge_u = 0, edge_v = 0;                        ///< **元索引**の辺
+    std::vector<OutFaceId> branches;                             ///< 過剰辺の巡回順（この順で保存）
     std::vector<std::pair<std::uint32_t, std::uint32_t>> pairs;  ///< 組（枝の添字対）
     bool resolved = false;
     Reason reason = Reason::kUnset;
@@ -260,18 +260,18 @@ struct EdgeContactRec {
 
 /// 隅 1 つ。**`(元面 ID, 局所隅番号)` で特定します**（番号列だけでは復元できません）。
 struct CornerRec {
-    OutFaceId face{};            ///< 元面 ID
-    std::uint8_t local_corner = 0;  ///< 局所隅番号（0/1/2）
-    std::uint32_t klass = 0;     ///< 同値類
+    OutFaceId face{};                  ///< 元面 ID
+    std::uint8_t local_corner = 0;     ///< 局所隅番号（0/1/2）
+    std::uint32_t klass = 0;           ///< 同値類
     std::uint32_t new_vertex = kNoId;  ///< **移った先の新頂点**
 };
 
 /// 接触のうち **頂点の隅分割**（§3 E）。**旧頂点 → 同値類 → 新頂点**を対応付けます。
 struct VertexSplitRec {
     Op op{};
-    std::uint32_t old_vertex = 0;   ///< **元索引**の頂点
-    std::vector<CornerRec> corners; ///< その頂点に集まる隅の全部
-    std::uint32_t class_count = 0;  ///< 同値類の数（= 分裂後の頂点数）
+    std::uint32_t old_vertex = 0;    ///< **元索引**の頂点
+    std::vector<CornerRec> corners;  ///< その頂点に集まる隅の全部
+    std::uint32_t class_count = 0;   ///< 同値類の数（= 分裂後の頂点数）
     bool resolved = false;
     Reason reason = Reason::kUnset;
 };
@@ -280,11 +280,11 @@ struct VertexSplitRec {
 /// **「対象 / 必要前提 / 前提の根拠または未確認 / 実施 / 結果 / 最終判定への採用」を分けます。**
 struct VerifyRec {
     Op op{};
-    std::string name;            ///< 検算の名前（`verify_delta` など）
-    std::string target;          ///< 対象
-    std::string premise;         ///< 必要前提（PWN / NSI / 入力巻き数 0/1 / 出力位相 は別項目）
-    std::string premise_basis;   ///< 根拠、または **`未確認`**
-    bool executed = false;       ///< **設定と実施を分けます**
+    std::string name;           ///< 検算の名前（`verify_delta` など）
+    std::string target;         ///< 対象
+    std::string premise;        ///< 必要前提（PWN / NSI / 入力巻き数 0/1 / 出力位相 は別項目）
+    std::string premise_basis;  ///< 根拠、または **`未確認`**
+    bool executed = false;      ///< **設定と実施を分けます**
     std::uint32_t fire_count = 0;
     ExactValue result;
     bool reached_final = false;  ///< 最終判定へ採用されたか
@@ -328,9 +328,9 @@ struct TraceBin {
     }
 
     bool empty() const noexcept {
-        return stages.empty() && removed.empty() && cells.empty() && frags.empty()
-               && regions.empty() && exits.empty() && edge_contacts.empty()
-               && vertex_splits.empty() && verifies.empty();
+        return stages.empty() && removed.empty() && cells.empty() && frags.empty() &&
+               regions.empty() && exits.empty() && edge_contacts.empty() && vertex_splits.empty() &&
+               verifies.empty();
     }
 };
 
@@ -350,7 +350,7 @@ public:
 
     /// `n` 件ぶん予約します。**取れなければ超過を固定して偽**を返します。
     bool reserve(std::uint64_t n = 1) noexcept {
-        if (cap_ == 0) return true;                 // 0 は「上限なし」
+        if (cap_ == 0) return true;  // 0 は「上限なし」
         std::uint64_t cur = used_.load(std::memory_order_relaxed);
         for (;;) {
             if (cur + n > cap_) {
@@ -405,9 +405,9 @@ private:
 
 // 呼出し側はこのマクロだけを使います。**通常ビルドでは完全に消えます。**
 #define KRI_DIAG_TRACE_ON 1
-#define KRI_DIAG_PUSH(tr, member, expr)                                   \
-    do {                                                                  \
-        if ((tr) && (tr)->room()) (tr)->bin().member.push_back(expr);     \
+#define KRI_DIAG_PUSH(tr, member, expr)                               \
+    do {                                                              \
+        if ((tr) && (tr)->room()) (tr)->bin().member.push_back(expr); \
     } while (0)
 
 #else  // KRISITE_DIAG_CAUSE_TRACE

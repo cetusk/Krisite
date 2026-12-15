@@ -3,6 +3,7 @@
 #include <cstdio>
 
 #include "krisite/csg/diagnostic_trace.hpp"
+
 #include "thingi10k/cause_trace_io.hpp"
 
 int main() {

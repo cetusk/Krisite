@@ -8,6 +8,7 @@
 #include <vector>
 
 #include "krisite/csg/diagnostic_trace.hpp"
+
 #include "thingi10k/cause_trace_io.hpp"
 
 namespace diag = krisite::csg::diag;
@@ -37,16 +38,21 @@ static void c1_per_source(diag::TraceBin& bin) {
     s0.source = diag::SourceId{0};
     s0.path = diag::WindingPath::kForced;
     s0.evaluated = true;
-    s0.w_front = 1; s0.w_back = 0;
+    s0.w_front = 1;
+    s0.w_back = 0;
     s0.forced_from = diag::CellKey{3, 1, 2, 2};
     s0.formula = "forced(cell(3,1,2,2)) -> w_front=1, w_back=0";
     diag::RegionSourceRec s1;
     s1.source = diag::SourceId{1};
     s1.path = diag::WindingPath::kWindingSplit;
     s1.evaluated = true;
-    s1.w_front = 2; s1.w_back = 1; s1.w_other = 2; s1.c_front = 1; s1.c_back = 0;
+    s1.w_front = 2;
+    s1.w_back = 1;
+    s1.w_other = 2;
+    s1.c_front = 1;
+    s1.c_back = 0;
     s1.formula = "split(w_other=2, c_front=1, c_back=0) -> w_front=2, w_back=1";
-    diag::RegionSourceRec s2;            // **未実施を「値 0」と混ぜない**
+    diag::RegionSourceRec s2;  // **未実施を「値 0」と混ぜない**
     s2.source = diag::SourceId{2};
     r.per_source = {s0, s1, s2};
     r.indicator_front = true;
@@ -54,11 +60,13 @@ static void c1_per_source(diag::TraceBin& bin) {
     bin.regions.push_back(r);
 
     chk("C1 forced と winding_split が同じ領域に共存",
-        bin.regions[0].per_source[0].path == diag::WindingPath::kForced
-            && bin.regions[0].per_source[1].path == diag::WindingPath::kWindingSplit, true);
+        bin.regions[0].per_source[0].path == diag::WindingPath::kForced &&
+            bin.regions[0].per_source[1].path == diag::WindingPath::kWindingSplit,
+        true);
     chk("C1 未実施の source を値 0 と区別",
-        bin.regions[0].per_source[2].evaluated == false
-            && bin.regions[0].per_source[2].path == diag::WindingPath::kNotEvaluated, true);
+        bin.regions[0].per_source[2].evaluated == false &&
+            bin.regions[0].per_source[2].path == diag::WindingPath::kNotEvaluated,
+        true);
     chk("C1 供給セルが source ごとに残る",
         bin.regions[0].per_source[0].forced_from == diag::CellKey{3, 1, 2, 2}, true);
 }
@@ -80,19 +88,24 @@ static void c2_corner(diag::TraceBin& bin) {
 
     diag::EdgeContactRec e;
     e.op = diag::Op::kIsect;
-    e.edge_u = 42; e.edge_v = 43;
-    e.branches = {diag::OutFaceId{10}, diag::OutFaceId{11}, diag::OutFaceId{12}, diag::OutFaceId{13}};
+    e.edge_u = 42;
+    e.edge_v = 43;
+    e.branches = {diag::OutFaceId{10}, diag::OutFaceId{11}, diag::OutFaceId{12},
+                  diag::OutFaceId{13}};
     e.pairs = {{0, 1}, {2, 3}};
     e.resolved = true;
     bin.edge_contacts.push_back(e);
 
     chk("C2 隅が (元面, 局所隅) で特定できる",
-        bin.vertex_splits[0].corners[1].face == diag::OutFaceId{11}
-            && bin.vertex_splits[0].corners[1].local_corner == 2, true);
+        bin.vertex_splits[0].corners[1].face == diag::OutFaceId{11} &&
+            bin.vertex_splits[0].corners[1].local_corner == 2,
+        true);
     chk("C2 同じ類の 2 隅が同じ新頂点へ移る",
-        bin.vertex_splits[0].corners[0].new_vertex == bin.vertex_splits[0].corners[1].new_vertex, true);
+        bin.vertex_splits[0].corners[0].new_vertex == bin.vertex_splits[0].corners[1].new_vertex,
+        true);
     chk("C2 別の類は別の新頂点",
-        bin.vertex_splits[0].corners[2].new_vertex != bin.vertex_splits[0].corners[0].new_vertex, true);
+        bin.vertex_splits[0].corners[2].new_vertex != bin.vertex_splits[0].corners[0].new_vertex,
+        true);
     chk("C2 辺の巡回順と組を別記録で持つ",
         bin.edge_contacts[0].branches.size() == 4 && bin.edge_contacts[0].pairs.size() == 2, true);
 }
@@ -132,7 +145,7 @@ static void c4_budget() {
     chk("C4 どちらの器から見ても超過が分かる", t1.exhausted() && t2.exhausted(), true);
     chk("C4 落とした器が特定できる", t2.dropped_here(), true);
     chk("C4 落としていない器と区別できる", t1.dropped_here(), false);
-    diag::CauseTrace t3;                 // 予算なし = 上限なし
+    diag::CauseTrace t3;  // 予算なし = 上限なし
     chk("C4 予算が無ければ落とさない", t3.room() && !t3.exhausted(), true);
 }
 
@@ -159,22 +172,26 @@ static void c5_io(const std::string& dir) {
     diag::RemovedFaceRec rm;
     rm.source = diag::SourceId{0};
     rm.src_face = diag::SrcFaceId{17};
-    rm.reason = diag::Reason::kSameIndexAfterQuant;   // **共線除去と混ぜない**
-    rm.where = "loader.hpp:quantize\tcol\rreturn";     // **制御文字の往復**
+    rm.reason = diag::Reason::kSameIndexAfterQuant;  // **共線除去と混ぜない**
+    rm.where = "loader.hpp:quantize\tcol\rreturn";   // **制御文字の往復**
     bin.removed.push_back(rm);
 
     chk("C5 書出しが成功", w.write(bin), true);
     chk("C5 close が成功", w.close(), true);
     chk("C5 失敗が固定されていない", w.failed(), false);
 
-    tio::TraceWriter w2;                 // **同じ道を 2 度開けない（排他的作成）**
+    tio::TraceWriter w2;  // **同じ道を 2 度開けない（排他的作成）**
     chk("C5 既存の道は開けない", w2.open(p, "run-1", "x"), false);
     chk("C5 失敗が固定される", w2.failed(), true);
 
     // **既存ファイルの内容が変わっていないこと**（負の対照）
     std::FILE* f = std::fopen(p.c_str(), "rb");
     long size = 0;
-    if (f) { std::fseek(f, 0, SEEK_END); size = std::ftell(f); std::fclose(f); }
+    if (f) {
+        std::fseek(f, 0, SEEK_END);
+        size = std::ftell(f);
+        std::fclose(f);
+    }
     chk("C5 既存ファイルが空にされていない", size > 0, true);
 
     // **開かずに書いたら失敗が固定され、close でも取り消せない**
