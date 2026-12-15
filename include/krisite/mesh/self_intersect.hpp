@@ -28,6 +28,7 @@
 
 #include <algorithm>
 #include <array>
+#include <cmath>
 #include <cstdint>
 #include <map>
 #include <vector>
@@ -257,58 +258,123 @@ inline bool is_self_intersecting(const TriMesh& m, SelfIntersectStats* stats = n
             static_cast<std::uint64_t>(x - lo[a]) / static_cast<std::uint64_t>(step[a]);
         return (k >= r) ? (r - 1) : static_cast<std::uint32_t>(k);
     };
-    std::map<std::uint32_t, std::vector<std::uint32_t>> grid;
+    const std::size_t ncells =
+        static_cast<std::size_t>(r) * static_cast<std::size_t>(r) * static_cast<std::size_t>(r);
+    struct CellSpan {
+        std::uint8_t x0, x1, y0, y1, z0, z1;
+    };
+    std::vector<CellSpan> spans(nt);
+    std::vector<std::uint32_t> cell_off(ncells + 1, 0);
     for (std::size_t i = 0; i < nt; ++i) {
-        for (std::uint32_t z = cell_of(boxes[i].lo[2], 2); z <= cell_of(boxes[i].hi[2], 2); ++z) {
-            for (std::uint32_t y = cell_of(boxes[i].lo[1], 1); y <= cell_of(boxes[i].hi[1], 1);
-                 ++y) {
-                for (std::uint32_t x = cell_of(boxes[i].lo[0], 0); x <= cell_of(boxes[i].hi[0], 0);
-                     ++x) {
-                    grid[(z * r + y) * r + x].push_back(static_cast<std::uint32_t>(i));
+        const auto x0 = static_cast<std::uint8_t>(cell_of(boxes[i].lo[0], 0));
+        const auto x1 = static_cast<std::uint8_t>(cell_of(boxes[i].hi[0], 0));
+        const auto y0 = static_cast<std::uint8_t>(cell_of(boxes[i].lo[1], 1));
+        const auto y1 = static_cast<std::uint8_t>(cell_of(boxes[i].hi[1], 1));
+        const auto z0 = static_cast<std::uint8_t>(cell_of(boxes[i].lo[2], 2));
+        const auto z1 = static_cast<std::uint8_t>(cell_of(boxes[i].hi[2], 2));
+        spans[i] = CellSpan{x0, x1, y0, y1, z0, z1};
+        for (std::uint32_t z = z0; z <= z1; ++z) {
+            const std::uint32_t zr = z * r;
+            for (std::uint32_t y = y0; y <= y1; ++y) {
+                const std::uint32_t base = (zr + y) * r;
+                for (std::uint32_t x = x0; x <= x1; ++x) ++cell_off[base + x + 1];
+            }
+        }
+    }
+    for (std::size_t c = 0; c < ncells; ++c) cell_off[c + 1] += cell_off[c];
+    std::vector<std::uint32_t> cell_tris(cell_off[ncells]);
+    std::vector<std::uint32_t> cell_cur(cell_off.begin(),
+                                        cell_off.begin() + static_cast<std::ptrdiff_t>(ncells));
+    for (std::size_t i = 0; i < nt; ++i) {
+        const CellSpan sp = spans[i];
+        const auto ti = static_cast<std::uint32_t>(i);
+        for (std::uint32_t z = sp.z0; z <= sp.z1; ++z) {
+            const std::uint32_t zr = z * r;
+            for (std::uint32_t y = sp.y0; y <= sp.y1; ++y) {
+                const std::uint32_t base = (zr + y) * r;
+                for (std::uint32_t x = sp.x0; x <= sp.x1; ++x) {
+                    cell_tris[cell_cur[base + x]++] = ti;
                 }
             }
         }
     }
 
-    // ---- 対ごとの厳密な判定 ----
-    std::vector<std::uint32_t> cand;
+    std::vector<char> plane_degen(nt);
+#if !defined(KRISITE_COUNT_PREDICATES)
+    struct PlaneApproxD {
+        double a, b, c, d;
+    };
+    std::vector<PlaneApproxD> pl_approx(nt);
     for (std::size_t i = 0; i < nt; ++i) {
+        plane_degen[i] = geom::is_degenerate(planes[i]) ? 1 : 0;
+        pl_approx[i] = PlaneApproxD{geom::detail::to_double_approx(planes[i].a),
+                                    geom::detail::to_double_approx(planes[i].b),
+                                    geom::detail::to_double_approx(planes[i].c),
+                                    geom::detail::to_double_approx(planes[i].d)};
+    }
+    auto fast_side_ip = [&](std::size_t pi, const geom::IPoint& pt) noexcept -> int {
+        const PlaneApproxD& pa = pl_approx[pi];
+        const double p0 = pa.a * static_cast<double>(pt.x);
+        const double p1 = pa.b * static_cast<double>(pt.y);
+        const double p2 = pa.c * static_cast<double>(pt.z);
+        const double sum = (p0 + p1) + (p2 + pa.d);
+        const double mag = (std::fabs(p0) + std::fabs(p1)) + (std::fabs(p2) + std::fabs(pa.d));
+        constexpr double kEps = 64.0 * 1.1102230246251565e-16;
+        if (std::isfinite(mag) && std::fabs(sum) > kEps * mag) return (sum > 0.0) ? +1 : -1;
+        return geom::side(planes[pi], pt);
+    };
+#else
+    for (std::size_t i = 0; i < nt; ++i) plane_degen[i] = geom::is_degenerate(planes[i]) ? 1 : 0;
+    auto fast_side_ip = [&](std::size_t pi, const geom::IPoint& pt) noexcept -> int {
+        return geom::side(planes[pi], pt);
+    };
+#endif
+
+    // ---- 対ごとの厳密な判定（フラット CSR 格子 + スタンプ重複排除）----
+    std::vector<std::uint32_t> seen(nt, 0);
+    std::vector<std::uint32_t> cand;
+    std::uint32_t stamp = 0;
+    for (std::size_t i = 0; i < nt; ++i) {
+        ++stamp;
+        if (stamp == 0) {
+            seen.assign(nt, 0);
+            stamp = 1;
+        }
         cand.clear();
-        for (std::uint32_t z = cell_of(boxes[i].lo[2], 2); z <= cell_of(boxes[i].hi[2], 2); ++z) {
-            for (std::uint32_t y = cell_of(boxes[i].lo[1], 1); y <= cell_of(boxes[i].hi[1], 1);
-                 ++y) {
-                for (std::uint32_t x = cell_of(boxes[i].lo[0], 0); x <= cell_of(boxes[i].hi[0], 0);
-                     ++x) {
-                    const auto it = grid.find((z * r + y) * r + x);
-                    if (it == grid.end()) continue;
-                    for (std::uint32_t j : it->second) {
-                        if (j > i) cand.push_back(j);
+        const CellSpan sp = spans[i];
+        const detail::TriBox& bi = boxes[i];
+        for (std::uint32_t z = sp.z0; z <= sp.z1; ++z) {
+            const std::uint32_t zr = z * r;
+            for (std::uint32_t y = sp.y0; y <= sp.y1; ++y) {
+                const std::uint32_t base = (zr + y) * r;
+                for (std::uint32_t x = sp.x0; x <= sp.x1; ++x) {
+                    const std::uint32_t cidx = base + x;
+                    const std::uint32_t cb = cell_off[cidx];
+                    const std::uint32_t ce = cell_off[cidx + 1];
+                    for (std::uint32_t p = cb; p < ce; ++p) {
+                        const std::uint32_t j = cell_tris[p];
+                        if (j <= i || seen[j] == stamp) continue;
+                        seen[j] = stamp;
+                        if (detail::boxes_overlap(bi, boxes[j])) cand.push_back(j);
                     }
                 }
             }
         }
-        std::sort(cand.begin(), cand.end());
-        cand.erase(std::unique(cand.begin(), cand.end()), cand.end());
 
         const Tri& t1 = m.triangles[i];
+        const bool deg_i = (plane_degen[i] != 0);
         for (std::uint32_t j : cand) {
-            if (!detail::boxes_overlap(boxes[i], boxes[j])) continue;
             ++st.pairs_broad;
             const Tri& t2 = m.triangles[j];
-            if (geom::is_degenerate(planes[i]) || geom::is_degenerate(planes[j])) {
+            if (deg_i || plane_degen[j] != 0) {
                 ++st.conservative;
                 ++st.hits;
                 continue;
             }
-            // **「相手の相対内部に入るか」を直接見ます**（場合分けをしません）。
-            //
-            // 共有辺・共有頂点は**境界どうしの接触**なので、相対内部の判定で
-            // 自然に落ちます。**場合分けは不完全でした** — 例えば「頂点のみ共有」で
-            // 相手の別の頂点がこちらの平面上にある配置が、立方体で普通に出ます。
             int s2[3];
             int nz = 0, npos = 0, nneg = 0;
             for (int k2 = 0; k2 < 3; ++k2) {
-                s2[k2] = geom::side(planes[i], m.vertices[t2[static_cast<std::size_t>(k2)]]);
+                s2[k2] = fast_side_ip(i, m.vertices[t2[static_cast<std::size_t>(k2)]]);
                 if (s2[k2] == 0) {
                     ++nz;
                 } else if (s2[k2] > 0) {
@@ -326,16 +392,27 @@ inline bool is_self_intersecting(const TriMesh& m, SelfIntersectStats* stats = n
                 if (detail::coplanar_overlap(m, t1, planes[i], t2)) ++st.hits;
                 continue;
             }
-            // **対称の棄却。** `t1` が `t2` の平面の厳密に片側にあれば交わりません。
-            //
-            // **これが分離軸の 1 本です。** 交線は `plane(t1) ∩ plane(t2)` なので、
-            // `t1` の頂点が `plane(t2)` の片側に揃っていれば、**交線は `t1` を外します。**
-            // **落とすと偽陽性が出ます** — 実データの最初の 1 件がこれでした
-            // （`IMPL-phase5.md` §28）。三角形の辺法線だけでは分離軸定理は完全になりません。
+            int n_shared = 0;
+            for (int a = 0; a < 3; ++a) {
+                const VertexId va = t1[static_cast<std::size_t>(a)];
+                if (va == t2[0] || va == t2[1] || va == t2[2]) ++n_shared;
+            }
+            if (n_shared == 2 && nz == 2) {
+                // 共有辺上の 2 頂点のみが平面上にあり、第 3 頂点は厳密に片側 →
+                // 共有辺以外で交わらない
+                ++st.shared_edge_ok;
+                continue;
+            }
+            if (n_shared == 1 && nz == 1 && (npos == 2 || nneg == 2)) {
+                // 共有頂点 1 点のみが平面上にあり、残る 2 頂点は厳密に同側 →
+                // 共有頂点以外で交わらない
+                ++st.shared_vertex_ok;
+                continue;
+            }
             int s1[3];
             int nz1 = 0, npos1 = 0, nneg1 = 0;
             for (int k2 = 0; k2 < 3; ++k2) {
-                s1[k2] = geom::side(planes[j], m.vertices[t1[static_cast<std::size_t>(k2)]]);
+                s1[k2] = fast_side_ip(j, m.vertices[t1[static_cast<std::size_t>(k2)]]);
                 if (s1[k2] == 0) {
                     ++nz1;
                 } else if (s1[k2] > 0) {
@@ -346,6 +423,10 @@ inline bool is_self_intersecting(const TriMesh& m, SelfIntersectStats* stats = n
             }
             if (nz1 == 0 && (npos1 == 3 || nneg1 == 3)) {
                 ++st.rejected_by_side;
+                continue;
+            }
+            if (n_shared == 1 && nz1 == 1 && (npos1 == 2 || nneg1 == 2)) {
+                ++st.shared_vertex_ok;
                 continue;
             }
 
