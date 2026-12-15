@@ -20,7 +20,7 @@ Initial public release completing **Phases 0–5**: exact fixed-width integer pl
 - **Packaging**: Header-only CMake package (`Krisite::krisite`) with `VERSION 0.1.0` and `GNUInstallDirs` install/export rules (`KRISITE_INSTALL`).
 
 ### Verified
-- **CI (25/25 jobs)**: GCC / Clang / MSVC (`b=21, b=26`), GMP differential oracles (`55/55` tests), Manifold oracle, ThreadSanitizer (`0` races), UBSan/ASan, Mutation & GMP Mutation suites, Portable (`NO_INTRINSICS + NO_INT128`), Cutbits, Adaptive, Parallel, `clang-format==22.1.8` (`0` violations).
+- **CI (28/28 jobs PASS)**: Linux (GCC / Clang), macOS arm64 (`macos-15`), Windows (MSVC) (`b=21, b=26`), GMP differential oracles (`55/55` tests), Manifold oracle, ThreadSanitizer (`0` races), UBSan/ASan, Mutation & GMP Mutation suites, Portable (`NO_INTRINSICS + NO_INT128`), Cutbits, Adaptive, Parallel, `n`-ary, Benchmark baseline, `clang-format==22.1.8` (`0` violations).
 - **Thingi10K Real-Data Validation**:
   - **CP1 (500/500 pairs, 1,500 ops, `verify_delta=1`)**: `500/500` ok, `0` failures, `0` stops, `500/500` bit-exact hash match, `2,232.2 s` (`37.2 min`, **3.77×** faster than pre-opt `140.3 min`).
   - **CP2b / CP3**: `295/295` ok baselines + stratified `15/15` each verified **100% bit-exact** on latest `main`.
