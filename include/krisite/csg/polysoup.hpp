@@ -32,6 +32,7 @@
 #include "krisite/csg/fragment.hpp"
 #include "krisite/csg/plane_table.hpp"
 #include "krisite/geom/plane.hpp"
+#include "krisite/gpu/gpu_backend.hpp"
 #include "krisite/mesh/self_intersect.hpp"
 #include "krisite/mesh/topology.hpp"
 #include "krisite/mesh/tri_mesh.hpp"
@@ -342,6 +343,8 @@ struct FromMeshOptions {
     ///
     /// 費用は `mesh::check_topology` 1 回で、**入力の規模にしか依りません。**
     bool verify_vertex_manifold = false;
+    /// CUDA GPU バックエンドが有効なとき、自己交差検査を GPU で実行する（CPU と厳密同値）。
+    bool use_gpu = false;
 };
 
 /// 上限なし（凸分割を最後まで行う）。
@@ -594,7 +597,14 @@ inline PolySoup from_mesh(const mesh::TriMesh& m, const FromMeshOptions& opt = {
     s.vm.assign(s.sources.size(), 0);
     // **検査が通ったときだけ宣言します。** 検査は健全側に倒れる（自己交差の疑いが
     // あれば真を返す）ので、**通ったものは確実に非自己交差**です。
-    if (opt.verify_nsi) s.nsi[0] = mesh::is_self_intersecting(m) ? 0u : 1u;
+    if (opt.verify_nsi) {
+        bool has_si = false;
+        if (!(opt.use_gpu && gpu::verify_nsi(m.vertices.data(), m.vertices.size(),
+                                             m.triangles.data(), m.triangles.size(), &has_si))) {
+            has_si = mesh::is_self_intersecting(m);
+        }
+        s.nsi[0] = has_si ? 0u : 1u;
+    }
     // **3 値の印**（0 = 未検査 / 1 = 多様体 / 2 = 非多様体）。
     // **辺と頂点の両方を見ます** — 辺非多様体なら頂点非多様体でもあります
     if (opt.verify_vertex_manifold) {

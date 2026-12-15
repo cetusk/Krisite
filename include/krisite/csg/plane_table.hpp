@@ -99,6 +99,7 @@ public:
 
     const geom::PlaneD& at(PlaneId id) const noexcept { return planes_[id]; }
     std::size_t size() const noexcept { return planes_.size(); }
+    const geom::PlaneD* data() const noexcept { return planes_.data(); }
 
 private:
     static constexpr std::uint64_t kModP = (std::uint64_t{1} << 61) - 1;  // Mersenne prime 2^61 - 1

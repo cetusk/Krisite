@@ -287,6 +287,17 @@ public:
     std::size_t items_at(std::size_t l) const noexcept { return levels_[l].items.size(); }
     /// 段 `l` の解像度（1 辺のセル数）。
     std::uint32_t res_at(std::size_t l) const noexcept { return levels_[l].res; }
+    std::int64_t origin_u() const noexcept { return u0_; }
+    std::int64_t origin_v() const noexcept { return v0_; }
+    std::int64_t step_u() const noexcept { return du0_; }
+    std::int64_t step_v() const noexcept { return dv0_; }
+    std::uint32_t res0() const noexcept { return res0_; }
+    const std::vector<std::uint32_t>& offsets_at(std::size_t l) const noexcept {
+        return levels_[l].offsets;
+    }
+    const std::vector<RayItem>& items_vec_at(std::size_t l) const noexcept {
+        return levels_[l].items;
+    }
 
     /// **粒度の計測**（`SPEC-phase5.md` §5.10.14.13。計測のときだけ呼ぶ）。
     /// 段ごとに、三角形の数、**その段のセル 1 つに収まる大きさ**の三角形の数（境界をまたぐだけ）、

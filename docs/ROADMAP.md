@@ -25,6 +25,7 @@
 | 3 | 中核の再設計（$n$ 項・WNV・局所 BSP・凸分割） | 完了（2026-08-29） |
 | 4 | 並列化（永続 `ThreadPool`・`t=1 == t=N` ビット完全決定性） | 完了（2026-08-29） |
 | 5 | Thingi10K 実データ検証・全体最適化（Step 2〜4）・性能目標 | **完了（2026-12-15、`v0.1.0`）** |
+| 6 準備 | オプション CUDA GPU バックエンド（`KRISITE_ENABLE_CUDA`、4 ステージ厳密 GPU 化 + Tesla T4 ベンチ） | **完了（2026-12-16）** |
 
 ---
 
@@ -58,8 +59,8 @@ Krisite 本体（`include/krisite/`）は **外部依存 0・MIT ライセンス
    - 構成点 `HPointD` を整数格子・浮動小数点へ安全に丸め戻す（自己交差・面反転を抑止）。
 3. **C ABI（`krisite_c.h`）と他言語バインディング（Python 等）**
    - C++20 以外の環境（Python / Rust / C# / DCC・CAD プラグイン）からの利用導線を整備。
-4. **高密度接触葉（`DenseLeaf`）の `to_mesh` 最適化**
-   - 高接触ケースにおける出口（`merge` / `split`）のボトルネック解消。
+4. **高密度接触葉（`DenseLeaf`）の `to_mesh`・単一葉 GPU multicut 最適化**
+   - 高接触ケースにおける出口（`merge` / `split`）のボトルネック解消および単一高密度葉向け GPU multicut カーネルの検討。
 
 ### Phase 8（Tier 3 / `v0.4.0`）：幾何核の応用派生（GWN）
 

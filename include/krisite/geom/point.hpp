@@ -25,7 +25,7 @@ constexpr bool operator!=(const IPoint& a, const IPoint& b) noexcept {
 }
 
 /// 座標が §2 の許容範囲に収まっているか。
-constexpr bool in_range(const IPoint& p) noexcept {
+KRISITE_HD constexpr bool in_range(const IPoint& p) noexcept {
     const long long lo = kCoordMin, hi = kCoordMax;
     return p.x >= lo && p.x <= hi && p.y >= lo && p.y <= hi && p.z >= lo && p.z <= hi;
 }
@@ -45,7 +45,7 @@ using HPointD = HPoint<limbs::kHomoXyz, limbs::kHomoW>;
 /// 構成は `csg/interior.hpp`。
 
 /// 入力点を同次点として見る（w = 1）。
-inline HPointD to_homogeneous(const IPoint& p) noexcept {
+KRISITE_HD inline HPointD to_homogeneous(const IPoint& p) noexcept {
     HPointD h{};
     h.x = arith::from_i64<limbs::kHomoXyz>(p.x);
     h.y = arith::from_i64<limbs::kHomoXyz>(p.y);

@@ -17,6 +17,13 @@
 #define KRISITE_CHECKED_ARITH 0
 #endif
 
+// CUDA __host__ __device__ 修飾子（通常 CPU ビルドでは空展開）
+#if defined(__CUDACC__)
+#define KRISITE_HD __host__ __device__
+#else
+#define KRISITE_HD
+#endif
+
 namespace krisite {
 
 /// 入力座標のビット幅 b（符号ビット込み）。

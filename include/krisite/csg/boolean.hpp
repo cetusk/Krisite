@@ -824,6 +824,8 @@ struct BoolOptions {
     bool stitch_parallel = true;
     /// **分類の中を刻む計測**（§5.10.14.7。既定 偽）。領域ごとに時計を 4 回読みます。
     bool measure_classify = false;
+    /// CUDA GPU バックエンドが有効なとき、並列ステージを GPU で実行する（CPU とビット完全一致）。
+    bool use_gpu = false;
     /// **断片の生成の中を刻む計測**（§5.10.14.30。既定 偽）。多角形ごとに時計を 4 回読みます。
     bool measure_frag = false;
     bool tight_out_aabb = true;

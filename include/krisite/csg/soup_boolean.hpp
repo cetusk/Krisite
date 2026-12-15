@@ -27,10 +27,12 @@
 #include <array>
 #include <chrono>
 #include <cmath>
+#include <cstring>
 #include <deque>
 #include <map>
 #include <mutex>
 #include <tuple>
+#include <type_traits>
 #include <unordered_map>
 #include <vector>
 #if defined(KRISITE_DEBUG_SOUP)
@@ -42,6 +44,7 @@
 #include "krisite/csg/polysoup.hpp"
 #include "krisite/csg/raycast.hpp"
 #include "krisite/geom/counters.hpp"
+#include "krisite/gpu/gpu_backend.hpp"
 #include "krisite/octree/adaptive.hpp"
 #include "krisite/par/thread_pool.hpp"
 
@@ -829,6 +832,7 @@ inline PolySoup boolean(const PolySoup& X, const PolySoup& Y, BoolOp op, const B
         std::vector<geom::HPointD> cls_pt;
         std::vector<char> cls_bd;
         std::vector<std::uint32_t> lraw_off, lraw_items;
+        std::vector<std::array<PlaneId, 3>> lkeys;
         bool empty_cell = false;
         bool active = false;
     };
@@ -841,6 +845,8 @@ inline PolySoup boolean(const PolySoup& X, const PolySoup& Y, BoolOp op, const B
     // **縫合を葉ごとに始めるか**（§5.10.13.3）。縫合そのものが要らない構成（切断の符号列で仕分ける）では偽
     const bool stitch_par =
         opt.stitch_parallel && (!(opt.region_key_cuts && kCutbitsBuild) || opt.verify_region_key);
+    const bool gpu_leaf_stitch =
+        stitch_par && opt.use_gpu && gpu::available() && leaves.size() >= 16;
     // **O3 と切断の符号列の鍵は両立しません**（`SPEC-phase5.md` §5.10.14.28）。符号列の鍵は
     // 「同じ支持平面なら同じ切断集合」に依り、O3 は多角形ごとに切る平面を変えます。
     // 頂点集合の鍵は共平面の揃え（C4）で一致しますが、符号列は切り方の履歴そのものです。
@@ -907,362 +913,1058 @@ inline PolySoup boolean(const PolySoup& X, const PolySoup& Y, BoolOp op, const B
     }
     st.empty_cells += pre_empty_cells;
 
-    pool.run(active_order.size(), [&](std::size_t ai, unsigned tid) {
-        const std::size_t li = active_order[ai];
-        const octree::Cell& cell = leaves[li];
-        LeafOut& outl = leaf_out[li];
-        outl.producer_tid = tid;
+    const bool gpu_arrange_en = opt.use_gpu && gpu::available() && opt.local_bsp &&
+                                !opt.split_legacy && !kCutbitsBuild &&
+                                opt.leaf_cull_out == nullptr && active_order.size() >= 16;
+
+    if (gpu_arrange_en) {
+        struct GpuLeafPrep {
+            bool dropped = false;
+            std::vector<std::int32_t> forced;
+            std::vector<char> forced_known;
+            std::vector<std::uint32_t> here;
+            std::vector<gpu::GpuArrangeTask> tasks;
+            std::vector<std::uint32_t> init_edges;
+            std::vector<gpu::GpuCutEntry> cut_entries;
+            std::vector<gpu::GpuTriAabb> cut_tri_boxes;
+            std::size_t task_base = 0;
+        };
+        std::vector<GpuLeafPrep> leaf_prep(leaves.size());
+
+        // ---- Pass 1: 並列で各葉の early-out・切断集合・GPU タスクを構築 ----
+        pool.run(active_order.size(), [&](std::size_t ai, unsigned tid) {
+            const std::size_t li = active_order[ai];
+            const octree::Cell& cell = leaves[li];
+            LeafOut& outl = leaf_out[li];
+            outl.producer_tid = tid;
+            BoolStats& st_l = tl_stats[tid];
+            auto& prep = leaf_prep[li];
+
+            const auto& fl = filtered_leaves[li];
+            const octree::CellBox cbox = octree::box_of(cell);
+            const auto& pre_polys = fl.poly_ids;
+            std::vector<std::uint32_t> here;
+            here.reserve(pre_polys.size());
+            for (std::uint32_t i : pre_polys) {
+                if (opt.exact_assign) {
+                    const geom::PlaneD& pl = out.table.at(polys[i].frag.support);
+                    if (!geom::is_degenerate(pl) &&
+                        !geom::plane_crosses_box(pl, cbox.lo, cbox.hi)) {
+                        ++st_l.assign_rejected_plane;
+                        continue;
+                    }
+                }
+                here.push_back(i);
+            }
+            st_l.leaf_poly_sq += here.size() * here.size();
+            st_l.leaf_poly_total += here.size();
+            if (here.empty()) {
+                ++st_l.empty_cells;
+                outl.empty_cell = true;
+                prep.dropped = true;
+                return;
+            }
+            const auto& leaf_tris = fl.src_tris;
+
+            std::vector<std::size_t> count(n_src, 0);
+            struct TriPlaneRef {
+                PlaneId pid;
+                std::uint32_t src;
+                std::uint32_t tri;
+            };
+            std::vector<TriPlaneRef> flat_tp;
+            flat_tp.reserve(leaf_tris.size());
+            for (const auto& sr : leaf_tris) {
+                ++count[sr.first];
+                const PlaneId pid = tri_plane[sr.first][sr.second];
+                if (pid != kNoPlane) {
+                    flat_tp.push_back(TriPlaneRef{pid, sr.first, sr.second});
+                }
+            }
+            std::sort(flat_tp.begin(), flat_tp.end(),
+                      [](const TriPlaneRef& a, const TriPlaneRef& b) {
+                          if (a.pid != b.pid) return a.pid < b.pid;
+                          if (a.src != b.src) return a.src < b.src;
+                          return a.tri < b.tri;
+                      });
+            struct PlaneGroup {
+                PlaneId pid;
+                std::uint32_t begin;
+                std::uint32_t end;
+            };
+            std::vector<PlaneGroup> cell_tri_groups;
+            std::vector<octree::Aabb> cell_group_aabb;
+            struct GroupFast {
+                double a, b, c, d, aa, ab, ac, ad;
+                double lo[3], hi[3], ax_max[3];
+            };
+            std::vector<GroupFast> cell_group_fast;
+            for (std::uint32_t i = 0; i < static_cast<std::uint32_t>(flat_tp.size());) {
+                const PlaneId pid = flat_tp[i].pid;
+                std::uint32_t j = i + 1;
+                while (j < static_cast<std::uint32_t>(flat_tp.size()) && flat_tp[j].pid == pid) ++j;
+                cell_tri_groups.push_back(PlaneGroup{pid, i, j});
+                octree::Aabb gb = src_aabb[flat_tp[i].src][flat_tp[i].tri];
+                for (std::uint32_t k = i + 1; k < j; ++k) {
+                    const octree::Aabb& tb = src_aabb[flat_tp[k].src][flat_tp[k].tri];
+                    for (int ax = 0; ax < 3; ++ax) {
+                        gb.lo[ax] = std::min(gb.lo[ax], tb.lo[ax]);
+                        gb.hi[ax] = std::max(gb.hi[ax], tb.hi[ax]);
+                    }
+                }
+                cell_group_aabb.push_back(gb);
+                const geom::PlaneD& qp = out.table.at(pid);
+                GroupFast gf{};
+                gf.a = geom::detail::to_double_approx(qp.a);
+                gf.b = geom::detail::to_double_approx(qp.b);
+                gf.c = geom::detail::to_double_approx(qp.c);
+                gf.d = geom::detail::to_double_approx(qp.d);
+                gf.aa = std::fabs(gf.a);
+                gf.ab = std::fabs(gf.b);
+                gf.ac = std::fabs(gf.c);
+                gf.ad = std::fabs(gf.d);
+                for (int ax = 0; ax < 3; ++ax) {
+                    gf.lo[ax] = static_cast<double>(gb.lo[ax]);
+                    gf.hi[ax] = static_cast<double>(gb.hi[ax]);
+                    gf.ax_max[ax] = std::max(std::fabs(gf.lo[ax]), std::fabs(gf.hi[ax]));
+                }
+                cell_group_fast.push_back(gf);
+                i = j;
+            }
+
+            std::size_t n_present = 0;
+            std::size_t in_leaf = 0;
+            for (std::size_t i = 0; i < n_src; ++i) {
+                if (count[i] > 0) {
+                    ++n_present;
+                    in_leaf += count[i];
+                }
+            }
+            const bool single_src_cell = (n_present == 1);
+            if (in_leaf > 0) {
+                st_l.leaf_input_total += in_leaf;
+                st_l.leaf_input_sq += in_leaf * in_leaf;
+                ++st_l.leaf_nonempty;
+                st_l.leaf_input_max = std::max(st_l.leaf_input_max, in_leaf);
+                if (single_src_cell) {
+                    ++st_l.leaf_single_src;
+                    st_l.leaf_single_src_input_max =
+                        std::max(st_l.leaf_single_src_input_max, in_leaf);
+                } else {
+                    st_l.leaf_both_input_max = std::max(st_l.leaf_both_input_max, in_leaf);
+                }
+            }
+
+            prep.forced.assign(n_src, 0);
+            prep.forced_known.assign(n_src, 0);
+            if (opt.early_out) {
+                const geom::IPoint corner{static_cast<std::int32_t>(cbox.lo[0]),
+                                          static_cast<std::int32_t>(cbox.lo[1]),
+                                          static_cast<std::int32_t>(cbox.lo[2])};
+                bool any = false;
+                for (std::size_t i = 0; i < n_src; ++i) {
+                    if (count[i] > 0) continue;
+                    int wo = 0, cf = 0, cb = 0;
+                    winding_split(out.sources[i], geom::to_homogeneous(corner),
+                                  out.table.at(all_split.empty() ? PlaneId{0} : all_split.front()),
+                                  &wo, &cf, &cb, ray_support(i, &st_l.ray_tri_tests));
+                    prep.forced[i] = wo;
+                    prep.forced_known[i] = 1;
+                    if (wo < 0) ++st_l.early_out_negative;
+                    ++st_l.early_out_raycasts;
+                    any = true;
+                }
+                if (any) ++st_l.early_out_cells;
+            }
+            bool eo_const_here = false;
+            {
+                bool any_known = false;
+                for (std::size_t i = 0; i < n_src; ++i) {
+                    if (prep.forced_known[i] != 0) any_known = true;
+                }
+                if (any_known) {
+                    ++st_l.eo_forced_leaves;
+                    const int abs_v = out.indicator.eval_abstract(prep.forced, prep.forced_known);
+                    if (abs_v != Indicator::kAbsUnknown) {
+                        eo_const_here = true;
+                        ++st_l.eo_const_leaves;
+                    }
+                }
+            }
+            if (eo_const_here && opt.early_out_reachability) {
+                ++st_l.eo_dropped_leaves;
+                ++st_l.empty_cells;
+                outl.empty_cell = true;
+                prep.dropped = true;
+                return;
+            }
+
+            struct CutEntry {
+                PlaneId pid;
+                std::uint32_t grp_idx;
+            };
+            std::unordered_map<PlaneId, std::vector<CutEntry>> cuts_memo;
+            auto cuts_for = [&](PlaneId sup) -> const std::vector<CutEntry>& {
+                const auto it = cuts_memo.find(sup);
+                if (it != cuts_memo.end()) return it->second;
+                const geom::PlaneD& sp = out.table.at(sup);
+                const double da = geom::detail::to_double_approx(sp.a);
+                const double db = geom::detail::to_double_approx(sp.b);
+                const double dc = geom::detail::to_double_approx(sp.c);
+                const double dd = geom::detail::to_double_approx(sp.d);
+                const double ada = std::fabs(da), adb = std::fabs(db), adc = std::fabs(dc),
+                             add = std::fabs(dd);
+                std::vector<CutEntry> cs;
+                for (std::uint32_t gi = 0; gi < static_cast<std::uint32_t>(cell_tri_groups.size());
+                     ++gi) {
+                    const auto& grp = cell_tri_groups[gi];
+                    if (grp.pid == sup) continue;
+                    const GroupFast& gf = cell_group_fast[gi];
+                    const double mbox =
+                        (ada * gf.ax_max[0] + adb * gf.ax_max[1]) + (adc * gf.ax_max[2] + add);
+                    bool box_disjoint = false;
+                    if (std::isfinite(mbox)) {
+                        const double tol = geom::detail::kFpFilterEps * mbox;
+                        const double pmin0 = (da >= 0.0) ? gf.lo[0] : gf.hi[0];
+                        const double pmin1 = (db >= 0.0) ? gf.lo[1] : gf.hi[1];
+                        const double pmin2 = (dc >= 0.0) ? gf.lo[2] : gf.hi[2];
+                        const double smin = (da * pmin0 + db * pmin1) + (dc * pmin2 + dd);
+                        if (smin > tol) {
+                            box_disjoint = true;
+                        } else {
+                            const double pmax0 = (da >= 0.0) ? gf.hi[0] : gf.lo[0];
+                            const double pmax1 = (db >= 0.0) ? gf.hi[1] : gf.lo[1];
+                            const double pmax2 = (dc >= 0.0) ? gf.hi[2] : gf.lo[2];
+                            const double smax = (da * pmax0 + db * pmax1) + (dc * pmax2 + dd);
+                            if (smax < -tol) box_disjoint = true;
+                        }
+                    }
+                    bool touch = false;
+                    if (!box_disjoint) {
+                        for (std::uint32_t k = grp.begin; k < grp.end; ++k) {
+                            const auto& ref = flat_tp[k];
+                            const mesh::TriMesh& m = out.sources[ref.src];
+                            if (detail::tri_touches_plane_fast(sp, da, db, dc, dd, m,
+                                                               m.triangles[ref.tri])) {
+                                touch = true;
+                                break;
+                            }
+                        }
+                    }
+                    if (touch) cs.push_back(CutEntry{grp.pid, gi});
+                }
+                return cuts_memo.emplace(sup, std::move(cs)).first->second;
+            };
+
+            const std::vector<CellPlane>& cps = cell_planes_of[li];
+            prep.here = here;
+            prep.tasks.reserve(here.size());
+            prep.init_edges.reserve(here.size() * 4);
+            for (std::size_t idx : here) {
+                const Fragment& f = polys[idx].frag;
+                const octree::Aabb& paabb = polys[idx].aabb;
+                gpu::GpuArrangeTask tk{};
+                tk.support = f.support;
+                tk.init_edge_begin = static_cast<std::uint32_t>(prep.init_edges.size());
+                tk.init_edge_count =
+                    static_cast<std::uint8_t>(std::min<std::size_t>(f.edge.size(), 255));
+                for (PlaneId ep : f.edge) prep.init_edges.push_back(ep);
+
+                std::uint8_t cpc = 0;
+                std::uint8_t kmask = 0;
+                for (std::size_t ci = 0; ci < cps.size() && cpc < 6; ++ci) {
+                    const CellPlane& cp = cps[ci];
+                    if (cp.id == f.support) continue;
+                    if (cps.size() == 6) {
+                        const int ax = static_cast<int>(ci >> 1);
+                        if ((ci & 1u) == 0u) {
+                            if (paabb.lo[ax] >= cbox.lo[ax] && paabb.hi[ax] > cbox.lo[ax]) continue;
+                        } else {
+                            if (paabb.hi[ax] <= cbox.hi[ax] && paabb.lo[ax] < cbox.hi[ax]) continue;
+                        }
+                    }
+                    tk.cp_id[cpc] = cp.id;
+                    if (cp.keep > 0) kmask |= static_cast<std::uint8_t>(1u << cpc);
+                    ++cpc;
+                }
+                tk.cp_count = cpc;
+                tk.cp_keep_mask = kmask;
+
+                const bool nsi_skip = single_src_cell && polys[idx].src < out.nsi.size() &&
+                                      (out.nsi[polys[idx].src] != 0);
+                tk.cut_begin = static_cast<std::uint32_t>(prep.cut_entries.size());
+                if (!nsi_skip) {
+                    octree::Aabb fbox;
+                    for (int ax = 0; ax < 3; ++ax) {
+                        fbox.lo[ax] = std::max(paabb.lo[ax], cbox.lo[ax]);
+                        fbox.hi[ax] = std::min(paabb.hi[ax], cbox.hi[ax]);
+                    }
+                    const auto& lcuts = cuts_for(f.support);
+                    for (const CutEntry& ce : lcuts) {
+                        std::uint32_t tb_b = static_cast<std::uint32_t>(prep.cut_tri_boxes.size());
+                        std::uint32_t tb_e = tb_b;
+                        if (skip_mode >= 1) {
+                            const octree::Aabb& gbox = cell_group_aabb[ce.grp_idx];
+                            if (fbox.lo[0] > gbox.hi[0] || gbox.lo[0] > fbox.hi[0] ||
+                                fbox.lo[1] > gbox.hi[1] || gbox.lo[1] > fbox.hi[1] ||
+                                fbox.lo[2] > gbox.hi[2] || gbox.lo[2] > fbox.hi[2]) {
+                                continue;
+                            }
+                            bool touches = false;
+                            const auto& grp = cell_tri_groups[ce.grp_idx];
+                            for (std::uint32_t k = grp.begin; k < grp.end; ++k) {
+                                const auto& ref = flat_tp[k];
+                                const octree::Aabb& tb = src_aabb[ref.src][ref.tri];
+                                if (!(fbox.lo[0] > tb.hi[0] || tb.lo[0] > fbox.hi[0] ||
+                                      fbox.lo[1] > tb.hi[1] || tb.lo[1] > fbox.hi[1] ||
+                                      fbox.lo[2] > tb.hi[2] || tb.lo[2] > fbox.hi[2])) {
+                                    touches = true;
+                                    if (skip_mode >= 2) {
+                                        prep.cut_tri_boxes.push_back(
+                                            gpu::GpuTriAabb{{static_cast<std::int32_t>(tb.lo[0]),
+                                                             static_cast<std::int32_t>(tb.lo[1]),
+                                                             static_cast<std::int32_t>(tb.lo[2])},
+                                                            {static_cast<std::int32_t>(tb.hi[0]),
+                                                             static_cast<std::int32_t>(tb.hi[1]),
+                                                             static_cast<std::int32_t>(tb.hi[2])}});
+                                    } else {
+                                        break;
+                                    }
+                                }
+                            }
+                            if (!touches) continue;
+                            tb_e = static_cast<std::uint32_t>(prep.cut_tri_boxes.size());
+                        }
+                        prep.cut_entries.push_back(gpu::GpuCutEntry{ce.pid, tb_b, tb_e});
+                    }
+                }
+                tk.cut_end = static_cast<std::uint32_t>(prep.cut_entries.size());
+                prep.tasks.push_back(tk);
+            }
+        });
+
+        // ---- 単一 GPU カーネル起動（全葉・全ポリゴンの clip + cut）----
+        std::size_t tot_tasks = 0, tot_ie = 0, tot_ce = 0, tot_tb = 0;
+        for (std::size_t li : active_order) {
+            if (leaf_prep[li].dropped) continue;
+            leaf_prep[li].task_base = tot_tasks;
+            tot_tasks += leaf_prep[li].tasks.size();
+            tot_ie += leaf_prep[li].init_edges.size();
+            tot_ce += leaf_prep[li].cut_entries.size();
+            tot_tb += leaf_prep[li].cut_tri_boxes.size();
+        }
+        std::vector<gpu::GpuArrangeTask> all_tasks(tot_tasks);
+        std::vector<std::uint32_t> all_ie(tot_ie);
+        std::vector<gpu::GpuCutEntry> all_ce(tot_ce);
+        std::vector<gpu::GpuTriAabb> all_tb(tot_tb);
+        std::size_t ie_off = 0, ce_off = 0, tb_off = 0;
+        for (std::size_t li : active_order) {
+            auto& pr = leaf_prep[li];
+            if (pr.dropped || pr.tasks.empty()) continue;
+            if (!pr.init_edges.empty()) {
+                std::memcpy(all_ie.data() + ie_off, pr.init_edges.data(),
+                            pr.init_edges.size() * sizeof(std::uint32_t));
+            }
+            if (!pr.cut_tri_boxes.empty()) {
+                std::memcpy(all_tb.data() + tb_off, pr.cut_tri_boxes.data(),
+                            pr.cut_tri_boxes.size() * sizeof(gpu::GpuTriAabb));
+            }
+            for (std::size_t k = 0; k < pr.cut_entries.size(); ++k) {
+                auto ce = pr.cut_entries[k];
+                ce.tb_begin += static_cast<std::uint32_t>(tb_off);
+                ce.tb_end += static_cast<std::uint32_t>(tb_off);
+                all_ce[ce_off + k] = ce;
+            }
+            for (std::size_t k = 0; k < pr.tasks.size(); ++k) {
+                auto tk = pr.tasks[k];
+                tk.init_edge_begin += static_cast<std::uint32_t>(ie_off);
+                tk.cut_begin += static_cast<std::uint32_t>(ce_off);
+                tk.cut_end += static_cast<std::uint32_t>(ce_off);
+                all_tasks[pr.task_base + k] = tk;
+            }
+            ie_off += pr.init_edges.size();
+            ce_off += pr.cut_entries.size();
+            tb_off += pr.cut_tri_boxes.size();
+        }
+
+        const std::uint32_t max_frags =
+            static_cast<std::uint32_t>(std::max<std::size_t>(tot_tasks * 4, 4096));
+        const std::uint32_t max_edges = max_frags * 5;
+        std::vector<gpu::GpuArrangeTaskOut> gpu_tout(tot_tasks);
+        std::vector<gpu::GpuArrangeFragOut> gpu_frags(max_frags);
+        std::vector<std::uint32_t> gpu_edges(max_edges);
+        gpu::GpuArrangeInput ain{
+            out.table.data(), out.table.size(), all_tasks.data(), tot_tasks,     all_ie.data(),
+            tot_ie,           all_ce.data(),    tot_ce,           all_tb.data(), tot_tb};
+        gpu::GpuArrangeOutput aout{
+            gpu_tout.data(), gpu_frags.data(), max_frags, gpu_edges.data(), max_edges, 0, 0};
+        const bool gpu_arr_ok = gpu::arrange_clip_cut(ain, &aout);
+
+        // ---- Pass 2: GPU 結果回収（超過分は CPU 厳密フォールバック）+ 共平面揃え + lkeys ----
+        pool.run(active_order.size(), [&](std::size_t ai, unsigned tid) {
+            const std::size_t li = active_order[ai];
+            auto& prep = leaf_prep[li];
+            if (prep.dropped) return;
+            LeafOut& outl = leaf_out[li];
+            BoolStats& st_l = tl_stats[tid];
+            PointCache* const cache_l = opt.cache_points ? &tl_cache[tid] : nullptr;
+            const std::vector<CellPlane>& cps = cell_planes_of[li];
+            const octree::CellBox cbox = octree::box_of(leaves[li]);
+
+            std::vector<Fragment> local;
+            std::vector<std::uint32_t> local_src, local_tag;
+            std::vector<octree::Aabb> local_box;
+            std::vector<char> local_uncut;
+            local.reserve(prep.here.size() * 2);
+
+            std::deque<geom::HPointD> local_verts_buf;
+            std::vector<detail::CutPiece> cp_pieces_buf, cp_next_buf;
+
+            for (std::size_t k = 0; k < prep.here.size(); ++k) {
+                const std::size_t idx = prep.here[k];
+                const std::size_t gt = prep.task_base + k;
+                if (gpu_arr_ok && gpu_tout[gt].overflow == 0) {
+                    const auto to = gpu_tout[gt];
+                    if (to.frag_count == 0) continue;
+                    const bool uncut_here = (to.frag_count == 1);
+                    if (uncut_here) ++st_l.frags_uncut;
+                    for (std::uint16_t fi = 0; fi < to.frag_count; ++fi) {
+                        const auto fd = gpu_frags[to.frag_begin + fi];
+                        Fragment f;
+                        f.support = polys[idx].frag.support;
+                        f.flipped = polys[idx].frag.flipped;
+                        f.owner = polys[idx].frag.owner;
+                        f.edge.assign(gpu_edges.begin() + fd.edge_begin,
+                                      gpu_edges.begin() + fd.edge_begin + fd.edge_count);
+                        local_uncut.push_back(uncut_here ? 1 : 0);
+                        st_l.frag_edges_total += f.edge.size();
+                        ++st_l.frag_edges_count;
+                        st_l.frag_edges_max = std::max(st_l.frag_edges_max, f.edge.size());
+                        local.push_back(std::move(f));
+                        local_src.push_back(polys[idx].src);
+                        local_tag.push_back(polys[idx].tag);
+                        local_box.push_back(polys[idx].aabb);
+                    }
+                } else {
+                    Fragment frag = polys[idx].frag;
+                    const octree::Aabb& paabb = polys[idx].aabb;
+                    bool alive = true;
+                    for (std::size_t ci = 0; ci < cps.size(); ++ci) {
+                        const CellPlane& cp = cps[ci];
+                        if (cp.id == frag.support) continue;
+                        if (cps.size() == 6) {
+                            const int ax = static_cast<int>(ci >> 1);
+                            if ((ci & 1u) == 0u) {
+                                if (paabb.lo[ax] >= cbox.lo[ax] && paabb.hi[ax] > cbox.lo[ax])
+                                    continue;
+                            } else {
+                                if (paabb.hi[ax] <= cbox.hi[ax] && paabb.lo[ax] < cbox.hi[ax])
+                                    continue;
+                            }
+                        }
+                        if (!clip_fragment(out.table, frag, cp.id, cp.keep, cache_l)) {
+                            alive = false;
+                            break;
+                        }
+                    }
+                    if (!alive) continue;
+                    const auto& tk = all_tasks[gt];
+                    local_verts_buf.clear();
+                    cp_pieces_buf.clear();
+                    const Fragment frag_keep = frag;
+                    bool fc_ready = false, have_fc = false;
+                    std::int64_t fmin_ce[3] = {0, 0, 0}, fmax_fl[3] = {0, 0, 0};
+                    cp_pieces_buf.push_back(detail::init_cut_piece(out.table, std::move(frag),
+                                                                   cache_l, local_verts_buf));
+                    for (std::uint32_t ci = tk.cut_begin; ci < tk.cut_end; ++ci) {
+                        const auto ce = all_ce[ci];
+                        if (ce.tb_begin < ce.tb_end) {
+                            if (!fc_ready) {
+                                fc_ready = true;
+                                have_fc = true;
+                                const std::size_t fn = vertex_count(frag_keep);
+                                for (std::size_t vi = 0; vi < fn && have_fc; ++vi) {
+                                    const geom::HPointD h =
+                                        fragment_vertex(out.table, frag_keep, vi, cache_l);
+                                    for (int ax = 0; ax < 3; ++ax) {
+                                        std::int64_t fl = 0, cl = 0;
+                                        if (!geom::axis_floor_ceil(h, static_cast<geom::Axis>(ax),
+                                                                   fl, cl)) {
+                                            have_fc = false;
+                                            break;
+                                        }
+                                        if (vi == 0 || cl < fmin_ce[ax]) fmin_ce[ax] = cl;
+                                        if (vi == 0 || fl > fmax_fl[ax]) fmax_fl[ax] = fl;
+                                    }
+                                }
+                            }
+                            bool touches = false;
+                            for (std::uint32_t ti = ce.tb_begin; ti < ce.tb_end; ++ti) {
+                                const auto tb = all_tb[ti];
+                                bool outside;
+                                if (have_fc) {
+                                    outside = (fmax_fl[0] < tb.lo[0] || fmin_ce[0] > tb.hi[0] ||
+                                               fmax_fl[1] < tb.lo[1] || fmin_ce[1] > tb.hi[1] ||
+                                               fmax_fl[2] < tb.lo[2] || fmin_ce[2] > tb.hi[2]);
+                                } else {
+                                    octree::Aabb ob{{tb.lo[0], tb.lo[1], tb.lo[2]},
+                                                    {tb.hi[0], tb.hi[1], tb.hi[2]}};
+                                    outside = detail::fragment_outside_box(out.table, frag_keep, ob,
+                                                                           cache_l);
+                                }
+                                if (!outside) {
+                                    touches = true;
+                                    break;
+                                }
+                            }
+                            if (!touches) continue;
+                        }
+                        const PlaneId q = ce.pid;
+                        const geom::PlaneD& qp = out.table.at(q);
+                        const double qa = geom::detail::to_double_approx(qp.a);
+                        const double qb = geom::detail::to_double_approx(qp.b);
+                        const double qc = geom::detail::to_double_approx(qp.c);
+                        const double qd = geom::detail::to_double_approx(qp.d);
+                        cp_next_buf.clear();
+                        cp_next_buf.reserve(2 * cp_pieces_buf.size());
+                        for (detail::CutPiece& p : cp_pieces_buf) {
+                            detail::split_cut_piece_into(out.table, std::move(p), q, qp, qa, qb, qc,
+                                                         qd, cache_l, local_verts_buf, cp_next_buf);
+                        }
+                        cp_pieces_buf.swap(cp_next_buf);
+                    }
+                    const bool uncut_here = (cp_pieces_buf.size() == 1);
+                    if (uncut_here) ++st_l.frags_uncut;
+                    for (detail::CutPiece& p : cp_pieces_buf) {
+                        local_uncut.push_back(uncut_here ? 1 : 0);
+                        st_l.frag_edges_total += p.frag.edge.size();
+                        ++st_l.frag_edges_count;
+                        st_l.frag_edges_max = std::max(st_l.frag_edges_max, p.frag.edge.size());
+                        local.push_back(std::move(p.frag));
+                        local_src.push_back(polys[idx].src);
+                        local_tag.push_back(polys[idx].tag);
+                        local_box.push_back(polys[idx].aabb);
+                    }
+                }
+            }
+
+            // 共平面重複の揃え（C4、CPU 経路と完全同一）
+            {
+                std::map<PlaneId, std::vector<std::size_t>> by_sup;
+                for (std::size_t i = 0; i < local.size(); ++i)
+                    by_sup[local[i].support].push_back(i);
+                std::vector<Fragment> nl;
+                std::vector<std::uint32_t> ns, nt;
+                std::vector<octree::Aabb> nb;
+                std::vector<char> nu;
+                for (const auto& g : by_sup) {
+                    bool multi = false;
+                    for (std::size_t i : g.second) {
+                        if (local_src[i] != local_src[g.second.front()] ||
+                            local_tag[i] != local_tag[g.second.front()]) {
+                            multi = true;
+                            break;
+                        }
+                    }
+                    if (g.second.size() < 2 || !multi) {
+                        for (std::size_t i : g.second) {
+                            nl.push_back(std::move(local[i]));
+                            ns.push_back(local_src[i]);
+                            nt.push_back(local_tag[i]);
+                            nb.push_back(local_box[i]);
+                            nu.push_back(local_uncut[i]);
+                        }
+                        continue;
+                    }
+                    std::vector<PlaneId> es;
+                    for (std::size_t i : g.second) {
+                        es.insert(es.end(), local[i].edge.begin(), local[i].edge.end());
+                    }
+                    std::sort(es.begin(), es.end());
+                    es.erase(std::unique(es.begin(), es.end()), es.end());
+                    struct PlaneDouble {
+                        PlaneId pid;
+                        double a, b, c, d;
+                    };
+                    std::vector<PlaneDouble> es_d;
+                    es_d.reserve(es.size());
+                    for (PlaneId q : es) {
+                        const geom::PlaneD& qp = out.table.at(q);
+                        es_d.push_back(PlaneDouble{q, geom::detail::to_double_approx(qp.a),
+                                                   geom::detail::to_double_approx(qp.b),
+                                                   geom::detail::to_double_approx(qp.c),
+                                                   geom::detail::to_double_approx(qp.d)});
+                    }
+                    for (std::size_t i : g.second) {
+                        local_verts_buf.clear();
+                        cp_pieces_buf.clear();
+                        cp_pieces_buf.push_back(detail::init_cut_piece(
+                            out.table, std::move(local[i]), cache_l, local_verts_buf));
+                        for (const PlaneDouble& qd_entry : es_d) {
+                            const geom::PlaneD& qp = out.table.at(qd_entry.pid);
+                            cp_next_buf.clear();
+                            cp_next_buf.reserve(2 * cp_pieces_buf.size());
+                            for (detail::CutPiece& p : cp_pieces_buf) {
+                                detail::split_cut_piece_into(out.table, std::move(p), qd_entry.pid,
+                                                             qp, qd_entry.a, qd_entry.b, qd_entry.c,
+                                                             qd_entry.d, cache_l, local_verts_buf,
+                                                             cp_next_buf);
+                            }
+                            cp_pieces_buf.swap(cp_next_buf);
+                        }
+                        const char u2 = (cp_pieces_buf.size() == 1) ? local_uncut[i] : 0;
+                        for (detail::CutPiece& p : cp_pieces_buf) {
+                            nl.push_back(std::move(p.frag));
+                            ns.push_back(local_src[i]);
+                            nt.push_back(local_tag[i]);
+                            nb.push_back(local_box[i]);
+                            nu.push_back(u2);
+                        }
+                    }
+                }
+                local.swap(nl);
+                local_src.swap(ns);
+                local_tag.swap(nt);
+                local_box.swap(nb);
+                local_uncut.swap(nu);
+            }
+
+            outl.frags.reserve(local.size());
+            outl.src.reserve(local.size());
+            outl.tag.reserve(local.size());
+            outl.box.reserve(local.size());
+            outl.uncut.reserve(local.size());
+            for (std::size_t i = 0; i < local.size(); ++i) {
+                outl.frags.push_back(std::move(local[i]));
+                outl.src.push_back(local_src[i]);
+                outl.tag.push_back(local_tag[i]);
+                outl.box.push_back(local_box[i]);
+                outl.uncut.push_back(local_uncut[i]);
+            }
+            outl.forced = prep.forced;
+            outl.forced_known = prep.forced_known;
+
+            if (gpu_leaf_stitch) {
+                struct LKeySlot {
+                    std::array<PlaneId, 3> key{kNoPlane, kNoPlane, kNoPlane};
+                    std::uint32_t id = 0xFFFFFFFFu;
+                };
+                auto hash_lkey = [](const std::array<PlaneId, 3>& k) noexcept -> std::size_t {
+                    std::uint64_t x = static_cast<std::uint64_t>(k[0]) * 0x9e3779b97f4a7c15ULL;
+                    x ^= static_cast<std::uint64_t>(k[1]) * 0xbf58476d1ce4e5b9ULL;
+                    x ^= static_cast<std::uint64_t>(k[2]) * 0x94d049bb133111ebULL;
+                    x ^= x >> 30;
+                    x *= 0xbf58476d1ce4e5b9ULL;
+                    return static_cast<std::size_t>(x ^ (x >> 27));
+                };
+                std::size_t lcap = 16;
+                const std::size_t lest = outl.frags.size() * 4;
+                while (lcap < lest) lcap <<= 1;
+                std::vector<LKeySlot> ltab(lcap);
+                outl.lkeys.reserve(outl.frags.size() * 2);
+                outl.lraw_off.reserve(outl.frags.size() + 1);
+                for (const Fragment& f : outl.frags) {
+                    outl.lraw_off.push_back(static_cast<std::uint32_t>(outl.lraw_items.size()));
+                    const std::size_t n = vertex_count(f);
+                    for (std::size_t i = 0; i < n; ++i) {
+                        const auto k = detail::vertex_key(f, i);
+                        if ((outl.lkeys.size() + 1) * 10 >= ltab.size() * 7) {
+                            std::vector<LKeySlot> nt_tab(ltab.size() * 2);
+                            const std::size_t nmask = nt_tab.size() - 1;
+                            for (const LKeySlot& sl : ltab) {
+                                if (sl.id == 0xFFFFFFFFu) continue;
+                                std::size_t pos = hash_lkey(sl.key) & nmask;
+                                while (nt_tab[pos].id != 0xFFFFFFFFu) pos = (pos + 1) & nmask;
+                                nt_tab[pos] = sl;
+                            }
+                            ltab.swap(nt_tab);
+                        }
+                        const std::size_t mask = ltab.size() - 1;
+                        std::size_t pos = hash_lkey(k) & mask;
+                        std::uint32_t pid = 0;
+                        while (true) {
+                            LKeySlot& sl = ltab[pos];
+                            if (sl.id == 0xFFFFFFFFu) {
+                                pid = static_cast<std::uint32_t>(outl.lkeys.size());
+                                sl.key = k;
+                                sl.id = pid;
+                                outl.lkeys.push_back(k);
+                                break;
+                            }
+                            if (sl.key == k) {
+                                pid = sl.id;
+                                break;
+                            }
+                            pos = (pos + 1) & mask;
+                        }
+                        outl.lraw_items.push_back(pid);
+                    }
+                }
+                outl.lraw_off.push_back(static_cast<std::uint32_t>(outl.lraw_items.size()));
+            }
+            outl.active = !outl.frags.empty();
+            if (outl.active) ++st_l.active_cells;
+        });
+    } else {
+        pool.run(active_order.size(), [&](std::size_t ai, unsigned tid) {
+            const std::size_t li = active_order[ai];
+            const octree::Cell& cell = leaves[li];
+            LeafOut& outl = leaf_out[li];
+            outl.producer_tid = tid;
 #if defined(KRISITE_MUTATION_SHARE_STATS)
-        // 変異 22: **統計を共有カウンタにする**（§7.5）。TSan が検出します
-        BoolStats& st = tl_stats[0];
+            // 変異 22: **統計を共有カウンタにする**（§7.5）。TSan が検出します
+            BoolStats& st = tl_stats[0];
 #else
         BoolStats& st = tl_stats[tid];
 #endif
 #if defined(KRISITE_MUTATION_SHARE_CACHE)
-        // 変異 21: **構成点キャッシュをスレッド間で共有する**（§7.5）。
-        // 命中率は上がりますが、`std::map` への同時挿入で壊れます。TSan が検出します
-        PointCache* const cache = opt.cache_points ? &tl_cache[0] : nullptr;
+            // 変異 21: **構成点キャッシュをスレッド間で共有する**（§7.5）。
+            // 命中率は上がりますが、`std::map` への同時挿入で壊れます。TSan が検出します
+            PointCache* const cache = opt.cache_points ? &tl_cache[0] : nullptr;
 #else
         PointCache* const cache = opt.cache_points ? &tl_cache[tid] : nullptr;
 #endif
-        const octree::CellBox cbox = octree::box_of(cell);
-        KRISITE_ALLOC_TAG(3);  // arrange の設定（here / cell_tri_by_plane / 切断集合）
-                               // **★ 述語の計数**（`KRISITE_COUNT_PREDICATES` のときだけ）。
-                               // **`thread_local` なので、同じスレッドでの差分を取れば正確です。**
+            const octree::CellBox cbox = octree::box_of(cell);
+            KRISITE_ALLOC_TAG(
+                3);  // arrange の設定（here / cell_tri_by_plane / 切断集合）
+                     // **★ 述語の計数**（`KRISITE_COUNT_PREDICATES` のときだけ）。
+                     // **`thread_local` なので、同じスレッドでの差分を取れば正確です。**
 #if defined(KRISITE_COUNT_PREDICATES)
-        const std::uint64_t pc_side0 = geom::counters::side_calls;
-        const std::uint64_t pc_i30 = geom::counters::intersect3_calls;
-        const std::uint64_t pc_w0[11] = {
-            geom::counters::side_w64,           geom::counters::side_w128,
-            geom::counters::side_w192,          geom::counters::side_wmore,
-            geom::counters::side_disp1,         geom::counters::side_disp2,
-            geom::counters::side_disp3,         geom::counters::side_disp4,
-            geom::counters::side_mul_now,       geom::counters::side_mul_e2,
-            geom::counters::side_disp_limbreads};
-        struct PredGuard {
-            BoolStats& s;
-            std::uint64_t s0, i0;
-            const std::uint64_t* w0;
-            ~PredGuard() {
-                s.side_calls_arrange += geom::counters::side_calls - s0;
-                s.intersect3_arrange += geom::counters::intersect3_calls - i0;
-                s.side_w64_arrange += geom::counters::side_w64 - w0[0];
-                s.side_w128_arrange += geom::counters::side_w128 - w0[1];
-                s.side_w192_arrange += geom::counters::side_w192 - w0[2];
-                s.side_wmore_arrange += geom::counters::side_wmore - w0[3];
-                s.side_wmax = std::max(s.side_wmax, geom::counters::side_wmax);
-                s.side_disp1 += geom::counters::side_disp1 - w0[4];
-                s.side_disp2 += geom::counters::side_disp2 - w0[5];
-                s.side_disp3 += geom::counters::side_disp3 - w0[6];
-                s.side_disp4 += geom::counters::side_disp4 - w0[7];
-                s.side_mul_now += geom::counters::side_mul_now - w0[8];
-                s.side_mul_e2 += geom::counters::side_mul_e2 - w0[9];
-                s.side_disp_limbreads += geom::counters::side_disp_limbreads - w0[10];
-            }
-        } pred_guard{st, pc_side0, pc_i30, pc_w0};
+            const std::uint64_t pc_side0 = geom::counters::side_calls;
+            const std::uint64_t pc_i30 = geom::counters::intersect3_calls;
+            const std::uint64_t pc_w0[11] = {
+                geom::counters::side_w64,           geom::counters::side_w128,
+                geom::counters::side_w192,          geom::counters::side_wmore,
+                geom::counters::side_disp1,         geom::counters::side_disp2,
+                geom::counters::side_disp3,         geom::counters::side_disp4,
+                geom::counters::side_mul_now,       geom::counters::side_mul_e2,
+                geom::counters::side_disp_limbreads};
+            struct PredGuard {
+                BoolStats& s;
+                std::uint64_t s0, i0;
+                const std::uint64_t* w0;
+                ~PredGuard() {
+                    s.side_calls_arrange += geom::counters::side_calls - s0;
+                    s.intersect3_arrange += geom::counters::intersect3_calls - i0;
+                    s.side_w64_arrange += geom::counters::side_w64 - w0[0];
+                    s.side_w128_arrange += geom::counters::side_w128 - w0[1];
+                    s.side_w192_arrange += geom::counters::side_w192 - w0[2];
+                    s.side_wmore_arrange += geom::counters::side_wmore - w0[3];
+                    s.side_wmax = std::max(s.side_wmax, geom::counters::side_wmax);
+                    s.side_disp1 += geom::counters::side_disp1 - w0[4];
+                    s.side_disp2 += geom::counters::side_disp2 - w0[5];
+                    s.side_disp3 += geom::counters::side_disp3 - w0[6];
+                    s.side_disp4 += geom::counters::side_disp4 - w0[7];
+                    s.side_mul_now += geom::counters::side_mul_now - w0[8];
+                    s.side_mul_e2 += geom::counters::side_mul_e2 - w0[9];
+                    s.side_disp_limbreads += geom::counters::side_disp_limbreads - w0[10];
+                }
+            } pred_guard{st, pc_side0, pc_i30, pc_w0};
 #endif
-        std::vector<Fragment> local;
-        std::vector<std::uint32_t> local_src, local_tag;
-        std::vector<char> local_uncut;
-        std::vector<octree::Aabb> local_box;
+            std::vector<Fragment> local;
+            std::vector<std::uint32_t> local_src, local_tag;
+            std::vector<char> local_uncut;
+            std::vector<octree::Aabb> local_box;
 
-        // **arrange を段に刻みます**（`PERF.md` §1.1）。葉の粒度なので計時は無視できます
-        using aclk = std::chrono::steady_clock;
-        auto a_t = aclk::now();
-        const auto a_lap = [&a_t]() {
-            const auto now = aclk::now();
-            const double ms = std::chrono::duration<double, std::milli>(now - a_t).count();
-            a_t = now;
-            return ms;
-        };
+            // **arrange を段に刻みます**（`PERF.md` §1.1）。葉の粒度なので計時は無視できます
+            using aclk = std::chrono::steady_clock;
+            auto a_t = aclk::now();
+            const auto a_lap = [&a_t]() {
+                const auto now = aclk::now();
+                const double ms = std::chrono::duration<double, std::milli>(now - a_t).count();
+                a_t = now;
+                return ms;
+            };
 
-        const auto& pre_polys = filtered_leaves[li].poly_ids;
-        std::vector<std::size_t> here;
-        here.reserve(pre_polys.size());
-        for (std::uint32_t i : pre_polys) {
-            if (opt.exact_assign) {
-                const geom::PlaneD& pl = out.table.at(polys[i].frag.support);
-                if (!geom::is_degenerate(pl) && !geom::plane_crosses_box(pl, cbox.lo, cbox.hi)) {
-                    ++st.assign_rejected_plane;
-                    continue;
+            const auto& pre_polys = filtered_leaves[li].poly_ids;
+            std::vector<std::size_t> here;
+            here.reserve(pre_polys.size());
+            for (std::uint32_t i : pre_polys) {
+                if (opt.exact_assign) {
+                    const geom::PlaneD& pl = out.table.at(polys[i].frag.support);
+                    if (!geom::is_degenerate(pl) &&
+                        !geom::plane_crosses_box(pl, cbox.lo, cbox.hi)) {
+                        ++st.assign_rejected_plane;
+                        continue;
+                    }
+                }
+                here.push_back(i);
+            }
+            st.leaf_poly_sq += here.size() * here.size();
+            st.leaf_poly_total += here.size();
+            st.ms_arr_gather += a_lap();
+            if (here.empty()) {
+                ++st.empty_cells;
+                outl.empty_cell = true;
+                return;
+            }
+
+            // **曲面が 1 枚も横切らない source は、セル全体で内外が一定です。**
+            // 隅 1 点（整数点）で決まります（§3.2 の early-out の一般化）。
+            // **このセルに居る source の三角形**を、平面ごとに集めます。
+            // early-out の判定（`count`）と局所 BSP の切断候補（§5.4）の両方に使います。
+            //
+            // **閉領域で見ます**（`overlaps_cell`）。割り当てに使う `assign_to_cell` は
+            // 重複を避けるため半開区間ですが、ここで問うているのは
+            // 「この曲面はこのセルに存在するか」で、**閉じたセルの上での話**です。
+            //
+            // 半開区間で見ると、面がセルの上側境界にちょうど乗る配置で
+            // 「存在しない」と答えてしまい、early-out が**面の上の点を「曲面なし」として
+            // 分類します**（`IMPL-phase3.md` §7.1。実際に踏みました）。
+            std::vector<std::size_t> count(n_src, 0);
+            bool single_src_cell = false;
+            std::size_t single_src_index = 0;
+            struct TriPlaneRef {
+                PlaneId pid;
+                std::uint32_t src;
+                std::uint32_t tri;
+            };
+            const auto& pre_tris = filtered_leaves[li].src_tris;
+            std::vector<TriPlaneRef> flat_tri_planes;
+            flat_tri_planes.reserve(pre_tris.size());
+            for (const auto& ref : pre_tris) {
+                ++count[ref.first];
+                const PlaneId pid = tri_plane[ref.first][ref.second];
+                if (pid != kNoPlane) {
+                    flat_tri_planes.push_back(TriPlaneRef{pid, ref.first, ref.second});
                 }
             }
-            here.push_back(i);
-        }
-        st.leaf_poly_sq += here.size() * here.size();
-        st.leaf_poly_total += here.size();
-        st.ms_arr_gather += a_lap();
-        if (here.empty()) {
-            ++st.empty_cells;
-            outl.empty_cell = true;
-            return;
-        }
-
-        // **曲面が 1 枚も横切らない source は、セル全体で内外が一定です。**
-        // 隅 1 点（整数点）で決まります（§3.2 の early-out の一般化）。
-        // **このセルに居る source の三角形**を、平面ごとに集めます。
-        // early-out の判定（`count`）と局所 BSP の切断候補（§5.4）の両方に使います。
-        //
-        // **閉領域で見ます**（`overlaps_cell`）。割り当てに使う `assign_to_cell` は
-        // 重複を避けるため半開区間ですが、ここで問うているのは
-        // 「この曲面はこのセルに存在するか」で、**閉じたセルの上での話**です。
-        //
-        // 半開区間で見ると、面がセルの上側境界にちょうど乗る配置で
-        // 「存在しない」と答えてしまい、early-out が**面の上の点を「曲面なし」として
-        // 分類します**（`IMPL-phase3.md` §7.1。実際に踏みました）。
-        std::vector<std::size_t> count(n_src, 0);
-        bool single_src_cell = false;
-        std::size_t single_src_index = 0;
-        struct TriPlaneRef {
-            PlaneId pid;
-            std::uint32_t src;
-            std::uint32_t tri;
-        };
-        const auto& pre_tris = filtered_leaves[li].src_tris;
-        std::vector<TriPlaneRef> flat_tri_planes;
-        flat_tri_planes.reserve(pre_tris.size());
-        for (const auto& ref : pre_tris) {
-            ++count[ref.first];
-            const PlaneId pid = tri_plane[ref.first][ref.second];
-            if (pid != kNoPlane) {
-                flat_tri_planes.push_back(TriPlaneRef{pid, ref.first, ref.second});
-            }
-        }
-        std::sort(flat_tri_planes.begin(), flat_tri_planes.end(),
-                  [](const TriPlaneRef& a, const TriPlaneRef& b) {
-                      if (a.pid != b.pid) return a.pid < b.pid;
-                      if (a.src != b.src) return a.src < b.src;
-                      return a.tri < b.tri;
-                  });
-        struct PlaneGroupRange {
-            PlaneId pid;
-            std::uint32_t begin;
-            std::uint32_t end;
-        };
-        struct GroupFast {
-            double lo[3];
-            double hi[3];
-            double ax_max[3];
-            double a, b, c, d;
-            double aa, ab, ac, ad;
-        };
-        std::vector<PlaneGroupRange> cell_tri_groups;
-        std::vector<octree::Aabb> cell_group_aabb;
-        std::vector<GroupFast> cell_group_fast;
-        for (std::uint32_t idx = 0; idx < static_cast<std::uint32_t>(flat_tri_planes.size());) {
-            const PlaneId pid = flat_tri_planes[idx].pid;
-            std::uint32_t jdx = idx + 1;
-            octree::Aabb gb = src_aabb[flat_tri_planes[idx].src][flat_tri_planes[idx].tri];
-            while (jdx < flat_tri_planes.size() && flat_tri_planes[jdx].pid == pid) {
-                const octree::Aabb& tb =
-                    src_aabb[flat_tri_planes[jdx].src][flat_tri_planes[jdx].tri];
+            std::sort(flat_tri_planes.begin(), flat_tri_planes.end(),
+                      [](const TriPlaneRef& a, const TriPlaneRef& b) {
+                          if (a.pid != b.pid) return a.pid < b.pid;
+                          if (a.src != b.src) return a.src < b.src;
+                          return a.tri < b.tri;
+                      });
+            struct PlaneGroupRange {
+                PlaneId pid;
+                std::uint32_t begin;
+                std::uint32_t end;
+            };
+            struct GroupFast {
+                double lo[3];
+                double hi[3];
+                double ax_max[3];
+                double a, b, c, d;
+                double aa, ab, ac, ad;
+            };
+            std::vector<PlaneGroupRange> cell_tri_groups;
+            std::vector<octree::Aabb> cell_group_aabb;
+            std::vector<GroupFast> cell_group_fast;
+            for (std::uint32_t idx = 0; idx < static_cast<std::uint32_t>(flat_tri_planes.size());) {
+                const PlaneId pid = flat_tri_planes[idx].pid;
+                std::uint32_t jdx = idx + 1;
+                octree::Aabb gb = src_aabb[flat_tri_planes[idx].src][flat_tri_planes[idx].tri];
+                while (jdx < flat_tri_planes.size() && flat_tri_planes[jdx].pid == pid) {
+                    const octree::Aabb& tb =
+                        src_aabb[flat_tri_planes[jdx].src][flat_tri_planes[jdx].tri];
+                    for (int t = 0; t < 3; ++t) {
+                        if (tb.lo[t] < gb.lo[t]) gb.lo[t] = tb.lo[t];
+                        if (tb.hi[t] > gb.hi[t]) gb.hi[t] = tb.hi[t];
+                    }
+                    ++jdx;
+                }
+                cell_tri_groups.push_back(PlaneGroupRange{pid, idx, jdx});
+                cell_group_aabb.push_back(gb);
+                const geom::PlaneD& gp = out.table.at(pid);
+                GroupFast gf;
                 for (int t = 0; t < 3; ++t) {
-                    if (tb.lo[t] < gb.lo[t]) gb.lo[t] = tb.lo[t];
-                    if (tb.hi[t] > gb.hi[t]) gb.hi[t] = tb.hi[t];
+                    gf.lo[t] = static_cast<double>(gb.lo[t]);
+                    gf.hi[t] = static_cast<double>(gb.hi[t]);
+                    gf.ax_max[t] = std::max(std::fabs(gf.lo[t]), std::fabs(gf.hi[t]));
                 }
-                ++jdx;
+                gf.a = geom::detail::to_double_approx(gp.a);
+                gf.b = geom::detail::to_double_approx(gp.b);
+                gf.c = geom::detail::to_double_approx(gp.c);
+                gf.d = geom::detail::to_double_approx(gp.d);
+                gf.aa = std::fabs(gf.a);
+                gf.ab = std::fabs(gf.b);
+                gf.ac = std::fabs(gf.c);
+                gf.ad = std::fabs(gf.d);
+                cell_group_fast.push_back(gf);
+                idx = jdx;
             }
-            cell_tri_groups.push_back(PlaneGroupRange{pid, idx, jdx});
-            cell_group_aabb.push_back(gb);
-            const geom::PlaneD& gp = out.table.at(pid);
-            GroupFast gf;
-            for (int t = 0; t < 3; ++t) {
-                gf.lo[t] = static_cast<double>(gb.lo[t]);
-                gf.hi[t] = static_cast<double>(gb.hi[t]);
-                gf.ax_max[t] = std::max(std::fabs(gf.lo[t]), std::fabs(gf.hi[t]));
-            }
-            gf.a = geom::detail::to_double_approx(gp.a);
-            gf.b = geom::detail::to_double_approx(gp.b);
-            gf.c = geom::detail::to_double_approx(gp.c);
-            gf.d = geom::detail::to_double_approx(gp.d);
-            gf.aa = std::fabs(gf.a);
-            gf.ab = std::fabs(gf.b);
-            gf.ac = std::fabs(gf.c);
-            gf.ad = std::fabs(gf.d);
-            cell_group_fast.push_back(gf);
-            idx = jdx;
-        }
-        // **無次元群**（`PERF.md` §1.8）: この葉に居る**相異なる支持平面**の数
-        st.leaf_planes_total += cell_tri_groups.size();
-        st.ms_arr_present += a_lap();
-        // **葉に入った三角形の数を記録します**（`SPEC-phase5.md` の CP1.5）。
-        // **EMBER §4.5.3 が最適化しているのはこの量**（部分問題の多角形数）で、
-        // $P$ でも深度でもありません。ここで持たないと比較になりません。
-        std::size_t in_leaf = 0;
-        {
-            std::size_t n_present = 0;
-            for (std::size_t i = 0; i < n_src; ++i) {
-                in_leaf += count[i];
-                if (count[i] > 0) {
-                    ++n_present;
-                    single_src_index = i;
+            // **無次元群**（`PERF.md` §1.8）: この葉に居る**相異なる支持平面**の数
+            st.leaf_planes_total += cell_tri_groups.size();
+            st.ms_arr_present += a_lap();
+            // **葉に入った三角形の数を記録します**（`SPEC-phase5.md` の CP1.5）。
+            // **EMBER §4.5.3 が最適化しているのはこの量**（部分問題の多角形数）で、
+            // $P$ でも深度でもありません。ここで持たないと比較になりません。
+            std::size_t in_leaf = 0;
+            {
+                std::size_t n_present = 0;
+                for (std::size_t i = 0; i < n_src; ++i) {
+                    in_leaf += count[i];
+                    if (count[i] > 0) {
+                        ++n_present;
+                        single_src_index = i;
+                    }
                 }
-            }
-            single_src_cell = (n_present == 1);
-            if (in_leaf > 0) {
-                st.leaf_input_total += in_leaf;
-                st.leaf_input_sq += in_leaf * in_leaf;
-                ++st.leaf_nonempty;
-                st.leaf_input_max = std::max(st.leaf_input_max, in_leaf);
-                if (single_src_cell) {
-                    ++st.leaf_single_src;
-                    st.leaf_single_src_input_max = std::max(st.leaf_single_src_input_max, in_leaf);
-                } else {
-                    st.leaf_both_input_max = std::max(st.leaf_both_input_max, in_leaf);
+                single_src_cell = (n_present == 1);
+                if (in_leaf > 0) {
+                    st.leaf_input_total += in_leaf;
+                    st.leaf_input_sq += in_leaf * in_leaf;
+                    ++st.leaf_nonempty;
+                    st.leaf_input_max = std::max(st.leaf_input_max, in_leaf);
+                    if (single_src_cell) {
+                        ++st.leaf_single_src;
+                        st.leaf_single_src_input_max =
+                            std::max(st.leaf_single_src_input_max, in_leaf);
+                    } else {
+                        st.leaf_both_input_max = std::max(st.leaf_both_input_max, in_leaf);
+                    }
                 }
             }
-        }
 
-        // **未確定は別の変数で持ちます**（`IMPL-phase5.md` §55.2）。
-        //
-        // > **符号のある量に「負を番人の値として使う」設計が誤りでした。**
-        // > 以前は `-1` を未確定の印にしており、**巻き数が $-1$ の領域と
-        // > 区別できませんでした。** 自己交差した入力では巻き数が負になります。
-        //
-        // **`std::int8_t` もやめます。** 巻き数は入力の面数まで大きくなり得ます。
-        std::vector<std::int32_t> forced(n_src, 0);
-        std::vector<char> forced_known(n_src, 0);
-        if (opt.early_out) {
-            KRISITE_ALLOC_TAG(13);  // early-out の隅のレイキャスト
-            const geom::IPoint corner{static_cast<std::int32_t>(cbox.lo[0]),
-                                      static_cast<std::int32_t>(cbox.lo[1]),
-                                      static_cast<std::int32_t>(cbox.lo[2])};
-            bool any = false;
-            for (std::size_t i = 0; i < n_src; ++i) {
-                if (count[i] > 0) continue;
-                int wo = 0, cf = 0, cb = 0;
-                winding_split(out.sources[i], geom::to_homogeneous(corner),
-                              out.table.at(all_split.empty() ? PlaneId{0} : all_split.front()), &wo,
-                              &cf, &cb, ray_support(i, &st.ray_tri_tests));
-                KRISITE_CHECK(cf == 0 && cb == 0,
-                              "early-out: セルの隅が source の曲面に載っている"
-                              "（曲面が無いはずのセル）");
-                forced[i] = wo;
-                forced_known[i] = 1;
-                if (wo < 0) ++st.early_out_negative;  // **欠陥が届く範囲を数えます**
-                ++st.early_out_raycasts;
-                any = true;
+            // **未確定は別の変数で持ちます**（`IMPL-phase5.md` §55.2）。
+            //
+            // > **符号のある量に「負を番人の値として使う」設計が誤りでした。**
+            // > 以前は `-1` を未確定の印にしており、**巻き数が $-1$ の領域と
+            // > 区別できませんでした。** 自己交差した入力では巻き数が負になります。
+            //
+            // **`std::int8_t` もやめます。** 巻き数は入力の面数まで大きくなり得ます。
+            std::vector<std::int32_t> forced(n_src, 0);
+            std::vector<char> forced_known(n_src, 0);
+            if (opt.early_out) {
+                KRISITE_ALLOC_TAG(13);  // early-out の隅のレイキャスト
+                const geom::IPoint corner{static_cast<std::int32_t>(cbox.lo[0]),
+                                          static_cast<std::int32_t>(cbox.lo[1]),
+                                          static_cast<std::int32_t>(cbox.lo[2])};
+                bool any = false;
+                for (std::size_t i = 0; i < n_src; ++i) {
+                    if (count[i] > 0) continue;
+                    int wo = 0, cf = 0, cb = 0;
+                    winding_split(out.sources[i], geom::to_homogeneous(corner),
+                                  out.table.at(all_split.empty() ? PlaneId{0} : all_split.front()),
+                                  &wo, &cf, &cb, ray_support(i, &st.ray_tri_tests));
+                    KRISITE_CHECK(cf == 0 && cb == 0,
+                                  "early-out: セルの隅が source の曲面に載っている"
+                                  "（曲面が無いはずのセル）");
+                    forced[i] = wo;
+                    forced_known[i] = 1;
+                    if (wo < 0) ++st.early_out_negative;  // **欠陥が届く範囲を数えます**
+                    ++st.early_out_raycasts;
+                    any = true;
+                }
+                if (any) ++st.early_out_cells;
             }
-            if (any) ++st.early_out_cells;
-        }
 
-        // ---- ★ 到達可能性解析の【測定】（`SPEC-phase5.md` §5.10.8）--------------
-        //
-        // **判定するだけで、まだ捨てていません。出力は 1 ビットも変わりません。**
-        //
-        // **指示関数が「このセルに居る source」に依存しないなら、
-        // その葉のどの断片も `in_front == in_back` になり、1 枚も出力されません。**
-        // **したがって葉ごと捨てられます**（EMBER §4.5.2 の規則）。
-        //
-        // **費用は葉あたり指示関数の節点数**（数十命令）で、葉の仕事に比べて無視できます。
-        bool eo_const_here = false;
-        {
-            bool any_known = false;
-            for (std::size_t i = 0; i < n_src; ++i) {
-                if (forced_known[i] != 0) any_known = true;
-            }
-            if (any_known) {
-                ++st.eo_forced_leaves;
-                const int abs_v = out.indicator.eval_abstract(forced, forced_known);
-                if (abs_v != Indicator::kAbsUnknown) {
-                    eo_const_here = true;
-                    ++st.eo_const_leaves;
-                    st.eo_const_input += in_leaf;
-                    st.eo_const_input_sq += in_leaf * in_leaf;
-                    st.eo_const_polys += here.size();
-                    st.eo_const_poly_sq += here.size() * here.size();
+            // ---- ★ 到達可能性解析の【測定】（`SPEC-phase5.md` §5.10.8）--------------
+            //
+            // **判定するだけで、まだ捨てていません。出力は 1 ビットも変わりません。**
+            //
+            // **指示関数が「このセルに居る source」に依存しないなら、
+            // その葉のどの断片も `in_front == in_back` になり、1 枚も出力されません。**
+            // **したがって葉ごと捨てられます**（EMBER §4.5.2 の規則）。
+            //
+            // **費用は葉あたり指示関数の節点数**（数十命令）で、葉の仕事に比べて無視できます。
+            bool eo_const_here = false;
+            {
+                bool any_known = false;
+                for (std::size_t i = 0; i < n_src; ++i) {
+                    if (forced_known[i] != 0) any_known = true;
+                }
+                if (any_known) {
+                    ++st.eo_forced_leaves;
+                    const int abs_v = out.indicator.eval_abstract(forced, forced_known);
+                    if (abs_v != Indicator::kAbsUnknown) {
+                        eo_const_here = true;
+                        ++st.eo_const_leaves;
+                        st.eo_const_input += in_leaf;
+                        st.eo_const_input_sq += in_leaf * in_leaf;
+                        st.eo_const_polys += here.size();
+                        st.eo_const_poly_sq += here.size() * here.size();
+                    }
                 }
             }
-        }
-        // **★ 定値なら、この葉は 1 枚も出力しません。葉ごと捨てます**（§5.10.8）。
-        //
-        // **論証**: 出力されるのは `in_front != in_back` の領域だけ。
-        // $w_{front}$ と $w_{back}$ が違うのは**断片に載っている面の source** の成分だけで、
-        // その source はこのセルに三角形を持つ（＝ `forced_known` が偽）。
-        // **確定した成分だけで指示関数の値が決まるなら、表裏は必ず一致します。**
-        if (eo_const_here && opt.early_out_reachability) {
-            ++st.eo_dropped_leaves;
-            ++st.empty_cells;
-            outl.empty_cell = true;
-            return;
-        }
-        // **★ 定値の葉で実際に使う仕事を測ります**（代理ではなく、省ける量そのもの）。
-        // **捨てる旗が立っていると、ここには来ません**（測定は旗を落として行います）。
-        const std::size_t eo_slots0 = st.bsp_cut_slots;
-        const std::size_t eo_frags0 = st.frag_edges_count;
-
-        // セル面の平面（保持側つき）。**登録は並列区間の前で済ませています**
-        const std::vector<CellPlane>& cps = cell_planes_of[li];
-
-        // 分割平面の絞り込み（`SPEC-phase2.md` §2.3）
-        std::vector<PlaneId> culled;
-        const bool need_global_split = !opt.local_bsp || (opt.leaf_cull_out != nullptr);
-        if (need_global_split) {
-            if (opt.cull_planes) {
-                const std::int64_t* clo = cbox.lo;
-                const std::int64_t* chi = cbox.hi;
-                for (PlaneId q : all_split) {
-                    if (geom::plane_crosses_box(out.table.at(q), clo, chi)) culled.push_back(q);
-                }
+            // **★ 定値なら、この葉は 1 枚も出力しません。葉ごと捨てます**（§5.10.8）。
+            //
+            // **論証**: 出力されるのは `in_front != in_back` の領域だけ。
+            // $w_{front}$ と $w_{back}$ が違うのは**断片に載っている面の source** の成分だけで、
+            // その source はこのセルに三角形を持つ（＝ `forced_known` が偽）。
+            // **確定した成分だけで指示関数の値が決まるなら、表裏は必ず一致します。**
+            if (eo_const_here && opt.early_out_reachability) {
+                ++st.eo_dropped_leaves;
+                ++st.empty_cells;
+                outl.empty_cell = true;
+                return;
             }
-            const std::vector<PlaneId>& sp_ref = opt.cull_planes ? culled : all_split;
-            st.split_plane_slots += all_split.size();
-            st.split_planes_used += sp_ref.size();
-            if (opt.leaf_cull_out != nullptr) (*opt.leaf_cull_out)[li] = sp_ref.size();
-        }
-        // max_planes_per_cell は診断フック（leaf_cull_out）の有無に依らず一定の意味論を保つ
-        st.max_planes_per_cell =
-            std::max(st.max_planes_per_cell,
-                     opt.local_bsp ? cell_tri_groups.size()
-                                   : (opt.cull_planes ? culled.size() : all_split.size()));
-        const std::vector<PlaneId>& split_planes = opt.cull_planes ? culled : all_split;
+            // **★ 定値の葉で実際に使う仕事を測ります**（代理ではなく、省ける量そのもの）。
+            // **捨てる旗が立っていると、ここには来ません**（測定は旗を落として行います）。
+            const std::size_t eo_slots0 = st.bsp_cut_slots;
+            const std::size_t eo_frags0 = st.frag_edges_count;
 
-        // ---- 局所 BSP の切断集合（`SPEC-phase3.md` §5.4）★ ----------------------
-        //
-        // 断片 $t$ を切るのは、**このセルに実際に居る三角形**のうち
-        // $t$ の支持平面に触れるものの平面だけです。過剰分割は「箱を横切る全平面」で
-        // 切っていました（`SPEC-phase1.md` §4.3.1）。
-        //
-        // **多角形からではなく source の三角形から作ります。** 連鎖では前段で消えた面が
-        // あるので、多角形から集めると**共平面シートの境界を切り落とせません**
-        // （`planes_of_src` を source から作っているのと同じ理由）。共平面シートの境界は
-        // 隣接三角形との共有辺なので、その隣接三角形の平面で切られます。
-        //
-        // **保守的に平面まるごとで切ります**（EMBER Fig. 7）。交差線分だけを入れると
-        // 断片が凸でなくなります。
-        //
-        // 切断集合は**支持平面だけで決まります。** セル内でメモ化することで、
-        // 同じ平面に載る別々の多角形が必ず同じ切り方をすることが保証されます
-        // （`region_key` で潰すために要ります）。
-        struct CutEntry {
-            PlaneId pid;
-            std::uint32_t grp_idx;
-        };
-        const std::vector<CutEntry> kNoCutEntries;
-        std::unordered_map<PlaneId, std::vector<CutEntry>> cuts_memo;
-        auto cuts_for = [&](PlaneId sup) -> const std::vector<CutEntry>& {
-            const auto it = cuts_memo.find(sup);
-            if (it != cuts_memo.end()) return it->second;
-            const geom::PlaneD& sp = out.table.at(sup);
+            // セル面の平面（保持側つき）。**登録は並列区間の前で済ませています**
+            const std::vector<CellPlane>& cps = cell_planes_of[li];
+
+            // 分割平面の絞り込み（`SPEC-phase2.md` §2.3）
+            std::vector<PlaneId> culled;
+            const bool need_global_split = !opt.local_bsp || (opt.leaf_cull_out != nullptr);
+            if (need_global_split) {
+                if (opt.cull_planes) {
+                    const std::int64_t* clo = cbox.lo;
+                    const std::int64_t* chi = cbox.hi;
+                    for (PlaneId q : all_split) {
+                        if (geom::plane_crosses_box(out.table.at(q), clo, chi)) culled.push_back(q);
+                    }
+                }
+                const std::vector<PlaneId>& sp_ref = opt.cull_planes ? culled : all_split;
+                st.split_plane_slots += all_split.size();
+                st.split_planes_used += sp_ref.size();
+                if (opt.leaf_cull_out != nullptr) (*opt.leaf_cull_out)[li] = sp_ref.size();
+            }
+            // max_planes_per_cell は診断フック（leaf_cull_out）の有無に依らず一定の意味論を保つ
+            st.max_planes_per_cell =
+                std::max(st.max_planes_per_cell,
+                         opt.local_bsp ? cell_tri_groups.size()
+                                       : (opt.cull_planes ? culled.size() : all_split.size()));
+            const std::vector<PlaneId>& split_planes = opt.cull_planes ? culled : all_split;
+
+            // ---- 局所 BSP の切断集合（`SPEC-phase3.md` §5.4）★ ----------------------
+            //
+            // 断片 $t$ を切るのは、**このセルに実際に居る三角形**のうち
+            // $t$ の支持平面に触れるものの平面だけです。過剰分割は「箱を横切る全平面」で
+            // 切っていました（`SPEC-phase1.md` §4.3.1）。
+            //
+            // **多角形からではなく source の三角形から作ります。** 連鎖では前段で消えた面が
+            // あるので、多角形から集めると**共平面シートの境界を切り落とせません**
+            // （`planes_of_src` を source から作っているのと同じ理由）。共平面シートの境界は
+            // 隣接三角形との共有辺なので、その隣接三角形の平面で切られます。
+            //
+            // **保守的に平面まるごとで切ります**（EMBER Fig. 7）。交差線分だけを入れると
+            // 断片が凸でなくなります。
+            //
+            // 切断集合は**支持平面だけで決まります。** セル内でメモ化することで、
+            // 同じ平面に載る別々の多角形が必ず同じ切り方をすることが保証されます
+            // （`region_key` で潰すために要ります）。
+            struct CutEntry {
+                PlaneId pid;
+                std::uint32_t grp_idx;
+            };
+            const std::vector<CutEntry> kNoCutEntries;
+            std::unordered_map<PlaneId, std::vector<CutEntry>> cuts_memo;
+            auto cuts_for = [&](PlaneId sup) -> const std::vector<CutEntry>& {
+                const auto it = cuts_memo.find(sup);
+                if (it != cuts_memo.end()) return it->second;
+                const geom::PlaneD& sp = out.table.at(sup);
 #if !defined(KRISITE_COUNT_PREDICATES) && !defined(KRISITE_MUTATION_BSP_NEVER_CUT)
-            const double da = geom::detail::to_double_approx(sp.a);
-            const double db = geom::detail::to_double_approx(sp.b);
-            const double dc = geom::detail::to_double_approx(sp.c);
-            const double dd = geom::detail::to_double_approx(sp.d);
-            const double ada = std::fabs(da), adb = std::fabs(db), adc = std::fabs(dc),
-                         add = std::fabs(dd);
+                const double da = geom::detail::to_double_approx(sp.a);
+                const double db = geom::detail::to_double_approx(sp.b);
+                const double dc = geom::detail::to_double_approx(sp.c);
+                const double dd = geom::detail::to_double_approx(sp.d);
+                const double ada = std::fabs(da), adb = std::fabs(db), adc = std::fabs(dc),
+                             add = std::fabs(dd);
 #endif
-            std::vector<CutEntry> cs;
-            for (std::uint32_t gi = 0; gi < static_cast<std::uint32_t>(cell_tri_groups.size());
-                 ++gi) {
-                const auto& grp = cell_tri_groups[gi];
-                if (grp.pid == sup) continue;  // 共平面は §5.4.1（全順序）の担当
-                ++st.bsp_cut_slots;
-                if (single_src_cell) ++st.bsp_cut_slots_single;
-                bool touch = false;
+                std::vector<CutEntry> cs;
+                for (std::uint32_t gi = 0; gi < static_cast<std::uint32_t>(cell_tri_groups.size());
+                     ++gi) {
+                    const auto& grp = cell_tri_groups[gi];
+                    if (grp.pid == sup) continue;  // 共平面は §5.4.1（全順序）の担当
+                    ++st.bsp_cut_slots;
+                    if (single_src_cell) ++st.bsp_cut_slots_single;
+                    bool touch = false;
 #if defined(KRISITE_MUTATION_BSP_NEVER_CUT)
-                // 変異 16: **局所 BSP の切断条件を常に偽にする**（1 枚も切らない）。
-                // 断片の相対内部をシートが横切るので、代表点 1 点の分類が壊れます。
+                    // 変異 16: **局所 BSP の切断条件を常に偽にする**（1 枚も切らない）。
+                    // 断片の相対内部をシートが横切るので、代表点 1 点の分類が壊れます。
 #elif !defined(KRISITE_COUNT_PREDICATES)
                 const GroupFast& gf = cell_group_fast[gi];
                 const double mbox = (ada * gf.ax_max[0] + adb * gf.ax_max[1]) +
@@ -1305,249 +2007,338 @@ inline PolySoup boolean(const PolySoup& X, const PolySoup& Y, BoolOp op, const B
                     }
                 }
 #endif
-                if (touch) {
-                    cs.push_back(CutEntry{grp.pid, gi});
-                    ++st.bsp_cuts_used;
-                    if (single_src_cell) ++st.bsp_cuts_used_single;
-                } else {
-                    ++st.bsp_cuts_skipped;
+                    if (touch) {
+                        cs.push_back(CutEntry{grp.pid, gi});
+                        ++st.bsp_cuts_used;
+                        if (single_src_cell) ++st.bsp_cuts_used_single;
+                    } else {
+                        ++st.bsp_cuts_skipped;
+                    }
                 }
-            }
-            return cuts_memo.emplace(sup, std::move(cs)).first->second;
-        };
+                return cuts_memo.emplace(sup, std::move(cs)).first->second;
+            };
 
-        st.ms_arr_prep += a_lap();
+            st.ms_arr_prep += a_lap();
 
-        KRISITE_ALLOC_TAG(4);  // 断片の生成（クリップ + 局所 BSP）
-        // **★ G1: 切断ループの器を葉の外で持ち、`clear()` で容量を使い回します**（§5.10.12.4）。
-        // **従来は多角形 × 切断ごとに `next` を新しく作っていました**（確保の 17.7%）。
-        // **`opt.alloc_reuse & 1` が偽なら従来どおり**（正解器）。
-        const bool reuse_pieces = (opt.alloc_reuse & 1u) != 0;
-        std::vector<Fragment> pieces_buf, next_buf;
-        std::vector<detail::CutPiece> cp_pieces_buf, cp_next_buf;
-        std::deque<geom::HPointD> local_verts_buf;
+            KRISITE_ALLOC_TAG(4);  // 断片の生成（クリップ + 局所 BSP）
+            // **★ G1: 切断ループの器を葉の外で持ち、`clear()`
+            // で容量を使い回します**（§5.10.12.4）。
+            // **従来は多角形 × 切断ごとに `next` を新しく作っていました**（確保の 17.7%）。
+            // **`opt.alloc_reuse & 1` が偽なら従来どおり**（正解器）。
+            const bool reuse_pieces = (opt.alloc_reuse & 1u) != 0;
+            std::vector<Fragment> pieces_buf, next_buf;
+            std::vector<detail::CutPiece> cp_pieces_buf, cp_next_buf;
+            std::deque<geom::HPointD> local_verts_buf;
 #if !defined(KRISITE_FRAGMENT_CUTBITS) && !defined(KRISITE_EXPERIMENT_REGION_HIST) && \
     !defined(KRISITE_COUNT_PREDICATES)
-        const bool use_cut_piece = !opt.split_legacy;
+            const bool use_cut_piece = !opt.split_legacy;
 #else
         const bool use_cut_piece = false;
 #endif
-        for (std::size_t idx : here) {
-            FrTimer frt{opt.measure_frag, tl_fr[tid], Clock::now(), 0};
-            Fragment frag = polys[idx].frag;
-            const octree::Aabb& paabb = polys[idx].aabb;
-            bool alive = true;
-            for (std::size_t ci = 0; ci < cps.size(); ++ci) {
-                const CellPlane& cp = cps[ci];
-                if (cp.id == frag.support) continue;
+            for (std::size_t idx : here) {
+                FrTimer frt{opt.measure_frag, tl_fr[tid], Clock::now(), 0};
+                Fragment frag = polys[idx].frag;
+                const octree::Aabb& paabb = polys[idx].aabb;
+                bool alive = true;
+                for (std::size_t ci = 0; ci < cps.size(); ++ci) {
+                    const CellPlane& cp = cps[ci];
+                    if (cp.id == frag.support) continue;
 #if !defined(KRISITE_FRAGMENT_CUTBITS) && !defined(KRISITE_EXPERIMENT_REGION_HIST) && \
     !defined(KRISITE_COUNT_PREDICATES)
-                if (cps.size() == 6) {
-                    const int ax = static_cast<int>(ci >> 1);
-                    if ((ci & 1u) == 0u) {
-                        if (paabb.lo[ax] >= cbox.lo[ax] && paabb.hi[ax] > cbox.lo[ax]) continue;
-                    } else {
-                        if (paabb.hi[ax] <= cbox.hi[ax] && paabb.lo[ax] < cbox.hi[ax]) continue;
-                    }
-                }
-#endif
-                if (!clip_fragment(out.table, frag, cp.id, cp.keep, cache)) {
-                    alive = false;
-                    break;
-                }
-            }
-            if (!alive) continue;
-            frt.mark(1);
-
-            // **局所 BSP**（§5.4）。`local_bsp` を切ると過剰分割に戻ります
-            // （CP3 までの挙動 = §10.1 の正解器）。
-            //
-            // **NSI が宣言されていれば、単一 source のセルでは切りません**
-            // （`SPEC-phase3.md` §5.4.1、EMBER §4.5.1）。
-            //
-            // **根拠**: 定理 7.2 が要求するのは「断片の相対内部を曲面が横切らない」こと。
-            // このセルに居る曲面はその source のものだけで、**自己交差が無いなら
-            // 三角形どうしは交わりません。** 平面まるごとで切っているのは保守的な
-            // 近似（EMBER Fig. 7）なので、**交わらないと分かっていれば省けます。**
-            //
-            // **宣言が無ければ従来どおり切ります**（既定は偽。安全側）。
-            const bool skip_bsp =
-                single_src_cell && single_src_index < out.nsi.size() && out.nsi[single_src_index];
-            if (skip_bsp) ++st.bsp_cells_skipped_nsi;
-            const std::vector<CutEntry>& local_cuts =
-                (!opt.local_bsp || skip_bsp) ? kNoCutEntries : cuts_for(frag.support);
-            const std::size_t n_cuts = opt.local_bsp ? local_cuts.size() : split_planes.size();
-            std::size_t cut_begin = 0;
-#if defined(KRISITE_MUTATION_BSP_DROP_ONE_CUT)
-            if (opt.local_bsp && n_cuts > 0) cut_begin = 1;
-#endif
-            octree::Aabb fbox = polys[idx].aabb;
-            for (int t = 0; t < 3; ++t) {
-                fbox.lo[t] = std::max(fbox.lo[t], cbox.lo[t]);
-                fbox.hi[t] = std::min(fbox.hi[t], cbox.hi[t]);
-            }
-
-            // O3（skip_mode >= 2）の厳密整数包絡 [max_floor, min_ceil] を遅延計算する
-            bool fc_computed = false;
-            bool have_frag_fc = false;
-            std::int64_t frag_max_fl[3] = {0, 0, 0};
-            std::int64_t frag_min_ce[3] = {0, 0, 0};
-            const Fragment frag_keep = (skip_mode >= 2 && cut_begin < n_cuts) ? frag : Fragment{};
-
-            auto compute_frag_fc = [&](const detail::SmallCutVerts* cached_vs) {
-                if (fc_computed) return;
-                fc_computed = true;
-                const std::size_t nv = frag_keep.edge.size();
-                if (nv == 0) return;
-                bool ok = true;
-                for (std::size_t vi = 0; vi < nv && ok; ++vi) {
-                    const geom::HPointD& hp =
-                        (cached_vs != nullptr) ? *(*cached_vs)[vi].ptr
-                                               : fragment_vertex(out.table, frag_keep, vi, cache);
-                    for (int k = 0; k < 3; ++k) {
-                        std::int64_t fl = 0, ce = 0;
-                        if (!geom::axis_floor_ceil(hp, static_cast<geom::Axis>(k), fl, ce)) {
-                            ok = false;
-                            break;
-                        }
-                        if (vi == 0) {
-                            frag_max_fl[k] = fl;
-                            frag_min_ce[k] = ce;
+                    if (cps.size() == 6) {
+                        const int ax = static_cast<int>(ci >> 1);
+                        if ((ci & 1u) == 0u) {
+                            if (paabb.lo[ax] >= cbox.lo[ax] && paabb.hi[ax] > cbox.lo[ax]) continue;
                         } else {
-                            if (fl > frag_max_fl[k]) frag_max_fl[k] = fl;
-                            if (ce < frag_min_ce[k]) frag_min_ce[k] = ce;
+                            if (paabb.hi[ax] <= cbox.hi[ax] && paabb.lo[ax] < cbox.hi[ax]) continue;
                         }
                     }
+#endif
+                    if (!clip_fragment(out.table, frag, cp.id, cp.keep, cache)) {
+                        alive = false;
+                        break;
+                    }
                 }
-                have_frag_fc = ok;
-            };
+                if (!alive) continue;
+                frt.mark(1);
 
-            auto check_skip_disjoint = [&](PlaneId q, std::uint32_t gi,
-                                           const detail::SmallCutVerts* cached_vs) -> bool {
-                bool touches = false;
-                bool need_exact = false;
-                const PlaneGroupRange* grp_ptr = nullptr;
-                if (gi < cell_tri_groups.size()) {
-                    grp_ptr = &cell_tri_groups[gi];
-                } else {
-                    const auto it = std::lower_bound(
-                        cell_tri_groups.begin(), cell_tri_groups.end(), q,
-                        [](const PlaneGroupRange& g, PlaneId pid) { return g.pid < pid; });
-                    if (it != cell_tri_groups.end() && it->pid == q) grp_ptr = &(*it);
+                // **局所 BSP**（§5.4）。`local_bsp` を切ると過剰分割に戻ります
+                // （CP3 までの挙動 = §10.1 の正解器）。
+                //
+                // **NSI が宣言されていれば、単一 source のセルでは切りません**
+                // （`SPEC-phase3.md` §5.4.1、EMBER §4.5.1）。
+                //
+                // **根拠**: 定理 7.2 が要求するのは「断片の相対内部を曲面が横切らない」こと。
+                // このセルに居る曲面はその source のものだけで、**自己交差が無いなら
+                // 三角形どうしは交わりません。** 平面まるごとで切っているのは保守的な
+                // 近似（EMBER Fig. 7）なので、**交わらないと分かっていれば省けます。**
+                //
+                // **宣言が無ければ従来どおり切ります**（既定は偽。安全側）。
+                const bool skip_bsp = single_src_cell && single_src_index < out.nsi.size() &&
+                                      out.nsi[single_src_index];
+                if (skip_bsp) ++st.bsp_cells_skipped_nsi;
+                const std::vector<CutEntry>& local_cuts =
+                    (!opt.local_bsp || skip_bsp) ? kNoCutEntries : cuts_for(frag.support);
+                const std::size_t n_cuts = opt.local_bsp ? local_cuts.size() : split_planes.size();
+                std::size_t cut_begin = 0;
+#if defined(KRISITE_MUTATION_BSP_DROP_ONE_CUT)
+                if (opt.local_bsp && n_cuts > 0) cut_begin = 1;
+#endif
+                octree::Aabb fbox = polys[idx].aabb;
+                for (int t = 0; t < 3; ++t) {
+                    fbox.lo[t] = std::max(fbox.lo[t], cbox.lo[t]);
+                    fbox.hi[t] = std::min(fbox.hi[t], cbox.hi[t]);
                 }
-                if (grp_ptr != nullptr) {
-                    const std::size_t gidx =
-                        static_cast<std::size_t>(grp_ptr - cell_tri_groups.data());
-                    const octree::Aabb& gbox = cell_group_aabb[gidx];
-                    if (!(fbox.lo[0] > gbox.hi[0] || gbox.lo[0] > fbox.hi[0] ||
-                          fbox.lo[1] > gbox.hi[1] || gbox.lo[1] > fbox.hi[1] ||
-                          fbox.lo[2] > gbox.hi[2] || gbox.lo[2] > fbox.hi[2])) {
-                        for (std::uint32_t k = grp_ptr->begin; k < grp_ptr->end; ++k) {
-                            const auto& ref = flat_tri_planes[k];
-                            const octree::Aabb& tb = src_aabb[ref.src][ref.tri];
-                            if (fbox.lo[0] > tb.hi[0] || tb.lo[0] > fbox.hi[0] ||
-                                fbox.lo[1] > tb.hi[1] || tb.lo[1] > fbox.hi[1] ||
-                                fbox.lo[2] > tb.hi[2] || tb.lo[2] > fbox.hi[2]) {
-                                continue;
+
+                // O3（skip_mode >= 2）の厳密整数包絡 [max_floor, min_ceil] を遅延計算する
+                bool fc_computed = false;
+                bool have_frag_fc = false;
+                std::int64_t frag_max_fl[3] = {0, 0, 0};
+                std::int64_t frag_min_ce[3] = {0, 0, 0};
+                const Fragment frag_keep =
+                    (skip_mode >= 2 && cut_begin < n_cuts) ? frag : Fragment{};
+
+                auto compute_frag_fc = [&](const detail::SmallCutVerts* cached_vs) {
+                    if (fc_computed) return;
+                    fc_computed = true;
+                    const std::size_t nv = frag_keep.edge.size();
+                    if (nv == 0) return;
+                    bool ok = true;
+                    for (std::size_t vi = 0; vi < nv && ok; ++vi) {
+                        const geom::HPointD& hp =
+                            (cached_vs != nullptr)
+                                ? *(*cached_vs)[vi].ptr
+                                : fragment_vertex(out.table, frag_keep, vi, cache);
+                        for (int k = 0; k < 3; ++k) {
+                            std::int64_t fl = 0, ce = 0;
+                            if (!geom::axis_floor_ceil(hp, static_cast<geom::Axis>(k), fl, ce)) {
+                                ok = false;
+                                break;
                             }
-                            if (skip_mode >= 2) {
-                                need_exact = true;
-                                compute_frag_fc(cached_vs);
-                                bool outside;
-                                if (have_frag_fc) {
-                                    outside =
-                                        (frag_max_fl[0] < tb.lo[0] || frag_min_ce[0] > tb.hi[0] ||
-                                         frag_max_fl[1] < tb.lo[1] || frag_min_ce[1] > tb.hi[1] ||
-                                         frag_max_fl[2] < tb.lo[2] || frag_min_ce[2] > tb.hi[2]);
-                                } else {
-                                    outside = detail::fragment_outside_box(out.table, frag_keep, tb,
-                                                                           cache);
+                            if (vi == 0) {
+                                frag_max_fl[k] = fl;
+                                frag_min_ce[k] = ce;
+                            } else {
+                                if (fl > frag_max_fl[k]) frag_max_fl[k] = fl;
+                                if (ce < frag_min_ce[k]) frag_min_ce[k] = ce;
+                            }
+                        }
+                    }
+                    have_frag_fc = ok;
+                };
+
+                auto check_skip_disjoint = [&](PlaneId q, std::uint32_t gi,
+                                               const detail::SmallCutVerts* cached_vs) -> bool {
+                    bool touches = false;
+                    bool need_exact = false;
+                    const PlaneGroupRange* grp_ptr = nullptr;
+                    if (gi < cell_tri_groups.size()) {
+                        grp_ptr = &cell_tri_groups[gi];
+                    } else {
+                        const auto it = std::lower_bound(
+                            cell_tri_groups.begin(), cell_tri_groups.end(), q,
+                            [](const PlaneGroupRange& g, PlaneId pid) { return g.pid < pid; });
+                        if (it != cell_tri_groups.end() && it->pid == q) grp_ptr = &(*it);
+                    }
+                    if (grp_ptr != nullptr) {
+                        const std::size_t gidx =
+                            static_cast<std::size_t>(grp_ptr - cell_tri_groups.data());
+                        const octree::Aabb& gbox = cell_group_aabb[gidx];
+                        if (!(fbox.lo[0] > gbox.hi[0] || gbox.lo[0] > fbox.hi[0] ||
+                              fbox.lo[1] > gbox.hi[1] || gbox.lo[1] > fbox.hi[1] ||
+                              fbox.lo[2] > gbox.hi[2] || gbox.lo[2] > fbox.hi[2])) {
+                            for (std::uint32_t k = grp_ptr->begin; k < grp_ptr->end; ++k) {
+                                const auto& ref = flat_tri_planes[k];
+                                const octree::Aabb& tb = src_aabb[ref.src][ref.tri];
+                                if (fbox.lo[0] > tb.hi[0] || tb.lo[0] > fbox.hi[0] ||
+                                    fbox.lo[1] > tb.hi[1] || tb.lo[1] > fbox.hi[1] ||
+                                    fbox.lo[2] > tb.hi[2] || tb.lo[2] > fbox.hi[2]) {
+                                    continue;
                                 }
-                                if (!outside) {
+                                if (skip_mode >= 2) {
+                                    need_exact = true;
+                                    compute_frag_fc(cached_vs);
+                                    bool outside;
+                                    if (have_frag_fc) {
+                                        outside = (frag_max_fl[0] < tb.lo[0] ||
+                                                   frag_min_ce[0] > tb.hi[0] ||
+                                                   frag_max_fl[1] < tb.lo[1] ||
+                                                   frag_min_ce[1] > tb.hi[1] ||
+                                                   frag_max_fl[2] < tb.lo[2] ||
+                                                   frag_min_ce[2] > tb.hi[2]);
+                                    } else {
+                                        outside = detail::fragment_outside_box(out.table, frag_keep,
+                                                                               tb, cache);
+                                    }
+                                    if (!outside) {
+                                        touches = true;
+                                        break;
+                                    }
+                                } else {
                                     touches = true;
                                     break;
                                 }
-                            } else {
-                                touches = true;
-                                break;
                             }
                         }
                     }
-                }
-                if (!touches) {
-                    if (need_exact) {
-                        ++st.bsp_skip_exact;
-                    } else {
-                        ++st.bsp_skip_box;
+                    if (!touches) {
+                        if (need_exact) {
+                            ++st.bsp_skip_exact;
+                        } else {
+                            ++st.bsp_skip_box;
+                        }
+                        return true;
                     }
-                    return true;
-                }
-                return false;
-            };
+                    return false;
+                };
 
-            if (use_cut_piece && cut_begin < n_cuts) {
-                local_verts_buf.clear();
-                std::vector<detail::CutPiece> cp_own;
-                std::vector<detail::CutPiece>& cp_pieces = reuse_pieces ? cp_pieces_buf : cp_own;
-                cp_pieces.clear();
-                bool cp_inited = false;
-                detail::SmallCutVerts init_verts_keep;
-                frt.mark(2);
-                KRISITE_ALLOC_TAG(14);
-                for (std::size_t ci = cut_begin; ci < n_cuts; ++ci) {
-                    const PlaneId q = opt.local_bsp ? local_cuts[ci].pid : split_planes[ci];
-                    const std::uint32_t gi =
-                        opt.local_bsp ? local_cuts[ci].grp_idx : static_cast<std::uint32_t>(-1);
-                    double qa, qb, qc, qd, aqa, aqb, aqc, aqd;
-                    if (gi < cell_group_fast.size()) {
-                        const GroupFast& gf = cell_group_fast[gi];
-                        qa = gf.a;
-                        qb = gf.b;
-                        qc = gf.c;
-                        qd = gf.d;
-                        aqa = gf.aa;
-                        aqb = gf.ab;
-                        aqc = gf.ac;
-                        aqd = gf.ad;
-                    } else {
-                        const geom::PlaneD& qp0 = out.table.at(q);
-                        qa = geom::detail::to_double_approx(qp0.a);
-                        qb = geom::detail::to_double_approx(qp0.b);
-                        qc = geom::detail::to_double_approx(qp0.c);
-                        qd = geom::detail::to_double_approx(qp0.d);
-                        aqa = std::fabs(qa);
-                        aqb = std::fabs(qb);
-                        aqc = std::fabs(qc);
-                        aqd = std::fabs(qd);
+                if (use_cut_piece && cut_begin < n_cuts) {
+                    local_verts_buf.clear();
+                    std::vector<detail::CutPiece> cp_own;
+                    std::vector<detail::CutPiece>& cp_pieces =
+                        reuse_pieces ? cp_pieces_buf : cp_own;
+                    cp_pieces.clear();
+                    bool cp_inited = false;
+                    detail::SmallCutVerts init_verts_keep;
+                    frt.mark(2);
+                    KRISITE_ALLOC_TAG(14);
+                    for (std::size_t ci = cut_begin; ci < n_cuts; ++ci) {
+                        const PlaneId q = opt.local_bsp ? local_cuts[ci].pid : split_planes[ci];
+                        const std::uint32_t gi =
+                            opt.local_bsp ? local_cuts[ci].grp_idx : static_cast<std::uint32_t>(-1);
+                        double qa, qb, qc, qd, aqa, aqb, aqc, aqd;
+                        if (gi < cell_group_fast.size()) {
+                            const GroupFast& gf = cell_group_fast[gi];
+                            qa = gf.a;
+                            qb = gf.b;
+                            qc = gf.c;
+                            qd = gf.d;
+                            aqa = gf.aa;
+                            aqb = gf.ab;
+                            aqc = gf.ac;
+                            aqd = gf.ad;
+                        } else {
+                            const geom::PlaneD& qp0 = out.table.at(q);
+                            qa = geom::detail::to_double_approx(qp0.a);
+                            qb = geom::detail::to_double_approx(qp0.b);
+                            qc = geom::detail::to_double_approx(qp0.c);
+                            qd = geom::detail::to_double_approx(qp0.d);
+                            aqa = std::fabs(qa);
+                            aqb = std::fabs(qb);
+                            aqc = std::fabs(qc);
+                            aqd = std::fabs(qd);
+                        }
+                        if (skip_boxside) {
+                            const double pmin0 =
+                                static_cast<double>((qa >= 0.0) ? fbox.lo[0] : fbox.hi[0]);
+                            const double pmin1 =
+                                static_cast<double>((qb >= 0.0) ? fbox.lo[1] : fbox.hi[1]);
+                            const double pmin2 =
+                                static_cast<double>((qc >= 0.0) ? fbox.lo[2] : fbox.hi[2]);
+                            const double pmax0 =
+                                static_cast<double>((qa >= 0.0) ? fbox.hi[0] : fbox.lo[0]);
+                            const double pmax1 =
+                                static_cast<double>((qb >= 0.0) ? fbox.hi[1] : fbox.lo[1]);
+                            const double pmax2 =
+                                static_cast<double>((qc >= 0.0) ? fbox.hi[2] : fbox.lo[2]);
+                            const double smin = (qa * pmin0 + qb * pmin1) + (qc * pmin2 + qd);
+                            const double mmin = (aqa * std::fabs(pmin0) + aqb * std::fabs(pmin1)) +
+                                                (aqc * std::fabs(pmin2) + aqd);
+                            const double smax = (qa * pmax0 + qb * pmax1) + (qc * pmax2 + qd);
+                            const double mmax = (aqa * std::fabs(pmax0) + aqb * std::fabs(pmax1)) +
+                                                (aqc * std::fabs(pmax2) + aqd);
+                            bool bs_skip = false;
+                            if (std::isfinite(mmin) && smin > geom::detail::kFpFilterEps * mmin) {
+                                bs_skip = true;
+                            } else if (std::isfinite(mmax) &&
+                                       smax < -geom::detail::kFpFilterEps * mmax) {
+                                bs_skip = true;
+                            } else if (!(std::isfinite(mmin) && std::isfinite(mmax) &&
+                                         smin < -geom::detail::kFpFilterEps * mmin &&
+                                         smax > geom::detail::kFpFilterEps * mmax)) {
+                                const geom::PlaneD& qp = out.table.at(q);
+                                const int sa = arith::sign(qp.a), sb2 = arith::sign(qp.b),
+                                          sc = arith::sign(qp.c);
+                                const geom::IPoint lo{
+                                    static_cast<std::int32_t>(sa >= 0 ? fbox.lo[0] : fbox.hi[0]),
+                                    static_cast<std::int32_t>(sb2 >= 0 ? fbox.lo[1] : fbox.hi[1]),
+                                    static_cast<std::int32_t>(sc >= 0 ? fbox.lo[2] : fbox.hi[2])};
+                                const geom::IPoint hi{
+                                    static_cast<std::int32_t>(sa >= 0 ? fbox.hi[0] : fbox.lo[0]),
+                                    static_cast<std::int32_t>(sb2 >= 0 ? fbox.hi[1] : fbox.lo[1]),
+                                    static_cast<std::int32_t>(sc >= 0 ? fbox.hi[2] : fbox.lo[2])};
+                                const int s_lo = geom::side(qp, lo);
+                                if (s_lo != 0 && s_lo == geom::side(qp, hi)) bs_skip = true;
+                            }
+                            if (bs_skip) {
+                                st.bsp_skip_boxside += cp_inited ? cp_pieces.size() : 1;
+                                continue;
+                            }
+                        }
+                        if (skip_mode != 0) {
+                            const detail::SmallCutVerts* vptr =
+                                !init_verts_keep.empty() ? &init_verts_keep : nullptr;
+                            if (check_skip_disjoint(q, gi, vptr)) continue;
+                        }
+                        if (!cp_inited) {
+                            cp_pieces.push_back(detail::init_cut_piece(out.table, std::move(frag),
+                                                                       cache, local_verts_buf));
+                            if (skip_mode >= 2 && !fc_computed)
+                                init_verts_keep = cp_pieces[0].verts;
+                            cp_inited = true;
+                        }
+                        std::vector<detail::CutPiece> cp_next_own;
+                        std::vector<detail::CutPiece>& cp_next =
+                            reuse_pieces ? cp_next_buf : cp_next_own;
+                        cp_next.clear();
+                        cp_next.reserve(2 * cp_pieces.size());
+                        const geom::PlaneD& qp = out.table.at(q);
+                        for (detail::CutPiece& p : cp_pieces) {
+                            KRISITE_ALLOC_TAG(15);
+                            detail::split_cut_piece_into(out.table, std::move(p), q, qp, qa, qb, qc,
+                                                         qd, cache, local_verts_buf, cp_next);
+                        }
+                        st.bsp_split_attempts += cp_pieces.size();
+                        st.bsp_split_actual += cp_next.size() - cp_pieces.size();
+                        cp_pieces.swap(cp_next);
                     }
-                    if (skip_boxside) {
-                        const double pmin0 =
-                            static_cast<double>((qa >= 0.0) ? fbox.lo[0] : fbox.hi[0]);
-                        const double pmin1 =
-                            static_cast<double>((qb >= 0.0) ? fbox.lo[1] : fbox.hi[1]);
-                        const double pmin2 =
-                            static_cast<double>((qc >= 0.0) ? fbox.lo[2] : fbox.hi[2]);
-                        const double pmax0 =
-                            static_cast<double>((qa >= 0.0) ? fbox.hi[0] : fbox.lo[0]);
-                        const double pmax1 =
-                            static_cast<double>((qb >= 0.0) ? fbox.hi[1] : fbox.lo[1]);
-                        const double pmax2 =
-                            static_cast<double>((qc >= 0.0) ? fbox.hi[2] : fbox.lo[2]);
-                        const double smin = (qa * pmin0 + qb * pmin1) + (qc * pmin2 + qd);
-                        const double mmin = (aqa * std::fabs(pmin0) + aqb * std::fabs(pmin1)) +
-                                            (aqc * std::fabs(pmin2) + aqd);
-                        const double smax = (qa * pmax0 + qb * pmax1) + (qc * pmax2 + qd);
-                        const double mmax = (aqa * std::fabs(pmax0) + aqb * std::fabs(pmax1)) +
-                                            (aqc * std::fabs(pmax2) + aqd);
-                        bool bs_skip = false;
-                        if (std::isfinite(mmin) && smin > geom::detail::kFpFilterEps * mmin) {
-                            bs_skip = true;
-                        } else if (std::isfinite(mmax) &&
-                                   smax < -geom::detail::kFpFilterEps * mmax) {
-                            bs_skip = true;
-                        } else if (!(std::isfinite(mmin) && std::isfinite(mmax) &&
-                                     smin < -geom::detail::kFpFilterEps * mmin &&
-                                     smax > geom::detail::kFpFilterEps * mmax)) {
+                    frt.mark(3);
+                    if (!cp_inited) {
+                        ++st.frags_uncut;
+                        local_uncut.push_back(1);
+                        st.frag_edges_total += frag.edge.size();
+                        ++st.frag_edges_count;
+                        st.frag_edges_max = std::max(st.frag_edges_max, frag.edge.size());
+                        local.push_back(std::move(frag));
+                        local_src.push_back(polys[idx].src);
+                        local_tag.push_back(polys[idx].tag);
+                        local_box.push_back(polys[idx].aabb);
+                    } else {
+                        if (cp_pieces.size() == 1) ++st.frags_uncut;
+                        const bool uncut_here = (cp_pieces.size() == 1);
+                        for (detail::CutPiece& p : cp_pieces) {
+                            local_uncut.push_back(uncut_here ? 1 : 0);
+                            st.frag_edges_total += p.frag.edge.size();
+                            ++st.frag_edges_count;
+                            st.frag_edges_max = std::max(st.frag_edges_max, p.frag.edge.size());
+                            local.push_back(std::move(p.frag));
+                            local_src.push_back(polys[idx].src);
+                            local_tag.push_back(polys[idx].tag);
+                            local_box.push_back(polys[idx].aabb);
+                        }
+                    }
+                } else {
+                    std::vector<Fragment> pieces_own;
+                    std::vector<Fragment>& pieces = reuse_pieces ? pieces_buf : pieces_own;
+                    pieces.clear();
+                    pieces.push_back(std::move(frag));
+                    frt.mark(2);
+                    KRISITE_ALLOC_TAG(14);
+                    for (std::size_t ci = cut_begin; ci < n_cuts; ++ci) {
+                        const PlaneId q = opt.local_bsp ? local_cuts[ci].pid : split_planes[ci];
+                        const std::uint32_t gi =
+                            opt.local_bsp ? local_cuts[ci].grp_idx : static_cast<std::uint32_t>(-1);
+                        if (skip_boxside) {
                             const geom::PlaneD& qp = out.table.at(q);
                             const int sa = arith::sign(qp.a), sb2 = arith::sign(qp.b),
                                       sc = arith::sign(qp.c);
@@ -1560,473 +2351,454 @@ inline PolySoup boolean(const PolySoup& X, const PolySoup& Y, BoolOp op, const B
                                 static_cast<std::int32_t>(sb2 >= 0 ? fbox.hi[1] : fbox.lo[1]),
                                 static_cast<std::int32_t>(sc >= 0 ? fbox.hi[2] : fbox.lo[2])};
                             const int s_lo = geom::side(qp, lo);
-                            if (s_lo != 0 && s_lo == geom::side(qp, hi)) bs_skip = true;
+                            if (s_lo != 0 && s_lo == geom::side(qp, hi)) {
+                                st.bsp_skip_boxside += pieces.size();
+                                continue;
+                            }
                         }
-                        if (bs_skip) {
-                            st.bsp_skip_boxside += cp_inited ? cp_pieces.size() : 1;
-                            continue;
+                        if (skip_mode != 0 && check_skip_disjoint(q, gi, nullptr)) continue;
+                        std::vector<Fragment> next_own;
+                        std::vector<Fragment>& next = reuse_pieces ? next_buf : next_own;
+                        next.clear();
+                        next.reserve(2 * pieces.size());
+                        for (Fragment& p : pieces) {
+                            KRISITE_ALLOC_TAG(15);
+                            if (opt.split_legacy) {
+                                if (q == p.support) {
+                                    next.push_back(p);
+                                    continue;
+                                }
+                                const SplitResult r = split_fragment(out.table, p, q, cache);
+                                if (r.has_pos) next.push_back(r.pos);
+                                if (r.has_neg) next.push_back(r.neg);
+                            } else {
+                                split_fragment_into(out.table, std::move(p), q, cache, next);
+                            }
                         }
+                        st.bsp_split_attempts += pieces.size();
+                        st.bsp_split_actual += next.size() - pieces.size();
+                        pieces.swap(next);
                     }
-                    if (skip_mode != 0) {
-                        const detail::SmallCutVerts* vptr =
-                            !init_verts_keep.empty() ? &init_verts_keep : nullptr;
-                        if (check_skip_disjoint(q, gi, vptr)) continue;
-                    }
-                    if (!cp_inited) {
-                        cp_pieces.push_back(detail::init_cut_piece(out.table, std::move(frag),
-                                                                   cache, local_verts_buf));
-                        if (skip_mode >= 2 && !fc_computed) init_verts_keep = cp_pieces[0].verts;
-                        cp_inited = true;
-                    }
-                    std::vector<detail::CutPiece> cp_next_own;
-                    std::vector<detail::CutPiece>& cp_next =
-                        reuse_pieces ? cp_next_buf : cp_next_own;
-                    cp_next.clear();
-                    cp_next.reserve(2 * cp_pieces.size());
-                    const geom::PlaneD& qp = out.table.at(q);
-                    for (detail::CutPiece& p : cp_pieces) {
-                        KRISITE_ALLOC_TAG(15);
-                        detail::split_cut_piece_into(out.table, std::move(p), q, qp, qa, qb, qc, qd,
-                                                     cache, local_verts_buf, cp_next);
-                    }
-                    st.bsp_split_attempts += cp_pieces.size();
-                    st.bsp_split_actual += cp_next.size() - cp_pieces.size();
-                    cp_pieces.swap(cp_next);
-                }
-                frt.mark(3);
-                if (!cp_inited) {
-                    ++st.frags_uncut;
-                    local_uncut.push_back(1);
-                    st.frag_edges_total += frag.edge.size();
-                    ++st.frag_edges_count;
-                    st.frag_edges_max = std::max(st.frag_edges_max, frag.edge.size());
-                    local.push_back(std::move(frag));
-                    local_src.push_back(polys[idx].src);
-                    local_tag.push_back(polys[idx].tag);
-                    local_box.push_back(polys[idx].aabb);
-                } else {
-                    if (cp_pieces.size() == 1) ++st.frags_uncut;
-                    const bool uncut_here = (cp_pieces.size() == 1);
-                    for (detail::CutPiece& p : cp_pieces) {
+                    frt.mark(3);
+                    if (pieces.size() == 1) ++st.frags_uncut;
+                    const bool uncut_here = (pieces.size() == 1);
+                    for (Fragment& p : pieces) {
                         local_uncut.push_back(uncut_here ? 1 : 0);
-                        st.frag_edges_total += p.frag.edge.size();
+                        st.frag_edges_total += p.edge.size();
                         ++st.frag_edges_count;
-                        st.frag_edges_max = std::max(st.frag_edges_max, p.frag.edge.size());
-                        local.push_back(std::move(p.frag));
+                        st.frag_edges_max = std::max(st.frag_edges_max, p.edge.size());
+                        local.push_back(std::move(p));
                         local_src.push_back(polys[idx].src);
                         local_tag.push_back(polys[idx].tag);
                         local_box.push_back(polys[idx].aabb);
                     }
                 }
-            } else {
-                std::vector<Fragment> pieces_own;
-                std::vector<Fragment>& pieces = reuse_pieces ? pieces_buf : pieces_own;
-                pieces.clear();
-                pieces.push_back(std::move(frag));
-                frt.mark(2);
-                KRISITE_ALLOC_TAG(14);
-                for (std::size_t ci = cut_begin; ci < n_cuts; ++ci) {
-                    const PlaneId q = opt.local_bsp ? local_cuts[ci].pid : split_planes[ci];
-                    const std::uint32_t gi =
-                        opt.local_bsp ? local_cuts[ci].grp_idx : static_cast<std::uint32_t>(-1);
-                    if (skip_boxside) {
-                        const geom::PlaneD& qp = out.table.at(q);
-                        const int sa = arith::sign(qp.a), sb2 = arith::sign(qp.b),
-                                  sc = arith::sign(qp.c);
-                        const geom::IPoint lo{
-                            static_cast<std::int32_t>(sa >= 0 ? fbox.lo[0] : fbox.hi[0]),
-                            static_cast<std::int32_t>(sb2 >= 0 ? fbox.lo[1] : fbox.hi[1]),
-                            static_cast<std::int32_t>(sc >= 0 ? fbox.lo[2] : fbox.hi[2])};
-                        const geom::IPoint hi{
-                            static_cast<std::int32_t>(sa >= 0 ? fbox.hi[0] : fbox.lo[0]),
-                            static_cast<std::int32_t>(sb2 >= 0 ? fbox.hi[1] : fbox.lo[1]),
-                            static_cast<std::int32_t>(sc >= 0 ? fbox.hi[2] : fbox.lo[2])};
-                        const int s_lo = geom::side(qp, lo);
-                        if (s_lo != 0 && s_lo == geom::side(qp, hi)) {
-                            st.bsp_skip_boxside += pieces.size();
-                            continue;
-                        }
-                    }
-                    if (skip_mode != 0 && check_skip_disjoint(q, gi, nullptr)) continue;
-                    std::vector<Fragment> next_own;
-                    std::vector<Fragment>& next = reuse_pieces ? next_buf : next_own;
-                    next.clear();
-                    next.reserve(2 * pieces.size());
-                    for (Fragment& p : pieces) {
-                        KRISITE_ALLOC_TAG(15);
-                        if (opt.split_legacy) {
-                            if (q == p.support) {
-                                next.push_back(p);
-                                continue;
-                            }
-                            const SplitResult r = split_fragment(out.table, p, q, cache);
-                            if (r.has_pos) next.push_back(r.pos);
-                            if (r.has_neg) next.push_back(r.neg);
-                        } else {
-                            split_fragment_into(out.table, std::move(p), q, cache, next);
-                        }
-                    }
-                    st.bsp_split_attempts += pieces.size();
-                    st.bsp_split_actual += next.size() - pieces.size();
-                    pieces.swap(next);
-                }
-                frt.mark(3);
-                if (pieces.size() == 1) ++st.frags_uncut;
-                const bool uncut_here = (pieces.size() == 1);
-                for (Fragment& p : pieces) {
-                    local_uncut.push_back(uncut_here ? 1 : 0);
-                    st.frag_edges_total += p.edge.size();
-                    ++st.frag_edges_count;
-                    st.frag_edges_max = std::max(st.frag_edges_max, p.edge.size());
-                    local.push_back(std::move(p));
-                    local_src.push_back(polys[idx].src);
-                    local_tag.push_back(polys[idx].tag);
-                    local_box.push_back(polys[idx].aabb);
-                }
             }
-        }
 
-        st.ms_arr_frag += a_lap();
+            st.ms_arr_frag += a_lap();
 
-        // ---- 共平面重複を【互いの辺平面で切って揃える】（EMBER §4.3 の C4）------
-        //
-        // **面併合をやめた代償です**（§3.1.4）。同じ平面に載る面が別々の三角形分割を
-        // 持つと、重なりの領域が一致せず、`region_key` で潰せません。
-        //
-        // 支持平面が同じ断片どうしを、**相手の辺平面**で切ると領域が揃います。
-        // 自分の辺平面で切っても no-op なので、まとめて適用して構いません。
-        {
-            KRISITE_ALLOC_TAG(5);  // 共平面重複の揃え
-            std::map<PlaneId, std::vector<std::size_t>> by_sup;
-            for (std::size_t i = 0; i < local.size(); ++i) by_sup[local[i].support].push_back(i);
+            // ---- 共平面重複を【互いの辺平面で切って揃える】（EMBER §4.3 の C4）------
+            //
+            // **面併合をやめた代償です**（§3.1.4）。同じ平面に載る面が別々の三角形分割を
+            // 持つと、重なりの領域が一致せず、`region_key` で潰せません。
+            //
+            // 支持平面が同じ断片どうしを、**相手の辺平面**で切ると領域が揃います。
+            // 自分の辺平面で切っても no-op なので、まとめて適用して構いません。
+            {
+                KRISITE_ALLOC_TAG(5);  // 共平面重複の揃え
+                std::map<PlaneId, std::vector<std::size_t>> by_sup;
+                for (std::size_t i = 0; i < local.size(); ++i)
+                    by_sup[local[i].support].push_back(i);
 
-            // **新しい配列を組み立てます。** 元の配列を消しながら回すと、
-            // 2 つ目のグループ以降で添字が無効になります（実際に踏みました）。
-            std::vector<Fragment> nl;
-            std::vector<std::uint32_t> ns, nt;
-            std::vector<octree::Aabb> nb;
-            std::vector<char> nu;
-            for (const auto& g : by_sup) {
-                // 由来が 1 つだけなら、同じ多角形の断片どうしなので揃っています
-                bool multi = false;
-                for (std::size_t i : g.second) {
-                    if (local_src[i] != local_src[g.second.front()] ||
-                        local_tag[i] != local_tag[g.second.front()]) {
-                        multi = true;
-                        break;
-                    }
-                }
-                if (g.second.size() < 2 || !multi) {
+                // **新しい配列を組み立てます。** 元の配列を消しながら回すと、
+                // 2 つ目のグループ以降で添字が無効になります（実際に踏みました）。
+                std::vector<Fragment> nl;
+                std::vector<std::uint32_t> ns, nt;
+                std::vector<octree::Aabb> nb;
+                std::vector<char> nu;
+                for (const auto& g : by_sup) {
+                    // 由来が 1 つだけなら、同じ多角形の断片どうしなので揃っています
+                    bool multi = false;
                     for (std::size_t i : g.second) {
-                        nl.push_back(local[i]);
-                        ns.push_back(local_src[i]);
-                        nt.push_back(local_tag[i]);
-                        nb.push_back(local_box[i]);
-                        nu.push_back(local_uncut[i]);
-                    }
-                    continue;
-                }
-                std::vector<PlaneId> es;
-                for (std::size_t i : g.second) {
-                    es.insert(es.end(), local[i].edge.begin(), local[i].edge.end());
-                }
-                std::sort(es.begin(), es.end());
-                es.erase(std::unique(es.begin(), es.end()), es.end());
-
-                if (use_cut_piece) {
-                    struct PlaneDouble {
-                        PlaneId pid;
-                        double a, b, c, d;
-                    };
-                    std::vector<PlaneDouble> es_d;
-                    es_d.reserve(es.size());
-                    for (PlaneId q : es) {
-                        const geom::PlaneD& qp = out.table.at(q);
-                        es_d.push_back(PlaneDouble{q, geom::detail::to_double_approx(qp.a),
-                                                   geom::detail::to_double_approx(qp.b),
-                                                   geom::detail::to_double_approx(qp.c),
-                                                   geom::detail::to_double_approx(qp.d)});
-                    }
-                    for (std::size_t i : g.second) {
-                        local_verts_buf.clear();
-                        std::vector<detail::CutPiece> cp_own;
-                        std::vector<detail::CutPiece>& cp_pieces =
-                            reuse_pieces ? cp_pieces_buf : cp_own;
-                        cp_pieces.clear();
-                        cp_pieces.push_back(detail::init_cut_piece(out.table, std::move(local[i]),
-                                                                   cache, local_verts_buf));
-                        for (const PlaneDouble& qd_entry : es_d) {
-                            const geom::PlaneD& qp = out.table.at(qd_entry.pid);
-                            std::vector<detail::CutPiece> cp_next_own;
-                            std::vector<detail::CutPiece>& cp_next =
-                                reuse_pieces ? cp_next_buf : cp_next_own;
-                            cp_next.clear();
-                            cp_next.reserve(2 * cp_pieces.size());
-                            for (detail::CutPiece& p : cp_pieces) {
-                                detail::split_cut_piece_into(out.table, std::move(p), qd_entry.pid,
-                                                             qp, qd_entry.a, qd_entry.b, qd_entry.c,
-                                                             qd_entry.d, cache, local_verts_buf,
-                                                             cp_next);
-                            }
-                            cp_pieces.swap(cp_next);
+                        if (local_src[i] != local_src[g.second.front()] ||
+                            local_tag[i] != local_tag[g.second.front()]) {
+                            multi = true;
+                            break;
                         }
-                        const char u2 = (cp_pieces.size() == 1) ? local_uncut[i] : 0;
-                        for (detail::CutPiece& p : cp_pieces) {
-                            nl.push_back(std::move(p.frag));
+                    }
+                    if (g.second.size() < 2 || !multi) {
+                        for (std::size_t i : g.second) {
+                            nl.push_back(local[i]);
                             ns.push_back(local_src[i]);
                             nt.push_back(local_tag[i]);
                             nb.push_back(local_box[i]);
-                            nu.push_back(u2);
+                            nu.push_back(local_uncut[i]);
+                        }
+                        continue;
+                    }
+                    std::vector<PlaneId> es;
+                    for (std::size_t i : g.second) {
+                        es.insert(es.end(), local[i].edge.begin(), local[i].edge.end());
+                    }
+                    std::sort(es.begin(), es.end());
+                    es.erase(std::unique(es.begin(), es.end()), es.end());
+
+                    if (use_cut_piece) {
+                        struct PlaneDouble {
+                            PlaneId pid;
+                            double a, b, c, d;
+                        };
+                        std::vector<PlaneDouble> es_d;
+                        es_d.reserve(es.size());
+                        for (PlaneId q : es) {
+                            const geom::PlaneD& qp = out.table.at(q);
+                            es_d.push_back(PlaneDouble{q, geom::detail::to_double_approx(qp.a),
+                                                       geom::detail::to_double_approx(qp.b),
+                                                       geom::detail::to_double_approx(qp.c),
+                                                       geom::detail::to_double_approx(qp.d)});
+                        }
+                        for (std::size_t i : g.second) {
+                            local_verts_buf.clear();
+                            std::vector<detail::CutPiece> cp_own;
+                            std::vector<detail::CutPiece>& cp_pieces =
+                                reuse_pieces ? cp_pieces_buf : cp_own;
+                            cp_pieces.clear();
+                            cp_pieces.push_back(detail::init_cut_piece(
+                                out.table, std::move(local[i]), cache, local_verts_buf));
+                            for (const PlaneDouble& qd_entry : es_d) {
+                                const geom::PlaneD& qp = out.table.at(qd_entry.pid);
+                                std::vector<detail::CutPiece> cp_next_own;
+                                std::vector<detail::CutPiece>& cp_next =
+                                    reuse_pieces ? cp_next_buf : cp_next_own;
+                                cp_next.clear();
+                                cp_next.reserve(2 * cp_pieces.size());
+                                for (detail::CutPiece& p : cp_pieces) {
+                                    detail::split_cut_piece_into(out.table, std::move(p),
+                                                                 qd_entry.pid, qp, qd_entry.a,
+                                                                 qd_entry.b, qd_entry.c, qd_entry.d,
+                                                                 cache, local_verts_buf, cp_next);
+                                }
+                                cp_pieces.swap(cp_next);
+                            }
+                            const char u2 = (cp_pieces.size() == 1) ? local_uncut[i] : 0;
+                            for (detail::CutPiece& p : cp_pieces) {
+                                nl.push_back(std::move(p.frag));
+                                ns.push_back(local_src[i]);
+                                nt.push_back(local_tag[i]);
+                                nb.push_back(local_box[i]);
+                                nu.push_back(u2);
+                            }
+                        }
+                    } else {
+                        std::vector<Fragment> pieces_buf2, next_buf2;
+                        for (std::size_t i : g.second) {
+                            std::vector<Fragment> pieces_own;
+                            std::vector<Fragment>& pieces = reuse_pieces ? pieces_buf2 : pieces_own;
+                            pieces.clear();
+                            pieces.push_back(local[i]);
+                            for (PlaneId q : es) {
+                                std::vector<Fragment> next_own;
+                                std::vector<Fragment>& next = reuse_pieces ? next_buf2 : next_own;
+                                next.clear();
+                                next.reserve(2 * pieces.size());
+                                for (Fragment& p : pieces) {
+                                    if (opt.split_legacy) {
+                                        if (q == p.support) {
+                                            next.push_back(p);
+                                            continue;
+                                        }
+                                        const SplitResult r =
+                                            split_fragment(out.table, p, q, cache);
+                                        if (r.has_pos) next.push_back(r.pos);
+                                        if (r.has_neg) next.push_back(r.neg);
+                                    } else {
+                                        split_fragment_into(out.table, std::move(p), q, cache,
+                                                            next);
+                                    }
+                                }
+                                pieces.swap(next);
+                            }
+                            const char u2 = (pieces.size() == 1) ? local_uncut[i] : 0;
+                            for (Fragment& p : pieces) {
+                                nl.push_back(std::move(p));
+                                ns.push_back(local_src[i]);
+                                nt.push_back(local_tag[i]);
+                                nb.push_back(local_box[i]);
+                                nu.push_back(u2);
+                            }
                         }
                     }
-                } else {
-                    std::vector<Fragment> pieces_buf2, next_buf2;
-                    for (std::size_t i : g.second) {
-                        std::vector<Fragment> pieces_own;
-                        std::vector<Fragment>& pieces = reuse_pieces ? pieces_buf2 : pieces_own;
-                        pieces.clear();
-                        pieces.push_back(local[i]);
-                        for (PlaneId q : es) {
-                            std::vector<Fragment> next_own;
-                            std::vector<Fragment>& next = reuse_pieces ? next_buf2 : next_own;
-                            next.clear();
-                            next.reserve(2 * pieces.size());
-                            for (Fragment& p : pieces) {
-                                if (opt.split_legacy) {
-                                    if (q == p.support) {
-                                        next.push_back(p);
-                                        continue;
-                                    }
-                                    const SplitResult r = split_fragment(out.table, p, q, cache);
-                                    if (r.has_pos) next.push_back(r.pos);
-                                    if (r.has_neg) next.push_back(r.neg);
-                                } else {
-                                    split_fragment_into(out.table, std::move(p), q, cache, next);
+                }
+                local.swap(nl);
+                local_src.swap(ns);
+                local_tag.swap(nt);
+                local_box.swap(nb);
+                local_uncut.swap(nu);
+            }
+
+            st.ms_arr_coplanar += a_lap();
+
+            KRISITE_ALLOC_TAG(6);  // 葉の出力へ移す
+            outl.frags = std::move(local);
+            outl.src = std::move(local_src);
+            outl.tag = std::move(local_tag);
+            outl.box = std::move(local_box);
+            outl.uncut = std::move(local_uncut);
+            outl.forced = forced;
+            outl.forced_known = forced_known;
+            // ---- ★ 縫合の葉ごとの部分（`SPEC-phase5.md` §5.10.13.3）-------------------------
+            //
+            // **葉の中で閉じる仕事をここで済ませます**（並列。スレッド局所の構成点キャッシュを使う）。
+            //   1. 平面 3 つ組の鍵で重複を除く（従来は大域の `std::map`）
+            //   2. 値で整列し、`h_equal` の区分を【類】にする（従来は大域の整列）
+            //   3. 類の代表点が葉の閉じた箱の【境界】に載るかを印す
+            //      （§12.1 の補題の対偶: 内部の点は他の葉と併合され得ない。実測 16/16 で違反 0）
+            // **大域に残るのは、境界の類だけの整列と、札の配布です。**
+            if (stitch_par && gpu_leaf_stitch) {
+                KRISITE_ALLOC_TAG(7);
+                struct LKeySlot {
+                    std::array<PlaneId, 3> key{kNoPlane, kNoPlane, kNoPlane};
+                    std::uint32_t id = 0xFFFFFFFFu;
+                };
+                auto hash_lkey = [](const std::array<PlaneId, 3>& k) noexcept -> std::size_t {
+                    std::uint64_t x = static_cast<std::uint64_t>(k[0]) * 0x9e3779b97f4a7c15ULL;
+                    x ^= static_cast<std::uint64_t>(k[1]) * 0xbf58476d1ce4e5b9ULL;
+                    x ^= static_cast<std::uint64_t>(k[2]) * 0x94d049bb133111ebULL;
+                    x ^= x >> 30;
+                    x *= 0xbf58476d1ce4e5b9ULL;
+                    return static_cast<std::size_t>(x ^ (x >> 27));
+                };
+                std::size_t lcap = 16;
+                const std::size_t lest = outl.frags.size() * 4;
+                while (lcap < lest) lcap <<= 1;
+                std::vector<LKeySlot> ltab(lcap);
+                outl.lkeys.reserve(outl.frags.size() * 2);
+                outl.lraw_off.reserve(outl.frags.size() + 1);
+                for (const Fragment& f : outl.frags) {
+                    outl.lraw_off.push_back(static_cast<std::uint32_t>(outl.lraw_items.size()));
+                    const std::size_t n = vertex_count(f);
+                    for (std::size_t i = 0; i < n; ++i) {
+                        const auto k = detail::vertex_key(f, i);
+                        if ((outl.lkeys.size() + 1) * 10 >= ltab.size() * 7) {
+                            std::vector<LKeySlot> nt(ltab.size() * 2);
+                            const std::size_t nmask = nt.size() - 1;
+                            for (const LKeySlot& sl : ltab) {
+                                if (sl.id == 0xFFFFFFFFu) continue;
+                                std::size_t pos = hash_lkey(sl.key) & nmask;
+                                while (nt[pos].id != 0xFFFFFFFFu) pos = (pos + 1) & nmask;
+                                nt[pos] = sl;
+                            }
+                            ltab.swap(nt);
+                        }
+                        const std::size_t mask = ltab.size() - 1;
+                        std::size_t pos = hash_lkey(k) & mask;
+                        std::uint32_t pid = 0;
+                        while (true) {
+                            LKeySlot& sl = ltab[pos];
+                            if (sl.id == 0xFFFFFFFFu) {
+                                pid = static_cast<std::uint32_t>(outl.lkeys.size());
+                                sl.key = k;
+                                sl.id = pid;
+                                outl.lkeys.push_back(k);
+                                break;
+                            }
+                            if (sl.key == k) {
+                                pid = sl.id;
+                                break;
+                            }
+                            pos = (pos + 1) & mask;
+                        }
+                        outl.lraw_items.push_back(pid);
+                    }
+                }
+                outl.lraw_off.push_back(static_cast<std::uint32_t>(outl.lraw_items.size()));
+                st.ms_arr_stitch += a_lap();
+            } else if (stitch_par) {
+                KRISITE_ALLOC_TAG(7);
+                struct LKeySlot {
+                    std::array<PlaneId, 3> key{kNoPlane, kNoPlane, kNoPlane};
+                    std::uint32_t id = 0xFFFFFFFFu;
+                };
+                auto hash_lkey = [](const std::array<PlaneId, 3>& k) noexcept -> std::size_t {
+                    std::uint64_t x = static_cast<std::uint64_t>(k[0]) * 0x9e3779b97f4a7c15ULL;
+                    x ^= static_cast<std::uint64_t>(k[1]) * 0xbf58476d1ce4e5b9ULL;
+                    x ^= static_cast<std::uint64_t>(k[2]) * 0x94d049bb133111ebULL;
+                    x ^= x >> 30;
+                    x *= 0xbf58476d1ce4e5b9ULL;
+                    return static_cast<std::size_t>(x ^ (x >> 27));
+                };
+                std::size_t lcap = 16;
+                const std::size_t lest = outl.frags.size() * 4;
+                while (lcap < lest) lcap <<= 1;
+                std::vector<LKeySlot> ltab(lcap);
+                std::vector<geom::HPointD> lp;
+                lp.reserve(outl.frags.size() * 2);
+                outl.lraw_off.reserve(outl.frags.size() + 1);
+                for (const Fragment& f : outl.frags) {
+                    outl.lraw_off.push_back(static_cast<std::uint32_t>(outl.lraw_items.size()));
+                    const std::size_t n = vertex_count(f);
+                    for (std::size_t i = 0; i < n; ++i) {
+                        const auto k = detail::vertex_key(f, i);
+                        if ((lp.size() + 1) * 10 >= ltab.size() * 7) {
+                            std::vector<LKeySlot> nt(ltab.size() * 2);
+                            const std::size_t nmask = nt.size() - 1;
+                            for (const LKeySlot& sl : ltab) {
+                                if (sl.id == 0xFFFFFFFFu) continue;
+                                std::size_t pos = hash_lkey(sl.key) & nmask;
+                                while (nt[pos].id != 0xFFFFFFFFu) pos = (pos + 1) & nmask;
+                                nt[pos] = sl;
+                            }
+                            ltab.swap(nt);
+                        }
+                        const std::size_t mask = ltab.size() - 1;
+                        std::size_t pos = hash_lkey(k) & mask;
+                        std::uint32_t pid = 0;
+                        while (true) {
+                            LKeySlot& sl = ltab[pos];
+                            if (sl.id == 0xFFFFFFFFu) {
+                                pid = static_cast<std::uint32_t>(lp.size());
+                                sl.key = k;
+                                sl.id = pid;
+                                lp.push_back(fragment_vertex(out.table, f, i, cache));
+                                break;
+                            }
+                            if (sl.key == k) {
+                                pid = sl.id;
+                                break;
+                            }
+                            pos = (pos + 1) & mask;
+                        }
+                        outl.lraw_items.push_back(pid);
+                    }
+                }
+                outl.lraw_off.push_back(static_cast<std::uint32_t>(outl.lraw_items.size()));
+
+                struct PSlot {
+                    std::uint64_t hash = 0;
+                    std::uint32_t rep = 0xFFFFFFFFu;
+                };
+                std::size_t pcap = 16;
+                while (pcap < lp.size() * 2) pcap <<= 1;
+                std::vector<PSlot> ptab(pcap);
+                const std::size_t pmask = pcap - 1;
+                std::vector<std::uint32_t> uniq_reps;
+                uniq_reps.reserve(lp.size());
+                std::vector<std::uint32_t> lp_to_u(lp.size());
+                std::vector<std::uint32_t> fallback_u;
+                std::vector<std::uint64_t> lp_hash(lp.size());
+                std::vector<char> lp_ok(lp.size());
+                geom::detail::hpoint_projective_hash_batch(lp.data(), lp.size(), lp_hash.data(),
+                                                           lp_ok.data());
+                for (std::uint32_t i = 0; i < static_cast<std::uint32_t>(lp.size()); ++i) {
+                    const std::uint64_t h = lp_hash[i];
+                    if (lp_ok[i] != 0) {
+                        std::size_t pos = static_cast<std::size_t>(h) & pmask;
+                        std::uint32_t found = 0xFFFFFFFFu;
+                        while (true) {
+                            PSlot& sl = ptab[pos];
+                            if (sl.rep == 0xFFFFFFFFu) break;
+                            if (sl.hash == h && geom::h_equal(lp[uniq_reps[sl.rep]], lp[i])) {
+                                found = sl.rep;
+                                break;
+                            }
+                            pos = (pos + 1) & pmask;
+                        }
+                        if (found == 0xFFFFFFFFu) {
+                            for (std::uint32_t fu : fallback_u) {
+                                if (geom::h_equal(lp[uniq_reps[fu]], lp[i])) {
+                                    found = fu;
+                                    break;
                                 }
                             }
-                            pieces.swap(next);
                         }
-                        const char u2 = (pieces.size() == 1) ? local_uncut[i] : 0;
-                        for (Fragment& p : pieces) {
-                            nl.push_back(std::move(p));
-                            ns.push_back(local_src[i]);
-                            nt.push_back(local_tag[i]);
-                            nb.push_back(local_box[i]);
-                            nu.push_back(u2);
+                        if (found == 0xFFFFFFFFu) {
+                            const auto uid = static_cast<std::uint32_t>(uniq_reps.size());
+                            uniq_reps.push_back(i);
+                            ptab[pos] = PSlot{h, uid};
+                            lp_to_u[i] = uid;
+                        } else {
+                            lp_to_u[i] = found;
+                            ++st.merged_by_value;
                         }
-                    }
-                }
-            }
-            local.swap(nl);
-            local_src.swap(ns);
-            local_tag.swap(nt);
-            local_box.swap(nb);
-            local_uncut.swap(nu);
-        }
-
-        st.ms_arr_coplanar += a_lap();
-
-        KRISITE_ALLOC_TAG(6);  // 葉の出力へ移す
-        outl.frags = std::move(local);
-        outl.src = std::move(local_src);
-        outl.tag = std::move(local_tag);
-        outl.box = std::move(local_box);
-        outl.uncut = std::move(local_uncut);
-        outl.forced = forced;
-        outl.forced_known = forced_known;
-        // ---- ★ 縫合の葉ごとの部分（`SPEC-phase5.md` §5.10.13.3）-------------------------
-        //
-        // **葉の中で閉じる仕事をここで済ませます**（並列。スレッド局所の構成点キャッシュを使う）。
-        //   1. 平面 3 つ組の鍵で重複を除く（従来は大域の `std::map`）
-        //   2. 値で整列し、`h_equal` の区分を【類】にする（従来は大域の整列）
-        //   3. 類の代表点が葉の閉じた箱の【境界】に載るかを印す
-        //      （§12.1 の補題の対偶: 内部の点は他の葉と併合され得ない。実測 16/16 で違反 0）
-        // **大域に残るのは、境界の類だけの整列と、札の配布です。**
-        if (stitch_par) {
-            KRISITE_ALLOC_TAG(7);
-            struct LKeySlot {
-                std::array<PlaneId, 3> key{kNoPlane, kNoPlane, kNoPlane};
-                std::uint32_t id = 0xFFFFFFFFu;
-            };
-            auto hash_lkey = [](const std::array<PlaneId, 3>& k) noexcept -> std::size_t {
-                std::uint64_t x = static_cast<std::uint64_t>(k[0]) * 0x9e3779b97f4a7c15ULL;
-                x ^= static_cast<std::uint64_t>(k[1]) * 0xbf58476d1ce4e5b9ULL;
-                x ^= static_cast<std::uint64_t>(k[2]) * 0x94d049bb133111ebULL;
-                x ^= x >> 30;
-                x *= 0xbf58476d1ce4e5b9ULL;
-                return static_cast<std::size_t>(x ^ (x >> 27));
-            };
-            std::size_t lcap = 16;
-            const std::size_t lest = outl.frags.size() * 4;
-            while (lcap < lest) lcap <<= 1;
-            std::vector<LKeySlot> ltab(lcap);
-            std::vector<geom::HPointD> lp;
-            lp.reserve(outl.frags.size() * 2);
-            outl.lraw_off.reserve(outl.frags.size() + 1);
-            for (const Fragment& f : outl.frags) {
-                outl.lraw_off.push_back(static_cast<std::uint32_t>(outl.lraw_items.size()));
-                const std::size_t n = vertex_count(f);
-                for (std::size_t i = 0; i < n; ++i) {
-                    const auto k = detail::vertex_key(f, i);
-                    if ((lp.size() + 1) * 10 >= ltab.size() * 7) {
-                        std::vector<LKeySlot> nt(ltab.size() * 2);
-                        const std::size_t nmask = nt.size() - 1;
-                        for (const LKeySlot& sl : ltab) {
-                            if (sl.id == 0xFFFFFFFFu) continue;
-                            std::size_t pos = hash_lkey(sl.key) & nmask;
-                            while (nt[pos].id != 0xFFFFFFFFu) pos = (pos + 1) & nmask;
-                            nt[pos] = sl;
-                        }
-                        ltab.swap(nt);
-                    }
-                    const std::size_t mask = ltab.size() - 1;
-                    std::size_t pos = hash_lkey(k) & mask;
-                    std::uint32_t pid = 0;
-                    while (true) {
-                        LKeySlot& sl = ltab[pos];
-                        if (sl.id == 0xFFFFFFFFu) {
-                            pid = static_cast<std::uint32_t>(lp.size());
-                            sl.key = k;
-                            sl.id = pid;
-                            lp.push_back(fragment_vertex(out.table, f, i, cache));
-                            break;
-                        }
-                        if (sl.key == k) {
-                            pid = sl.id;
-                            break;
-                        }
-                        pos = (pos + 1) & mask;
-                    }
-                    outl.lraw_items.push_back(pid);
-                }
-            }
-            outl.lraw_off.push_back(static_cast<std::uint32_t>(outl.lraw_items.size()));
-
-            struct PSlot {
-                std::uint64_t hash = 0;
-                std::uint32_t rep = 0xFFFFFFFFu;
-            };
-            std::size_t pcap = 16;
-            while (pcap < lp.size() * 2) pcap <<= 1;
-            std::vector<PSlot> ptab(pcap);
-            const std::size_t pmask = pcap - 1;
-            std::vector<std::uint32_t> uniq_reps;
-            uniq_reps.reserve(lp.size());
-            std::vector<std::uint32_t> lp_to_u(lp.size());
-            std::vector<std::uint32_t> fallback_u;
-            std::vector<std::uint64_t> lp_hash(lp.size());
-            std::vector<char> lp_ok(lp.size());
-            geom::detail::hpoint_projective_hash_batch(lp.data(), lp.size(), lp_hash.data(),
-                                                       lp_ok.data());
-            for (std::uint32_t i = 0; i < static_cast<std::uint32_t>(lp.size()); ++i) {
-                const std::uint64_t h = lp_hash[i];
-                if (lp_ok[i] != 0) {
-                    std::size_t pos = static_cast<std::size_t>(h) & pmask;
-                    std::uint32_t found = 0xFFFFFFFFu;
-                    while (true) {
-                        PSlot& sl = ptab[pos];
-                        if (sl.rep == 0xFFFFFFFFu) break;
-                        if (sl.hash == h && geom::h_equal(lp[uniq_reps[sl.rep]], lp[i])) {
-                            found = sl.rep;
-                            break;
-                        }
-                        pos = (pos + 1) & pmask;
-                    }
-                    if (found == 0xFFFFFFFFu) {
-                        for (std::uint32_t fu : fallback_u) {
-                            if (geom::h_equal(lp[uniq_reps[fu]], lp[i])) {
-                                found = fu;
+                    } else {
+                        std::uint32_t found = 0xFFFFFFFFu;
+                        for (std::uint32_t u = 0; u < static_cast<std::uint32_t>(uniq_reps.size());
+                             ++u) {
+                            if (geom::h_equal(lp[uniq_reps[u]], lp[i])) {
+                                found = u;
                                 break;
                             }
                         }
-                    }
-                    if (found == 0xFFFFFFFFu) {
-                        const auto uid = static_cast<std::uint32_t>(uniq_reps.size());
-                        uniq_reps.push_back(i);
-                        ptab[pos] = PSlot{h, uid};
-                        lp_to_u[i] = uid;
-                    } else {
-                        lp_to_u[i] = found;
-                        ++st.merged_by_value;
-                    }
-                } else {
-                    std::uint32_t found = 0xFFFFFFFFu;
-                    for (std::uint32_t u = 0; u < static_cast<std::uint32_t>(uniq_reps.size());
-                         ++u) {
-                        if (geom::h_equal(lp[uniq_reps[u]], lp[i])) {
-                            found = u;
-                            break;
+                        if (found == 0xFFFFFFFFu) {
+                            const auto uid = static_cast<std::uint32_t>(uniq_reps.size());
+                            uniq_reps.push_back(i);
+                            fallback_u.push_back(uid);
+                            lp_to_u[i] = uid;
+                        } else {
+                            lp_to_u[i] = found;
+                            ++st.merged_by_value;
                         }
                     }
-                    if (found == 0xFFFFFFFFu) {
-                        const auto uid = static_cast<std::uint32_t>(uniq_reps.size());
-                        uniq_reps.push_back(i);
-                        fallback_u.push_back(uid);
-                        lp_to_u[i] = uid;
-                    } else {
-                        lp_to_u[i] = found;
-                        ++st.merged_by_value;
-                    }
                 }
-            }
-            std::vector<geom::detail::ApproxPt> uapprox(uniq_reps.size());
-            std::vector<std::uint32_t> uord(uniq_reps.size());
-            for (std::uint32_t u = 0; u < static_cast<std::uint32_t>(uniq_reps.size()); ++u) {
-                uord[u] = u;
-                uapprox[u] = geom::detail::make_approx_pt(lp[uniq_reps[u]]);
-            }
-            std::sort(uord.begin(), uord.end(), [&](std::uint32_t a, std::uint32_t b) {
-                return geom::detail::approx_lex_less(lp[uniq_reps[a]], uapprox[a], lp[uniq_reps[b]],
-                                                     uapprox[b]);
-            });
-            std::vector<std::uint32_t> u_to_cid(uniq_reps.size());
-            const octree::CellBox bx = octree::box_of(leaves[li]);
-            outl.cls_pt.reserve(uniq_reps.size());
-            outl.cls_bd.reserve(uniq_reps.size());
-            for (std::uint32_t cid = 0; cid < static_cast<std::uint32_t>(uord.size()); ++cid) {
-                const std::uint32_t u = uord[cid];
-                u_to_cid[u] = cid;
-                const geom::HPointD& hp = lp[uniq_reps[u]];
-                bool on_bd = false;
+                std::vector<geom::detail::ApproxPt> uapprox(uniq_reps.size());
+                std::vector<std::uint32_t> uord(uniq_reps.size());
+                for (std::uint32_t u = 0; u < static_cast<std::uint32_t>(uniq_reps.size()); ++u) {
+                    uord[u] = u;
+                    uapprox[u] = geom::detail::make_approx_pt(lp[uniq_reps[u]]);
+                }
+                std::sort(uord.begin(), uord.end(), [&](std::uint32_t a, std::uint32_t b) {
+                    return geom::detail::approx_lex_less(lp[uniq_reps[a]], uapprox[a],
+                                                         lp[uniq_reps[b]], uapprox[b]);
+                });
+                std::vector<std::uint32_t> u_to_cid(uniq_reps.size());
+                const octree::CellBox bx = octree::box_of(leaves[li]);
+                outl.cls_pt.reserve(uniq_reps.size());
+                outl.cls_bd.reserve(uniq_reps.size());
+                for (std::uint32_t cid = 0; cid < static_cast<std::uint32_t>(uord.size()); ++cid) {
+                    const std::uint32_t u = uord[cid];
+                    u_to_cid[u] = cid;
+                    const geom::HPointD& hp = lp[uniq_reps[u]];
+                    bool on_bd = false;
 #if !defined(KRISITE_COUNT_PREDICATES)
-                const geom::detail::ApproxPt& ap = uapprox[u];
-                if (ap.finite) {
-                    constexpr double kBdEps = 64.0 * 1.1102230246251565e-16;
-                    for (int t = 0; t < 3 && !on_bd; ++t) {
-                        const double cv = ap.c[t];
-                        const double dlo = static_cast<double>(bx.lo[t]);
-                        const double dhi = static_cast<double>(bx.hi[t]);
-                        const bool near_lo =
-                            std::fabs(cv - dlo) <= kBdEps * (std::fabs(cv) + std::fabs(dlo));
-                        const bool near_hi =
-                            std::fabs(cv - dhi) <= kBdEps * (std::fabs(cv) + std::fabs(dhi));
-                        if (!near_lo && !near_hi) continue;
-                        const auto ax = static_cast<geom::Axis>(t);
-                        on_bd = (near_lo && geom::cmp_axis_int(hp, bx.lo[t], ax) == 0) ||
-                                (near_hi && geom::cmp_axis_int(hp, bx.hi[t], ax) == 0);
-                    }
-                } else
+                    const geom::detail::ApproxPt& ap = uapprox[u];
+                    if (ap.finite) {
+                        constexpr double kBdEps = 64.0 * 1.1102230246251565e-16;
+                        for (int t = 0; t < 3 && !on_bd; ++t) {
+                            const double cv = ap.c[t];
+                            const double dlo = static_cast<double>(bx.lo[t]);
+                            const double dhi = static_cast<double>(bx.hi[t]);
+                            const bool near_lo =
+                                std::fabs(cv - dlo) <= kBdEps * (std::fabs(cv) + std::fabs(dlo));
+                            const bool near_hi =
+                                std::fabs(cv - dhi) <= kBdEps * (std::fabs(cv) + std::fabs(dhi));
+                            if (!near_lo && !near_hi) continue;
+                            const auto ax = static_cast<geom::Axis>(t);
+                            on_bd = (near_lo && geom::cmp_axis_int(hp, bx.lo[t], ax) == 0) ||
+                                    (near_hi && geom::cmp_axis_int(hp, bx.hi[t], ax) == 0);
+                        }
+                    } else
 #endif
-                {
-                    for (int t = 0; t < 3 && !on_bd; ++t) {
-                        const auto ax = static_cast<geom::Axis>(t);
-                        on_bd = geom::cmp_axis_int(hp, bx.lo[t], ax) == 0 ||
-                                geom::cmp_axis_int(hp, bx.hi[t], ax) == 0;
+                    {
+                        for (int t = 0; t < 3 && !on_bd; ++t) {
+                            const auto ax = static_cast<geom::Axis>(t);
+                            on_bd = geom::cmp_axis_int(hp, bx.lo[t], ax) == 0 ||
+                                    geom::cmp_axis_int(hp, bx.hi[t], ax) == 0;
+                        }
                     }
+                    outl.cls_pt.push_back(hp);
+                    outl.cls_bd.push_back(on_bd ? 1 : 0);
                 }
-                outl.cls_pt.push_back(hp);
-                outl.cls_bd.push_back(on_bd ? 1 : 0);
+                for (std::uint32_t& v : outl.lraw_items) v = u_to_cid[lp_to_u[v]];
+                st.ms_arr_stitch += a_lap();
             }
-            for (std::uint32_t& v : outl.lraw_items) v = u_to_cid[lp_to_u[v]];
-            st.ms_arr_stitch += a_lap();
-        }
-        outl.active = !outl.frags.empty();
-        if (outl.active) ++st.active_cells;
-        if (eo_const_here) {
-            st.eo_const_bsp_slots += st.bsp_cut_slots - eo_slots0;
-            st.eo_const_frags += st.frag_edges_count - eo_frags0;
-        }
-    });
+            outl.active = !outl.frags.empty();
+            if (outl.active) ++st.active_cells;
+            if (eo_const_here) {
+                st.eo_const_bsp_slots += st.bsp_cut_slots - eo_slots0;
+                st.eo_const_frags += st.frag_edges_count - eo_frags0;
+            }
+        });
+    }
 
     for (unsigned k = 0; k < nthreads; ++k) {
         st.ms_fr_clip += tl_fr[k][0];
@@ -2090,6 +2862,164 @@ inline PolySoup boolean(const PolySoup& X, const PolySoup& Y, BoolOp op, const B
         st.frags_uncut_tris = tris;
     }
 
+    if (gpu_leaf_stitch) {
+        std::vector<std::size_t> lk_off(leaves.size() + 1, 0);
+        for (std::size_t li = 0; li < leaves.size(); ++li) {
+            lk_off[li + 1] = lk_off[li] + leaf_out[li].lkeys.size();
+        }
+        const std::size_t tot_lk = lk_off.back();
+        if (tot_lk > 0) {
+            std::vector<std::array<PlaneId, 3>> all_lk(tot_lk);
+            for (std::size_t li = 0; li < leaves.size(); ++li) {
+                const auto& v = leaf_out[li].lkeys;
+                if (!v.empty()) {
+                    std::memcpy(all_lk.data() + lk_off[li], v.data(),
+                                v.size() * sizeof(std::array<PlaneId, 3>));
+                }
+            }
+            std::vector<geom::HPointD> all_lp(tot_lk);
+            std::vector<geom::detail::ApproxPt> all_ap(tot_lk);
+            std::vector<std::uint64_t> all_hh(tot_lk);
+            std::vector<char> all_ok(tot_lk);
+            const bool gpu_ok = gpu::batch_construct_points(
+                out.table.data(), out.table.size(), all_lk.data(), tot_lk, all_lp.data(),
+                all_ap.data(), all_hh.data(), all_ok.data());
+            if (!gpu_ok) {
+                pool.run(tot_lk, [&](std::size_t i, unsigned) {
+                    const auto& k = all_lk[i];
+                    const geom::HPointD p = geom::intersect3(out.table.at(k[0]), out.table.at(k[1]),
+                                                             out.table.at(k[2]));
+                    all_lp[i] = p;
+                    all_ap[i] = geom::detail::make_approx_pt(p);
+                    std::uint64_t hh = 0;
+                    all_ok[i] = geom::detail::hpoint_projective_hash(p, &hh) ? 1 : 0;
+                    all_hh[i] = hh;
+                });
+            }
+            std::vector<std::size_t> tl_merged(nthreads, 0);
+            pool.run(leaves.size(), [&](std::size_t li, unsigned tid) {
+                auto& outl = leaf_out[li];
+                const std::size_t base_k = lk_off[li];
+                const std::size_t n_lp = outl.lkeys.size();
+                if (n_lp == 0) return;
+                const geom::HPointD* lp = all_lp.data() + base_k;
+                const geom::detail::ApproxPt* lap_arr = all_ap.data() + base_k;
+                const std::uint64_t* lp_hash = all_hh.data() + base_k;
+                const char* lp_ok = all_ok.data() + base_k;
+
+                struct PSlot {
+                    std::uint64_t hash = 0;
+                    std::uint32_t rep = 0xFFFFFFFFu;
+                };
+                std::size_t pcap = 16;
+                while (pcap < n_lp * 2) pcap <<= 1;
+                std::vector<PSlot> ptab(pcap);
+                const std::size_t pmask = pcap - 1;
+                std::vector<std::uint32_t> uniq_reps;
+                uniq_reps.reserve(n_lp);
+                std::vector<std::uint32_t> lp_to_u(n_lp);
+                std::vector<std::uint32_t> fallback_u;
+                for (std::uint32_t i = 0; i < static_cast<std::uint32_t>(n_lp); ++i) {
+                    const std::uint64_t h = lp_hash[i];
+                    if (lp_ok[i] != 0) {
+                        std::size_t pos = static_cast<std::size_t>(h) & pmask;
+                        std::uint32_t found = 0xFFFFFFFFu;
+                        while (true) {
+                            PSlot& sl = ptab[pos];
+                            if (sl.rep == 0xFFFFFFFFu) break;
+                            if (sl.hash == h && geom::h_equal(lp[uniq_reps[sl.rep]], lp[i])) {
+                                found = sl.rep;
+                                break;
+                            }
+                            pos = (pos + 1) & pmask;
+                        }
+                        if (found == 0xFFFFFFFFu) {
+                            for (std::uint32_t fu : fallback_u) {
+                                if (geom::h_equal(lp[uniq_reps[fu]], lp[i])) {
+                                    found = fu;
+                                    break;
+                                }
+                            }
+                        }
+                        if (found == 0xFFFFFFFFu) {
+                            const auto uid = static_cast<std::uint32_t>(uniq_reps.size());
+                            uniq_reps.push_back(i);
+                            ptab[pos] = PSlot{h, uid};
+                            lp_to_u[i] = uid;
+                        } else {
+                            lp_to_u[i] = found;
+                            ++tl_merged[tid];
+                        }
+                    } else {
+                        std::uint32_t found = 0xFFFFFFFFu;
+                        for (std::uint32_t u = 0; u < static_cast<std::uint32_t>(uniq_reps.size());
+                             ++u) {
+                            if (geom::h_equal(lp[uniq_reps[u]], lp[i])) {
+                                found = u;
+                                break;
+                            }
+                        }
+                        if (found == 0xFFFFFFFFu) {
+                            const auto uid = static_cast<std::uint32_t>(uniq_reps.size());
+                            uniq_reps.push_back(i);
+                            fallback_u.push_back(uid);
+                            lp_to_u[i] = uid;
+                        } else {
+                            lp_to_u[i] = found;
+                            ++tl_merged[tid];
+                        }
+                    }
+                }
+                std::vector<std::uint32_t> uord(uniq_reps.size());
+                for (std::uint32_t u = 0; u < static_cast<std::uint32_t>(uniq_reps.size()); ++u) {
+                    uord[u] = u;
+                }
+                std::sort(uord.begin(), uord.end(), [&](std::uint32_t a, std::uint32_t b) {
+                    return geom::detail::approx_lex_less(lp[uniq_reps[a]], lap_arr[uniq_reps[a]],
+                                                         lp[uniq_reps[b]], lap_arr[uniq_reps[b]]);
+                });
+                std::vector<std::uint32_t> u_to_cid(uniq_reps.size());
+                const octree::CellBox bx = octree::box_of(leaves[li]);
+                outl.cls_pt.reserve(uniq_reps.size());
+                outl.cls_bd.reserve(uniq_reps.size());
+                for (std::uint32_t cid = 0; cid < static_cast<std::uint32_t>(uord.size()); ++cid) {
+                    const std::uint32_t u = uord[cid];
+                    u_to_cid[u] = cid;
+                    const geom::HPointD& hp = lp[uniq_reps[u]];
+                    bool on_bd = false;
+                    const geom::detail::ApproxPt& ap = lap_arr[uniq_reps[u]];
+                    if (ap.finite) {
+                        constexpr double kBdEps = 64.0 * 1.1102230246251565e-16;
+                        for (int t = 0; t < 3 && !on_bd; ++t) {
+                            const double cv = ap.c[t];
+                            const double dlo = static_cast<double>(bx.lo[t]);
+                            const double dhi = static_cast<double>(bx.hi[t]);
+                            const bool near_lo =
+                                std::fabs(cv - dlo) <= kBdEps * (std::fabs(cv) + std::fabs(dlo));
+                            const bool near_hi =
+                                std::fabs(cv - dhi) <= kBdEps * (std::fabs(cv) + std::fabs(dhi));
+                            if (!near_lo && !near_hi) continue;
+                            const auto ax = static_cast<geom::Axis>(t);
+                            on_bd = (near_lo && geom::cmp_axis_int(hp, bx.lo[t], ax) == 0) ||
+                                    (near_hi && geom::cmp_axis_int(hp, bx.hi[t], ax) == 0);
+                        }
+                    } else {
+                        for (int t = 0; t < 3 && !on_bd; ++t) {
+                            const auto ax = static_cast<geom::Axis>(t);
+                            on_bd = geom::cmp_axis_int(hp, bx.lo[t], ax) == 0 ||
+                                    geom::cmp_axis_int(hp, bx.hi[t], ax) == 0;
+                        }
+                    }
+                    outl.cls_pt.push_back(hp);
+                    outl.cls_bd.push_back(on_bd ? 1 : 0);
+                }
+                for (std::uint32_t& v : outl.lraw_items) v = u_to_cid[lp_to_u[v]];
+                outl.lkeys.clear();
+                outl.lkeys.shrink_to_fit();
+            });
+            for (std::size_t m : tl_merged) st.merged_by_value += m;
+        }
+    }
     st.ms_arrange = lap(t_stage);
     if (opt.verbose_stages) {
         std::fprintf(stderr, "      [段] arrange 完了 %.2f s（葉 %zu / 断片 %zu）\n",
@@ -2827,6 +3757,122 @@ inline PolySoup boolean(const PolySoup& X, const PolySoup& Y, BoolOp op, const B
     std::mutex emit_mutex;
 #endif
 
+    // ---- CUDA GPU 分類バッチ（opt.use_gpu && gpu::available()）--------------
+    std::vector<std::int32_t> gpu_wf, gpu_wb;
+    std::vector<std::uint8_t> gpu_fb;
+    bool gpu_cls_ok = false;
+    if (opt.use_gpu && gpu::available() && region_order.size() >= 512) {
+        const std::size_t n_reg = region_order.size();
+        std::vector<gpu::GpuSourceDesc> g_srcs(n_src);
+        std::vector<geom::IPoint> g_verts;
+        std::vector<mesh::Tri> g_tris;
+        std::vector<geom::PlaneD> g_tplanes;
+        std::vector<std::uint32_t> g_offsets;
+        std::vector<gpu::GpuRayItem> g_items;
+        std::size_t tot_v = 0, tot_t = 0, tot_off = 0, tot_it = 0;
+        for (std::size_t s = 0; s < n_src; ++s) {
+            tot_v += out.sources[s].vertices.size();
+            tot_t += out.sources[s].triangles.size();
+            if (opt.ray_index) {
+                for (std::size_t ax = 0; ax < 3; ++ax) {
+                    const RayIndex& ix = ray_index[s][ax];
+                    if (!ix.ready()) continue;
+                    for (std::size_t l = 0; l < ix.levels(); ++l) {
+                        tot_off += ix.offsets_at(l).size();
+                        tot_it += ix.items_vec_at(l).size();
+                    }
+                }
+            }
+        }
+        g_verts.reserve(tot_v);
+        g_tris.reserve(tot_t);
+        g_tplanes.reserve(tot_t);
+        g_offsets.reserve(tot_off);
+        g_items.reserve(tot_it);
+        for (std::size_t s = 0; s < n_src; ++s) {
+            auto& sd = g_srcs[s];
+            sd.vert_base = static_cast<std::uint32_t>(g_verts.size());
+            sd.tri_base = static_cast<std::uint32_t>(g_tris.size());
+            sd.tri_count = static_cast<std::uint32_t>(out.sources[s].triangles.size());
+            g_verts.insert(g_verts.end(), out.sources[s].vertices.begin(),
+                           out.sources[s].vertices.end());
+            g_tris.insert(g_tris.end(), out.sources[s].triangles.begin(),
+                          out.sources[s].triangles.end());
+            g_tplanes.insert(g_tplanes.end(), ray_planes[s].begin(), ray_planes[s].end());
+            if (opt.ray_index) {
+                for (std::size_t ax = 0; ax < 3; ++ax) {
+                    const RayIndex& ix = ray_index[s][ax];
+                    auto& ad = sd.axis[ax];
+                    if (!ix.ready()) continue;
+                    ad.u0 = ix.origin_u();
+                    ad.v0 = ix.origin_v();
+                    ad.du0 = ix.step_u();
+                    ad.dv0 = ix.step_v();
+                    ad.res0 = ix.res0();
+                    ad.n_levels = static_cast<std::uint32_t>(ix.levels());
+                    for (std::size_t l = 0; l < ix.levels(); ++l) {
+                        ad.level_res[l] = ix.res_at(l);
+                        ad.level_off_base[l] = static_cast<std::uint32_t>(g_offsets.size());
+                        ad.level_item_base[l] = static_cast<std::uint32_t>(g_items.size());
+                        const auto& ov = ix.offsets_at(l);
+                        g_offsets.insert(g_offsets.end(), ov.begin(), ov.end());
+                        const auto& iv = ix.items_vec_at(l);
+                        static_assert(sizeof(RayIndex::RayItem) == sizeof(gpu::GpuRayItem) &&
+                                      std::is_trivially_copyable_v<RayIndex::RayItem>);
+                        if (!iv.empty()) {
+                            const std::size_t old_sz = g_items.size();
+                            g_items.resize(old_sz + iv.size());
+                            std::memcpy(g_items.data() + old_sz, iv.data(),
+                                        iv.size() * sizeof(gpu::GpuRayItem));
+                        }
+                    }
+                }
+            }
+        }
+        std::vector<gpu::GpuRegionDesc> g_regs(n_reg);
+        std::vector<std::uint32_t> g_edges;
+        g_edges.reserve(n_reg * 4);
+        std::vector<std::int32_t> g_forced(n_reg * n_src, 0);
+        std::vector<std::uint8_t> g_fknown(n_reg * n_src, 0);
+        for (std::size_t ri = 0; ri < n_reg; ++ri) {
+            const std::size_t pick = region_pick[ri];
+            const Fragment& f = frags[pick];
+            auto& rd = g_regs[ri];
+            rd.support = f.support;
+            rd.edge_begin = static_cast<std::uint32_t>(g_edges.size());
+            for (PlaneId ep : f.edge) g_edges.push_back(ep);
+            rd.edge_end = static_cast<std::uint32_t>(g_edges.size());
+            for (std::size_t s = 0; s < n_src; ++s) {
+                g_forced[ri * n_src + s] = frag_forced[pick][s];
+                g_fknown[ri * n_src + s] = static_cast<std::uint8_t>(frag_forced_known[pick][s]);
+            }
+        }
+        gpu_wf.resize(n_reg * n_src);
+        gpu_wb.resize(n_reg * n_src);
+        gpu_fb.resize(n_reg);
+        gpu::GpuClassifyInput cin;
+        cin.table_planes = out.table.data();
+        cin.n_table_planes = out.table.size();
+        cin.n_src = n_src;
+        cin.sources = g_srcs.data();
+        cin.all_verts = g_verts.data();
+        cin.n_all_verts = g_verts.size();
+        cin.all_tris = g_tris.data();
+        cin.n_all_tris = g_tris.size();
+        cin.all_tri_planes = g_tplanes.data();
+        cin.all_offsets = g_offsets.data();
+        cin.n_all_offsets = g_offsets.size();
+        cin.all_items = g_items.data();
+        cin.n_all_items = g_items.size();
+        cin.n_reg = n_reg;
+        cin.regions = g_regs.data();
+        cin.reg_edges = g_edges.data();
+        cin.n_reg_edges = g_edges.size();
+        cin.forced = g_forced.data();
+        cin.forced_known = g_fknown.data();
+        gpu_cls_ok = gpu::classify_regions(cin, gpu_wf.data(), gpu_wb.data(), gpu_fb.data());
+    }
+
     pool.run(region_order.size(), [&](std::size_t ri, unsigned tid) {
         KRISITE_ALLOC_TAG(9);  // 分類の準備（代表の選択、巻き数の器）
         ClTimer clt{opt.measure_classify, tl_cl[tid], Clock::now(), 0};
@@ -2879,24 +3925,6 @@ inline PolySoup boolean(const PolySoup& X, const PolySoup& Y, BoolOp op, const B
         const Fragment& f = frags[pick];
         const geom::PlaneD& refpl = out.table.at(f.support);
 
-        bool need_point = false;
-        for (std::size_t i2 = 0; i2 < n_src; ++i2) {
-            if (frag_forced_known[pick][i2] == 0) need_point = true;
-        }
-        geom::HPointD rep{};
-        clt.mark(1);
-        {
-            KRISITE_ALLOC_TAG(10);  // 代表点の構成
-            if (need_point) {
-                const PointCache* ro_cache = opt.cache_points ? &tl_cache[frag_tid[pick]] : nullptr;
-                rep = interior_point(out.table, f, cache, &st.interior, ro_cache);
-            }
-        }
-        clt.mark(2);
-        KRISITE_ALLOC_TAG(11);  // 分類のレイキャスト
-
-        // **★ G2: 巻き数の器をその場に**（§5.10.12.4。領域ごとに 2 回の確保が消えます）。
-        // **`opt.alloc_reuse & 2` が偽なら従来どおり `std::vector`**（正解器）。
         const bool wscratch = (opt.alloc_reuse & 2u) != 0;
         std::vector<std::int32_t> wf_own, wb_own;
         detail::Scratch<std::int32_t> wf_s, wb_s;
@@ -2912,35 +3940,52 @@ inline PolySoup boolean(const PolySoup& X, const PolySoup& Y, BoolOp op, const B
             w_front = wf_own.data();
             w_back = wb_own.data();
         }
-        for (std::size_t i2 = 0; i2 < n_src; ++i2) {
-            if (frag_forced_known[pick][i2] != 0) {
-                // セルに曲面が無い source。隅で決めた巻き数が全体で一定
-                w_front[i2] = frag_forced[pick][i2];
-                w_back[i2] = frag_forced[pick][i2];
-                continue;
+        if (gpu_cls_ok && gpu_fb[ri] == 0) {
+            clt.mark(1);
+            clt.mark(2);
+            const std::size_t base_r = ri * n_src;
+            for (std::size_t i2 = 0; i2 < n_src; ++i2) {
+                w_front[i2] = gpu_wf[base_r + i2];
+                w_back[i2] = gpu_wb[base_r + i2];
+                if (frag_forced_known[pick][i2] == 0) {
+                    ++st.raycasts;
+                    ++st.regions;
+                }
             }
-            // **巻き数のメモ化は撤去しました**（`SPEC-phase5.md` の CP1.5）。
-            //
-            // **キーは「代表点が source の全平面のどちら側か」の符号ベクトル**でした。
-            // これは点をシーン全体で同定するのに等しいので、**異なる領域はほぼ必ず
-            // 異なるキーになります。** 実測で命中率 0%（エントリ 112,084 / 領域 112,084）。
-            //
-            // それでいて費用は領域あたり $O(\text{シーン})$ です。
-            //
-            //   空間  8,500 バイトのキー × 70 万件 = 6.1 GB
-            //   時間  領域ごとに全平面へ side() = 1.2 × 10^10 回
-            //
-            // **節約ゼロでシーン規模の費用を両方払う構造**でした。
-            // 撤去でピークが 8,242 → 1,438 MB。**出力はバイト一致、時間は不変。**
-            Wnd v{};
-            winding_split(out.sources[i2], rep, refpl, &v.w_other, &v.c_front, &v.c_back,
-                          ray_support(i2, &st.ray_tri_tests, &st.ray_tri_hits, &st.ray_tri_kept,
-                                      &st.ray_tri_aabb, &st.ray_tri_fwd, &st.ray_tri_fwd_only,
-                                      &st.ray_cheap_tests, st.ray_cand_level));
-            ++st.raycasts;
-            ++st.regions;
-            w_front[i2] = v.w_other + v.c_front;
-            w_back[i2] = v.w_other + v.c_back;
+        } else {
+            bool need_point = false;
+            for (std::size_t i2 = 0; i2 < n_src; ++i2) {
+                if (frag_forced_known[pick][i2] == 0) need_point = true;
+            }
+            geom::HPointD rep{};
+            clt.mark(1);
+            {
+                KRISITE_ALLOC_TAG(10);  // 代表点の構成
+                if (need_point) {
+                    const PointCache* ro_cache =
+                        opt.cache_points ? &tl_cache[frag_tid[pick]] : nullptr;
+                    rep = interior_point(out.table, f, cache, &st.interior, ro_cache);
+                }
+            }
+            clt.mark(2);
+            KRISITE_ALLOC_TAG(11);  // 分類のレイキャスト
+
+            for (std::size_t i2 = 0; i2 < n_src; ++i2) {
+                if (frag_forced_known[pick][i2] != 0) {
+                    w_front[i2] = frag_forced[pick][i2];
+                    w_back[i2] = frag_forced[pick][i2];
+                    continue;
+                }
+                Wnd v{};
+                winding_split(out.sources[i2], rep, refpl, &v.w_other, &v.c_front, &v.c_back,
+                              ray_support(i2, &st.ray_tri_tests, &st.ray_tri_hits, &st.ray_tri_kept,
+                                          &st.ray_tri_aabb, &st.ray_tri_fwd, &st.ray_tri_fwd_only,
+                                          &st.ray_cheap_tests, st.ray_cand_level));
+                ++st.raycasts;
+                ++st.regions;
+                w_front[i2] = v.w_other + v.c_front;
+                w_back[i2] = v.w_other + v.c_back;
+            }
         }
 
         // **巻き数の分布を数えます**（`SPEC-phase5.md` §2.9 の第四段階）。

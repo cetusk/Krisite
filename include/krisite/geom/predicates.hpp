@@ -35,9 +35,10 @@ namespace krisite::geom {
 ///
 /// ビット幅: 3(b+1)+2 = 3b+5 → widths.hpp bits::kOrient3d
 /// orient3d の被符号値そのもの（SPEC §8.4 のビット幅実測で使う）。
-inline arith::fixed_int<3 * limbs::kDiff + 1> orient3d_value(const IPoint& a, const IPoint& b,
-                                                             const IPoint& c,
-                                                             const IPoint& d) noexcept {
+KRISITE_HD inline arith::fixed_int<3 * limbs::kDiff + 1> orient3d_value(const IPoint& a,
+                                                                        const IPoint& b,
+                                                                        const IPoint& c,
+                                                                        const IPoint& d) noexcept {
     using arith::fixed_int;
     const fixed_int<limbs::kDiff> m[3][3] = {
         {coord_diff(a.x, d.x), coord_diff(a.y, d.y), coord_diff(a.z, d.z)},
@@ -47,7 +48,8 @@ inline arith::fixed_int<3 * limbs::kDiff + 1> orient3d_value(const IPoint& a, co
     return arith::det3(m);
 }
 
-inline int orient3d(const IPoint& a, const IPoint& b, const IPoint& c, const IPoint& d) noexcept {
+KRISITE_HD inline int orient3d(const IPoint& a, const IPoint& b, const IPoint& c,
+                               const IPoint& d) noexcept {
     return arith::sign(orient3d_value(a, b, c, d));
 }
 
@@ -59,17 +61,16 @@ inline int orient3d(const IPoint& a, const IPoint& b, const IPoint& c, const IPo
 ///       | bx-cx  by-cy |
 ///
 /// ビット幅: 2(b+1)+1 = 2b+3 → widths.hpp bits::kOrient2d
-inline arith::fixed_int<2 * limbs::kDiff + 1> orient2d_value(std::int32_t ax, std::int32_t ay,
-                                                             std::int32_t bx, std::int32_t by,
-                                                             std::int32_t cx,
-                                                             std::int32_t cy) noexcept {
+KRISITE_HD inline arith::fixed_int<2 * limbs::kDiff + 1> orient2d_value(
+    std::int32_t ax, std::int32_t ay, std::int32_t bx, std::int32_t by, std::int32_t cx,
+    std::int32_t cy) noexcept {
     // **行ごとに区切ります。** 上のコメントの行列と 1 対 1 に対応します。
     return arith::det2(arith::row2<limbs::kDiff>{coord_diff(ax, cx), coord_diff(ay, cy)},
                        arith::row2<limbs::kDiff>{coord_diff(bx, cx), coord_diff(by, cy)});
 }
 
-inline int orient2d(std::int32_t ax, std::int32_t ay, std::int32_t bx, std::int32_t by,
-                    std::int32_t cx, std::int32_t cy) noexcept {
+KRISITE_HD inline int orient2d(std::int32_t ax, std::int32_t ay, std::int32_t bx, std::int32_t by,
+                               std::int32_t cx, std::int32_t cy) noexcept {
     return arith::sign(orient2d_value(ax, ay, bx, by, cx, cy));
 }
 
@@ -77,7 +78,8 @@ inline int orient2d(std::int32_t ax, std::int32_t ay, std::int32_t bx, std::int3
 ///
 /// 投影後の座標は右手系の巡回順にとる（X を落とす → (y,z)、Y → (z,x)、Z → (x,y)）。
 /// この順序により、返る符号は三角形の法線の `along` 成分の符号に一致する。
-inline int orient2d(const IPoint& a, const IPoint& b, const IPoint& c, Axis along) noexcept {
+KRISITE_HD inline int orient2d(const IPoint& a, const IPoint& b, const IPoint& c,
+                               Axis along) noexcept {
     switch (along) {
         case Axis::X:
             return orient2d(a.y, a.z, b.y, b.z, c.y, c.z);
@@ -97,7 +99,8 @@ inline int orient2d(const IPoint& a, const IPoint& b, const IPoint& c, Axis alon
 inline constexpr std::size_t kSideIPointLimbs =
     max_limbs(limbs::kNormal + limbs::kCoord, limbs::kOffset) + 1;
 
-inline arith::fixed_int<kSideIPointLimbs> side_value(const PlaneD& pl, const IPoint& p) noexcept {
+KRISITE_HD inline arith::fixed_int<kSideIPointLimbs> side_value(const PlaneD& pl,
+                                                                const IPoint& p) noexcept {
     using namespace arith;
     constexpr std::size_t LP = kSideIPointLimbs;
     auto acc = widen<LP>(mul(pl.a, from_i64<limbs::kCoord>(p.x)));
@@ -128,8 +131,8 @@ inline arith::fixed_int<kSideIPointLimbs> side_value(const PlaneD& pl, const IPo
 ///
 /// **`side_value(PlaneD, IPoint)` とは受ける座標の範囲が違います。** セル境界の
 /// 上限 `+2^(b-1)` は `kCoordMax` を超えるので `IPoint` に入りません（§3.2）。
-inline arith::fixed_int<limbs::kPlaneAabb> plane_box_value(const PlaneD& pl,
-                                                           const std::int64_t p[3]) noexcept {
+KRISITE_HD inline arith::fixed_int<limbs::kPlaneAabb> plane_box_value(
+    const PlaneD& pl, const std::int64_t p[3]) noexcept {
     using namespace arith;
     constexpr std::size_t LB = limbs::kPlaneAabb;
     static_assert(64 * LB >= bits::kPlaneAabb, "kPlaneAabb のリム数が §2.3 の上界を下回っている");
@@ -149,7 +152,7 @@ namespace detail {
 /// $N \le 6$ では $64 N \le 384 \ll 1023$ のため overflow/underflow せず、
 /// 相対誤差は $|\hat{v} - v| \le (N + 1) \cdot 2^{-53} |\hat{v}|$ で上界される。
 template <std::size_t N>
-inline double to_double_approx(const arith::fixed_int<N>& v) noexcept {
+KRISITE_HD inline double to_double_approx(const arith::fixed_int<N>& v) noexcept {
     static_assert(N >= 1 && N <= 15, "to_double_approx: 1 <= N <= 15 (no binary64 overflow)");
     if constexpr (N == 1) {
         return static_cast<double>(static_cast<std::int64_t>(v.limb[0]));
@@ -199,8 +202,8 @@ inline constexpr double kFpFilterEps = 32.0 * 1.1102230246251565e-16;
 /// 最小値 $\le 0 \le$ 最大値なら横切ります。
 ///
 /// **成分が 0 の軸はどちらを選んでも同じです**（その軸は寄与しない）。
-inline bool plane_crosses_box(const PlaneD& pl, const std::int64_t lo[3],
-                              const std::int64_t hi[3]) noexcept {
+KRISITE_HD inline bool plane_crosses_box(const PlaneD& pl, const std::int64_t lo[3],
+                                         const std::int64_t hi[3]) noexcept {
     const int sa[3] = {arith::sign(pl.a), arith::sign(pl.b), arith::sign(pl.c)};
     std::int64_t pmin[3], pmax[3];
     for (int t = 0; t < 3; ++t) {
@@ -208,7 +211,7 @@ inline bool plane_crosses_box(const PlaneD& pl, const std::int64_t lo[3],
         pmin[t] = (sa[t] >= 0) ? lo[t] : hi[t];
         pmax[t] = (sa[t] >= 0) ? hi[t] : lo[t];
     }
-#if !defined(KRISITE_COUNT_PREDICATES)
+#if !defined(KRISITE_COUNT_PREDICATES) || defined(__CUDA_ARCH__)
     {
         const double da = detail::to_double_approx(pl.a);
         const double db = detail::to_double_approx(pl.b);
@@ -236,10 +239,10 @@ inline bool plane_crosses_box(const PlaneD& pl, const std::int64_t lo[3],
            arith::sign(plane_box_value(pl, pmax)) >= 0;
 }
 
-inline int side(const PlaneD& pl, const IPoint& p) noexcept {
+KRISITE_HD inline int side(const PlaneD& pl, const IPoint& p) noexcept {
     KRISITE_COUNT(side_calls);
     KRISITE_COUNT_ATOMIC(side_ipoint_calls);
-#if !defined(KRISITE_COUNT_PREDICATES)
+#if !defined(KRISITE_COUNT_PREDICATES) || defined(__CUDA_ARCH__)
     {
         const double p0 = detail::to_double_approx(pl.a) * static_cast<double>(p.x);
         const double p1 = detail::to_double_approx(pl.b) * static_cast<double>(p.y);
@@ -264,7 +267,8 @@ inline int side(const PlaneD& pl, const IPoint& p) noexcept {
 /// ビット幅: N・V が 9b+19、d*w が 9b+17、総和 9b+20 → §3.1 / widths.hpp bits::kSide
 /// side() の被符号値 N・V + d*w（SPEC §8.4 のビット幅実測で使う）。
 
-inline arith::fixed_int<limbs::kSide> side_value(const PlaneD& pl, const HPointD& v) noexcept {
+KRISITE_HD inline arith::fixed_int<limbs::kSide> side_value(const PlaneD& pl,
+                                                            const HPointD& v) noexcept {
     using namespace arith;
     constexpr std::size_t LS = limbs::kSide;
     static_assert(64 * LS >= bits::kSide, "kSide のリム数が §3.1 の上界を下回っている");
@@ -280,7 +284,8 @@ inline arith::fixed_int<limbs::kSide> side_value(const PlaneD& pl, const HPointD
 ///
 /// **`kSide` は `PlaneS` の幅も収めます**（`widths.hpp` の静的検査）。
 /// 案 H で $Q$ の符号を選ぶときと、選んだ結果を検算するときに要ります。
-inline arith::fixed_int<limbs::kSide> side_value(const PlaneSum& pl, const HPointD& v) noexcept {
+KRISITE_HD inline arith::fixed_int<limbs::kSide> side_value(const PlaneSum& pl,
+                                                            const HPointD& v) noexcept {
     using namespace arith;
     constexpr std::size_t LS = limbs::kSide;
     static_assert(64 * LS >= bits::kSide, "kSide のリム数が §3.1 の上界を下回っている");
@@ -291,13 +296,13 @@ inline arith::fixed_int<limbs::kSide> side_value(const PlaneSum& pl, const HPoin
     return acc;
 }
 
-inline int side(const PlaneSum& pl, const HPointD& v) noexcept {
+KRISITE_HD inline int side(const PlaneSum& pl, const HPointD& v) noexcept {
     KRISITE_COUNT(side_calls);
     KRISITE_CHECK(!arith::is_zero(v.w), "side: HPoint の w == 0（不変条件違反）");
     return arith::sign(v.w) * arith::sign(side_value(pl, v));
 }
 
-#if defined(KRISITE_COUNT_PREDICATES)
+#if defined(KRISITE_COUNT_PREDICATES) && !defined(__CUDA_ARCH__)
 namespace detail {
 
 /// **被符号値の実際のビット幅を数える**（`SPEC-phase5.md` §5.10.10 の案 E）。
@@ -317,10 +322,10 @@ namespace detail {
 /// > どちらもこの関数を呼ぶので、両方で数えると【判定の費用が 2 倍に見えます】。**
 /// > **数えるのは判定の側だけです。**
 template <std::size_t N, bool Count = false>
-inline std::size_t signed_bit_width(const arith::fixed_int<N>& v) noexcept {
+KRISITE_HD inline std::size_t signed_bit_width(const arith::fixed_int<N>& v) noexcept {
     const std::uint64_t sign = arith::is_negative(v) ? ~std::uint64_t{0} : std::uint64_t{0};
     for (std::size_t i = N; i-- > 0;) {
-#if defined(KRISITE_COUNT_PREDICATES)
+#if defined(KRISITE_COUNT_PREDICATES) && !defined(__CUDA_ARCH__)
         if constexpr (Count) ++counters::side_disp_limbreads;
 #endif
         if (v[i] == sign) continue;
@@ -335,7 +340,7 @@ inline std::size_t signed_bit_width(const arith::fixed_int<N>& v) noexcept {
 ///
 /// **積の幅は「両辺の幅の和」以下、4 項の和は「最大 + 2」以下です。**
 /// **どちらも上界なので、選んだリム数で必ず足ります**（同値な置き換え）。
-inline std::size_t side_dispatch_limbs(const PlaneD& pl, const HPointD& v) noexcept {
+KRISITE_HD inline std::size_t side_dispatch_limbs(const PlaneD& pl, const HPointD& v) noexcept {
     constexpr bool C = true;  // **判定の側だけが費用を数えます**
     const std::size_t wa =
         signed_bit_width<limbs::kNormal, C>(pl.a) + signed_bit_width<limbs::kHomoXyz, C>(v.x);
@@ -353,7 +358,7 @@ inline std::size_t side_dispatch_limbs(const PlaneD& pl, const HPointD& v) noexc
 }
 
 template <std::size_t N>
-inline void record_side_width(const arith::fixed_int<N>& v) noexcept {
+KRISITE_HD inline void record_side_width(const arith::fixed_int<N>& v) noexcept {
     const auto a = arith::is_negative(v) ? arith::neg(v) : v;
     std::size_t w = 0;
     for (std::size_t i = N; i-- > 0;) {
@@ -376,7 +381,7 @@ inline void record_side_width(const arith::fixed_int<N>& v) noexcept {
 
 /// **実際に使っているリム数**（`signed_bit_width` から）。
 template <std::size_t N>
-inline std::size_t used_limbs(const arith::fixed_int<N>& v) noexcept {
+KRISITE_HD inline std::size_t used_limbs(const arith::fixed_int<N>& v) noexcept {
     return (signed_bit_width(v) + 63) / 64;
 }
 
@@ -384,7 +389,7 @@ inline std::size_t used_limbs(const arith::fixed_int<N>& v) noexcept {
 ///
 /// **`arith::mul` は筆算なので費用は $N \times M$ に比例します**（`ops.hpp`）。
 /// **いま**は型のリム数、**E2** は実際に使っているリム数で積を取ります。
-inline void record_side_mul_cost(const PlaneD& pl, const HPointD& v) noexcept {
+KRISITE_HD inline void record_side_mul_cost(const PlaneD& pl, const HPointD& v) noexcept {
     constexpr std::size_t Ln = limbs::kNormal, Ld = limbs::kOffset;
     constexpr std::size_t Lx = limbs::kHomoXyz, Lw = limbs::kHomoW;
     counters::side_mul_now += 3 * Ln * Lx + Ld * Lw;
@@ -396,7 +401,7 @@ inline void record_side_mul_cost(const PlaneD& pl, const HPointD& v) noexcept {
 }
 
 /// **E2 の判定が選ぶリム数を数える**（まだ分岐はしません。測るだけ）。
-inline void record_side_dispatch(const PlaneD& pl, const HPointD& v) noexcept {
+KRISITE_HD inline void record_side_dispatch(const PlaneD& pl, const HPointD& v) noexcept {
     switch (side_dispatch_limbs(pl, v)) {
         case 0:
         case 1:
@@ -417,10 +422,10 @@ inline void record_side_dispatch(const PlaneD& pl, const HPointD& v) noexcept {
 }  // namespace detail
 #endif
 
-inline int side(const PlaneD& pl, const HPointD& v) noexcept {
+KRISITE_HD inline int side(const PlaneD& pl, const HPointD& v) noexcept {
     KRISITE_COUNT(side_calls);
     KRISITE_CHECK(!arith::is_zero(v.w), "side: HPoint の w == 0（不変条件違反）");
-#if !defined(KRISITE_COUNT_PREDICATES)
+#if !defined(KRISITE_COUNT_PREDICATES) || defined(__CUDA_ARCH__)
     {
         // 厳密 IEEE-754 binary64 FP
         // フィルタ（不確定または非有限なら下の厳密多倍長へフォールバック）
@@ -438,7 +443,7 @@ inline int side(const PlaneD& pl, const HPointD& v) noexcept {
     }
 #endif
     const auto val = side_value(pl, v);
-#if defined(KRISITE_COUNT_PREDICATES)
+#if defined(KRISITE_COUNT_PREDICATES) && !defined(__CUDA_ARCH__)
     detail::record_side_width(val);
     detail::record_side_dispatch(pl, v);
     detail::record_side_mul_cost(pl, v);
@@ -451,7 +456,8 @@ inline int side(const PlaneD& pl, const HPointD& v) noexcept {
 namespace detail {
 
 /// HPoint の軸成分を取り出す。
-inline const arith::fixed_int<limbs::kHomoXyz>& component(const HPointD& h, Axis ax) noexcept {
+KRISITE_HD inline const arith::fixed_int<limbs::kHomoXyz>& component(const HPointD& h,
+                                                                     Axis ax) noexcept {
     switch (ax) {
         case Axis::X:
             return h.x;
@@ -472,8 +478,8 @@ inline const arith::fixed_int<limbs::kHomoXyz>& component(const HPointD& h, Axis
 /// リム単位の積は kHomoW + kHomoXyz + 1 リムを生むが、§3 の上界に合わせて
 /// kCmpH リムへ検査付きで詰める。ここで停止したら上界超過であり、§3.4 の
 /// 「即座に報告」対象。
-inline arith::fixed_int<limbs::kCmpH> cmp_h_value(const HPointD& h1, const HPointD& h2,
-                                                  Axis ax) noexcept {
+KRISITE_HD inline arith::fixed_int<limbs::kCmpH> cmp_h_value(const HPointD& h1, const HPointD& h2,
+                                                             Axis ax) noexcept {
     static_assert(64 * limbs::kCmpH >= bits::kCmpH, "kCmpH のリム数が §3.1 の上界を下回っている");
     const auto& x1 = detail::component(h1, ax);
     const auto& x2 = detail::component(h2, ax);
@@ -495,8 +501,9 @@ inline arith::fixed_int<limbs::kCmpH> cmp_h_value(const HPointD& h1, const HPoin
 /// > 落とすと格子線の上の交点を見逃します（`SPEC-phase1.md` §9.3 と同じ形）。
 ///
 /// **`c` はセル境界も渡せます**（`kAxisOffset` = b+1。`IPoint` の範囲を超える上端を含む）。
-inline arith::fixed_int<limbs::kAxisIntCmp> cmp_axis_int_value(const HPointD& h, std::int64_t c,
-                                                               Axis ax) noexcept {
+KRISITE_HD inline arith::fixed_int<limbs::kAxisIntCmp> cmp_axis_int_value(const HPointD& h,
+                                                                          std::int64_t c,
+                                                                          Axis ax) noexcept {
     constexpr std::size_t L = limbs::kAxisIntCmp;
     static_assert(64 * L >= bits::kAxisIntCmp, "kAxisIntCmp のリム数が上界を下回っている");
     const auto& x = detail::component(h, ax);
@@ -505,7 +512,7 @@ inline arith::fixed_int<limbs::kAxisIntCmp> cmp_axis_int_value(const HPointD& h,
 }
 
 /// 同上の符号。**`w` の符号を掛けます**（構成点の `w` は負になり得ます）。
-inline int cmp_axis_int(const HPointD& h, std::int64_t c, Axis ax) noexcept {
+KRISITE_HD inline int cmp_axis_int(const HPointD& h, std::int64_t c, Axis ax) noexcept {
     {
         const double dx = detail::to_double_approx(detail::component(h, ax));
         const double dw = detail::to_double_approx(h.w);
@@ -525,8 +532,8 @@ inline int cmp_axis_int(const HPointD& h, std::int64_t c, Axis ax) noexcept {
 ///
 /// 任意の整数 `M` に対して `x/w < M <=> fl < M` および `x/w > M <=> ce > M` が厳密に成り立つ。
 /// 範囲外または非有限なら `false` を返し、呼び出し側が `cmp_axis_int` へフォールバックする。
-inline bool axis_floor_ceil(const HPointD& h, Axis ax, std::int64_t& fl,
-                            std::int64_t& ce) noexcept {
+KRISITE_HD inline bool axis_floor_ceil(const HPointD& h, Axis ax, std::int64_t& fl,
+                                       std::int64_t& ce) noexcept {
     const double dx = detail::to_double_approx(detail::component(h, ax));
     const double dw = detail::to_double_approx(h.w);
     if (!std::isfinite(dx) || !std::isfinite(dw) || dw == 0.0) return false;
@@ -586,7 +593,8 @@ inline bool axis_floor_ceil(const HPointD& h, Axis ax, std::int64_t& fl,
     return false;
 }
 
-inline bool axis_floor_ceil(const IPoint& p, Axis ax, std::int64_t& fl, std::int64_t& ce) noexcept {
+KRISITE_HD inline bool axis_floor_ceil(const IPoint& p, Axis ax, std::int64_t& fl,
+                                       std::int64_t& ce) noexcept {
     const std::int64_t v = (ax == Axis::X)   ? static_cast<std::int64_t>(p.x)
                            : (ax == Axis::Y) ? static_cast<std::int64_t>(p.y)
                                              : static_cast<std::int64_t>(p.z);
@@ -603,7 +611,7 @@ inline bool axis_floor_ceil(const IPoint& p, Axis ax, std::int64_t& fl, std::int
 ///   - x1 = x2 = 0                    → 0
 ///   - x1/w1 と x2/w2 の符号が異なる  → 符号から即決
 ///   - w1 = w2                        → x1 と x2 の比較のみ（sign(w1) 倍が必要）
-inline int cmp_h(const HPointD& h1, const HPointD& h2, Axis ax) noexcept {
+KRISITE_HD inline int cmp_h(const HPointD& h1, const HPointD& h2, Axis ax) noexcept {
     KRISITE_COUNT_ATOMIC(cmp_h_calls);
     using namespace arith;
     const auto& x1 = detail::component(h1, ax);
@@ -643,13 +651,13 @@ namespace detail {
 
 inline constexpr std::uint64_t kProjModP = (std::uint64_t{1} << 61) - 1;  // Mersenne prime 2^61 - 1
 
-inline std::uint64_t proj_mod_add(std::uint64_t a, std::uint64_t b) noexcept {
+KRISITE_HD inline std::uint64_t proj_mod_add(std::uint64_t a, std::uint64_t b) noexcept {
     std::uint64_t s = a + b;
     s = (s & kProjModP) + (s >> 61);
     return (s >= kProjModP) ? (s - kProjModP) : s;
 }
 
-inline std::uint64_t proj_mod_mul(std::uint64_t a, std::uint64_t b) noexcept {
+KRISITE_HD inline std::uint64_t proj_mod_mul(std::uint64_t a, std::uint64_t b) noexcept {
 #if defined(__SIZEOF_INT128__)
     const unsigned __int128 prod = static_cast<unsigned __int128>(a) * b;
     std::uint64_t s =
@@ -674,7 +682,7 @@ inline std::uint64_t proj_mod_mul(std::uint64_t a, std::uint64_t b) noexcept {
 #endif
 }
 
-inline std::uint64_t proj_mod_inv(std::uint64_t a) noexcept {
+KRISITE_HD inline std::uint64_t proj_mod_inv(std::uint64_t a) noexcept {
     std::int64_t t = 0, newt = 1;
     std::int64_t r = static_cast<std::int64_t>(kProjModP);
     std::int64_t newr = static_cast<std::int64_t>(a);
@@ -692,7 +700,7 @@ inline std::uint64_t proj_mod_inv(std::uint64_t a) noexcept {
 }
 
 template <std::size_t N>
-inline std::uint64_t proj_reduce_mod_p(const arith::fixed_int<N>& v) noexcept {
+KRISITE_HD inline std::uint64_t proj_reduce_mod_p(const arith::fixed_int<N>& v) noexcept {
     const bool neg = arith::is_negative(v);
     std::uint64_t mag[N];
     if (!neg) {
@@ -718,14 +726,14 @@ inline std::uint64_t proj_reduce_mod_p(const arith::fixed_int<N>& v) noexcept {
     return kProjModP - acc;
 }
 
-inline std::uint64_t proj_splitmix64(std::uint64_t x) noexcept {
+KRISITE_HD inline std::uint64_t proj_splitmix64(std::uint64_t x) noexcept {
     x += 0x9e3779b97f4a7c15ULL;
     x = (x ^ (x >> 30)) * 0xbf58476d1ce4e5b9ULL;
     x = (x ^ (x >> 27)) * 0x94d049bb133111ebULL;
     return x ^ (x >> 31);
 }
 
-inline bool hpoint_projective_hash(const HPointD& p, std::uint64_t* out_hash) noexcept {
+KRISITE_HD inline bool hpoint_projective_hash(const HPointD& p, std::uint64_t* out_hash) noexcept {
     const std::uint64_t rw = proj_reduce_mod_p(p.w);
     if (rw == 0) return false;
     const std::uint64_t inv = proj_mod_inv(rw);
@@ -742,8 +750,9 @@ inline bool hpoint_projective_hash(const HPointD& p, std::uint64_t* out_hash) no
 /// Montgomery バッチ逆元により、複数点の射影ハッシュを一括計算する。
 /// 各点の出力ハッシュは `hpoint_projective_hash` とビット単位で完全に同一。
 template <class GetPt>
-inline void hpoint_projective_hash_batch_get(std::size_t n, GetPt&& get_pt, std::uint64_t* out_hash,
-                                             char* out_ok) noexcept {
+KRISITE_HD inline void hpoint_projective_hash_batch_get(std::size_t n, GetPt&& get_pt,
+                                                        std::uint64_t* out_hash,
+                                                        char* out_ok) noexcept {
     constexpr std::size_t kBlk = 256;
     std::uint64_t rw[kBlk];
     std::uint64_t pref[kBlk];
@@ -784,8 +793,9 @@ inline void hpoint_projective_hash_batch_get(std::size_t n, GetPt&& get_pt, std:
     }
 }
 
-inline void hpoint_projective_hash_batch(const HPointD* pts, std::size_t n, std::uint64_t* out_hash,
-                                         char* out_ok) noexcept {
+KRISITE_HD inline void hpoint_projective_hash_batch(const HPointD* pts, std::size_t n,
+                                                    std::uint64_t* out_hash,
+                                                    char* out_ok) noexcept {
     hpoint_projective_hash_batch_get(
         n, [pts](std::size_t i) noexcept -> const HPointD& { return pts[i]; }, out_hash, out_ok);
 }
@@ -795,7 +805,7 @@ struct ApproxPt {
     bool finite;
 };
 
-inline ApproxPt make_approx_pt(const HPointD& p) noexcept {
+KRISITE_HD inline ApproxPt make_approx_pt(const HPointD& p) noexcept {
     static_assert(limbs::kHomoW <= 8 && limbs::kHomoXyz <= 8,
                   "make_approx_pt: limb width must avoid binary64 overflow/subnormal");
     const double dw = to_double_approx(p.w);
@@ -806,8 +816,8 @@ inline ApproxPt make_approx_pt(const HPointD& p) noexcept {
     return ApproxPt{{ax, ay, az}, std::isfinite(ax) && std::isfinite(ay) && std::isfinite(az)};
 }
 
-inline bool approx_lex_less(const HPointD& a, const ApproxPt& pa, const HPointD& b,
-                            const ApproxPt& pb) noexcept {
+KRISITE_HD inline bool approx_lex_less(const HPointD& a, const ApproxPt& pa, const HPointD& b,
+                                       const ApproxPt& pb) noexcept {
     constexpr double kEps = 64.0 * 1.1102230246251565e-16;
     if (pa.finite && pb.finite) {
         for (int ax = 0; ax < 3; ++ax) {
@@ -829,7 +839,7 @@ inline bool approx_lex_less(const HPointD& a, const ApproxPt& pa, const HPointD&
 }  // namespace detail
 
 /// 頂点テーブル用の全順序。X → Y → Z の辞書式。
-inline int cmp_h_lex(const HPointD& h1, const HPointD& h2) noexcept {
+KRISITE_HD inline int cmp_h_lex(const HPointD& h1, const HPointD& h2) noexcept {
     const int cx = cmp_h(h1, h2, Axis::X);
     if (cx != 0) return cx;
     const int cy = cmp_h(h1, h2, Axis::Y);
@@ -837,11 +847,11 @@ inline int cmp_h_lex(const HPointD& h1, const HPointD& h2) noexcept {
     return cmp_h(h1, h2, Axis::Z);
 }
 
-inline bool lex_less(const HPointD& h1, const HPointD& h2) noexcept {
+KRISITE_HD inline bool lex_less(const HPointD& h1, const HPointD& h2) noexcept {
     return cmp_h_lex(h1, h2) < 0;
 }
 
-inline bool h_equal(const HPointD& h1, const HPointD& h2) noexcept {
+KRISITE_HD inline bool h_equal(const HPointD& h1, const HPointD& h2) noexcept {
     return cmp_h_lex(h1, h2) == 0;
 }
 
@@ -861,7 +871,8 @@ inline bool h_equal(const HPointD& h1, const HPointD& h2) noexcept {
 /// 辺の方向 $\mathbf{d} = N_a \times N_b$。**2 枚の平面は平行でないこと。**
 ///
 /// 平行なら零ベクトルを返すので、呼び出し側が別の組を選びます。
-inline arith::vec3<limbs::kRadialDir> radial_dir(const PlaneD& pa, const PlaneD& pb) noexcept {
+KRISITE_HD inline arith::vec3<limbs::kRadialDir> radial_dir(const PlaneD& pa,
+                                                            const PlaneD& pb) noexcept {
     constexpr std::size_t L = limbs::kNormal;
     const arith::vec3<L> na{pa.a, pa.b, pa.c}, nb{pb.a, pb.b, pb.c};
     // cross は 2L+1 を返すので、導出した 4b+7 に合わせる
@@ -877,9 +888,8 @@ inline arith::vec3<limbs::kRadialDir> radial_dir(const PlaneD& pa, const PlaneD&
 ///   3 項の和          **8b+16**
 ///
 /// **一様幅の `det3` を使うと 12b+22 になります。** 導出した幅に合わせて展開します。
-inline arith::fixed_int<limbs::kRadialDet> radial_det_value(const PlaneD& ni,
-                                                            const arith::vec3<limbs::kRadialDir>& d,
-                                                            const PlaneD& nj) noexcept {
+KRISITE_HD inline arith::fixed_int<limbs::kRadialDet> radial_det_value(
+    const PlaneD& ni, const arith::vec3<limbs::kRadialDir>& d, const PlaneD& nj) noexcept {
     constexpr std::size_t R = limbs::kRadialDet;
     const auto minor = [](const arith::fixed_int<limbs::kRadialDir>& p,
                           const arith::fixed_int<limbs::kNormal>& q,
@@ -899,13 +909,13 @@ inline arith::fixed_int<limbs::kRadialDet> radial_det_value(const PlaneD& ni,
 }
 
 /// 同上の符号。**辺まわりの角度の前後関係**を決めます。
-inline int radial_det(const PlaneD& ni, const arith::vec3<limbs::kRadialDir>& d,
-                      const PlaneD& nj) noexcept {
+KRISITE_HD inline int radial_det(const PlaneD& ni, const arith::vec3<limbs::kRadialDir>& d,
+                                 const PlaneD& nj) noexcept {
     return arith::sign(radial_det_value(ni, d, nj));
 }
 
 /// $N_i \cdot N_j$ の符号（**同じ半分の中での向き**。`kRadialDot = 4b+8`）。
-inline int radial_dot(const PlaneD& ni, const PlaneD& nj) noexcept {
+KRISITE_HD inline int radial_dot(const PlaneD& ni, const PlaneD& nj) noexcept {
     constexpr std::size_t R = limbs::kRadialDot;
     const auto ax = arith::mul(ni.a, nj.a);
     const auto ay = arith::mul(ni.b, nj.b);
@@ -920,8 +930,8 @@ inline int radial_dot(const PlaneD& ni, const PlaneD& nj) noexcept {
 /// **頂点の順序に合わせて正準化します。** 返り値が負なら $\mathbf{d}$ を反転します。
 ///
 /// **$w$ の符号も掛けます** — 実座標の差は $(w_u V_v - w_v V_u)/(w_u w_v)$ です。
-inline int radial_align(const arith::vec3<limbs::kRadialDir>& d, const HPointD& hu,
-                        const HPointD& hv) noexcept {
+KRISITE_HD inline int radial_align(const arith::vec3<limbs::kRadialDir>& d, const HPointD& hu,
+                                   const HPointD& hv) noexcept {
     constexpr std::size_t E = limbs::kHomoXyz + limbs::kHomoW + 1;
     const auto comp = [&](const arith::fixed_int<limbs::kHomoXyz>& xu,
                           const arith::fixed_int<limbs::kHomoXyz>& xv) {
@@ -963,7 +973,8 @@ namespace detail {
 
 /// 同じ幅の 2 の補数表現どうしの数値比較（最上位リムだけ符号を見る）。
 template <std::size_t N>
-inline int cmp_repr(const arith::fixed_int<N>& a, const arith::fixed_int<N>& b) noexcept {
+KRISITE_HD inline int cmp_repr(const arith::fixed_int<N>& a,
+                               const arith::fixed_int<N>& b) noexcept {
     const bool na = arith::is_negative(a), nb = arith::is_negative(b);
     if (na != nb) return na ? -1 : 1;
     for (std::size_t i = N; i-- > 0;) {
@@ -978,7 +989,7 @@ inline int cmp_repr(const arith::fixed_int<N>& a, const arith::fixed_int<N>& b) 
 ///
 /// **`lex_less` とは別物です。** あちらは幾何の位置、こちらは**同じ点の表現の中での
 /// 順序**です。同値な組の代表を正準に選ぶためだけに使います。
-inline bool repr_less(const HPointD& h1, const HPointD& h2) noexcept {
+KRISITE_HD inline bool repr_less(const HPointD& h1, const HPointD& h2) noexcept {
     if (const int c = detail::cmp_repr(h1.w, h2.w); c != 0) return c < 0;
     if (const int c = detail::cmp_repr(h1.x, h2.x); c != 0) return c < 0;
     if (const int c = detail::cmp_repr(h1.y, h2.y); c != 0) return c < 0;
@@ -995,7 +1006,7 @@ namespace detail {
 
 /// 平面係数を共通幅で取り出す（0=a, 1=b, 2=c, 3=d）。
 /// 法線は kNormal、オフセットは kOffset なので kOffset にそろえる。
-inline arith::fixed_int<limbs::kOffset> plane_coeff(const PlaneD& pl, int i) noexcept {
+KRISITE_HD inline arith::fixed_int<limbs::kOffset> plane_coeff(const PlaneD& pl, int i) noexcept {
     switch (i) {
         case 0:
             return arith::widen<limbs::kOffset>(pl.a);
@@ -1009,7 +1020,7 @@ inline arith::fixed_int<limbs::kOffset> plane_coeff(const PlaneD& pl, int i) noe
 }
 
 /// 最初の非零成分の添字。全零なら 4。
-inline int plane_lead(const PlaneD& pl) noexcept {
+KRISITE_HD inline int plane_lead(const PlaneD& pl) noexcept {
     for (int i = 0; i < 4; ++i) {
         if (!arith::is_zero(plane_coeff(pl, i))) return i;
     }
@@ -1020,8 +1031,8 @@ inline int plane_lead(const PlaneD& pl) noexcept {
 
 /// 2 平面の 2x2 小行列式 `p_i*q_j - p_j*q_i`。
 /// ビット幅 5b+9 → widths.hpp bits::kPlaneMinor
-inline arith::fixed_int<limbs::kPlaneMinor> plane_minor(const PlaneD& p, const PlaneD& q, int i,
-                                                        int j) noexcept {
+KRISITE_HD inline arith::fixed_int<limbs::kPlaneMinor> plane_minor(const PlaneD& p, const PlaneD& q,
+                                                                   int i, int j) noexcept {
     const auto pi = detail::plane_coeff(p, i), pj = detail::plane_coeff(p, j);
     const auto qi = detail::plane_coeff(q, i), qj = detail::plane_coeff(q, j);
     return arith::resize<limbs::kPlaneMinor>(
@@ -1034,7 +1045,7 @@ inline arith::fixed_int<limbs::kPlaneMinor> plane_minor(const PlaneD& p, const P
 ///
 /// 退化平面（4 成分すべて零）は零ベクトルなので形式的にはあらゆる平面と「比例」します。
 /// それでは全順序と食い違うので、**両方が退化のときだけ同一**とします。
-inline bool plane_same(const PlaneD& p, const PlaneD& q) noexcept {
+KRISITE_HD inline bool plane_same(const PlaneD& p, const PlaneD& q) noexcept {
     const bool pz = is_null(p), qz = is_null(q);
     if (pz || qz) return pz && qz;
     for (int i = 0; i < 4; ++i) {
@@ -1058,7 +1069,7 @@ inline bool plane_same(const PlaneD& p, const PlaneD& q) noexcept {
 ///
 /// `plane_cmp(p, q) == 0` と `plane_same(p, q)` は同値です。
 /// 別々の式から導いてあるので、テストで突き合わせています。
-inline int plane_cmp(const PlaneD& p, const PlaneD& q) noexcept {
+KRISITE_HD inline int plane_cmp(const PlaneD& p, const PlaneD& q) noexcept {
     const int ip = detail::plane_lead(p), iq = detail::plane_lead(q);
     if (ip != iq) return (ip < iq) ? -1 : 1;
     if (ip == 4) return 0;  // 両方とも退化平面
@@ -1077,12 +1088,13 @@ inline int plane_cmp(const PlaneD& p, const PlaneD& q) noexcept {
 namespace detail {
 
 /// 同次点の成分（軸別）。
-inline const arith::fixed_int<limbs::kHomoXyz>& hcomp(const HPointD& p, Axis ax) noexcept {
+KRISITE_HD inline const arith::fixed_int<limbs::kHomoXyz>& hcomp(const HPointD& p,
+                                                                 Axis ax) noexcept {
     return component(p, ax);
 }
 
 /// IPoint の成分（軸別）。
-inline std::int32_t icomp(const IPoint& p, Axis ax) noexcept {
+KRISITE_HD inline std::int32_t icomp(const IPoint& p, Axis ax) noexcept {
     return (ax == Axis::X) ? p.x : (ax == Axis::Y) ? p.y : p.z;
 }
 
@@ -1094,8 +1106,10 @@ inline std::int32_t icomp(const IPoint& p, Axis ax) noexcept {
 /// 実座標での向きは `O / p.w` なので、符号は `sign(O) * sign(p.w)` になります。
 ///
 /// ビット幅 8b+17 → widths.hpp bits::kOrient2dH
-inline arith::fixed_int<limbs::kOrient2dH> orient2d_h_value(const IPoint& a, const IPoint& b,
-                                                            const HPointD& p, Axis along) noexcept {
+KRISITE_HD inline arith::fixed_int<limbs::kOrient2dH> orient2d_h_value(const IPoint& a,
+                                                                       const IPoint& b,
+                                                                       const HPointD& p,
+                                                                       Axis along) noexcept {
     using namespace arith;
     // 投影後の 2 軸（巡回順）
     const Axis u = (along == Axis::X) ? Axis::Y : (along == Axis::Y) ? Axis::Z : Axis::X;
@@ -1113,9 +1127,10 @@ inline arith::fixed_int<limbs::kOrient2dH> orient2d_h_value(const IPoint& a, con
 }
 
 /// 軸 `along` に沿って投影した 2D の向き。-1 / 0 / +1。
-inline int orient2d_h(const IPoint& a, const IPoint& b, const HPointD& p, Axis along) noexcept {
+KRISITE_HD inline int orient2d_h(const IPoint& a, const IPoint& b, const HPointD& p,
+                                 Axis along) noexcept {
     KRISITE_CHECK(!arith::is_zero(p.w), "orient2d_h: HPoint の w == 0");
-#if !defined(KRISITE_COUNT_PREDICATES)
+#if !defined(KRISITE_COUNT_PREDICATES) || defined(__CUDA_ARCH__)
     {
         const Axis u = (along == Axis::X) ? Axis::Y : (along == Axis::Y) ? Axis::Z : Axis::X;
         const Axis v = (along == Axis::X) ? Axis::Z : (along == Axis::Y) ? Axis::X : Axis::Y;
@@ -1166,8 +1181,9 @@ inline int orient2d_h(const IPoint& a, const IPoint& b, const HPointD& p, Axis a
 /// 外向き法線（外から見て CCW）なら正。
 ///
 /// ビット幅: 3b+1 → widths.hpp bits::kInputVolume6（総和ぶんの余裕込み）
-inline arith::fixed_int<3 * limbs::kCoord + 1> tetra_volume6(const IPoint& a, const IPoint& b,
-                                                             const IPoint& c) noexcept {
+KRISITE_HD inline arith::fixed_int<3 * limbs::kCoord + 1> tetra_volume6(const IPoint& a,
+                                                                        const IPoint& b,
+                                                                        const IPoint& c) noexcept {
     using arith::fixed_int;
     const fixed_int<limbs::kCoord> m[3][3] = {
         {arith::from_i64<limbs::kCoord>(a.x), arith::from_i64<limbs::kCoord>(a.y),
@@ -1208,9 +1224,9 @@ struct EdgePoint {
 };
 
 /// **点と符号をまとめて返す形**。`edge_interior_point` はこれに委譲します。
-inline EdgePoint edge_interior_point_ex(const PlaneD& p1, const PlaneD& p2, const PlaneD& p3,
-                                        const PlaneD& p4, const HPointD& v,
-                                        const HPointD& w) noexcept {
+KRISITE_HD inline EdgePoint edge_interior_point_ex(const PlaneD& p1, const PlaneD& p2,
+                                                   const PlaneD& p3, const PlaneD& p4,
+                                                   const HPointD& v, const HPointD& w) noexcept {
     const int s4v = side(p4, v);
     const int s3w = side(p3, w);
     KRISITE_CHECK(s4v != 0, "edge_interior_point: p4 が v を通っている（前提違反）");
@@ -1225,8 +1241,9 @@ inline EdgePoint edge_interior_point_ex(const PlaneD& p1, const PlaneD& p2, cons
     return out;
 }
 
-inline HPointD edge_interior_point(const PlaneD& p1, const PlaneD& p2, const PlaneD& p3,
-                                   const PlaneD& p4, const HPointD& v, const HPointD& w) noexcept {
+KRISITE_HD inline HPointD edge_interior_point(const PlaneD& p1, const PlaneD& p2, const PlaneD& p3,
+                                              const PlaneD& p4, const HPointD& v,
+                                              const HPointD& w) noexcept {
     return edge_interior_point_ex(p1, p2, p3, p4, v, w).p;
 }
 
