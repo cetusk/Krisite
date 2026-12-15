@@ -162,8 +162,8 @@ jobs:
           - { id: gcc21,   name: "Linux GCC",    os: ubuntu-24.04, cc: gcc-13,   cxx: g++-13,     coord_bits: 21, tests: full  }
           - { id: gcc26,   name: "Linux GCC",    os: ubuntu-24.04, cc: gcc-13,   cxx: g++-13,     coord_bits: 26, tests: width }
           - { id: clang26, name: "Linux Clang",  os: ubuntu-24.04, cc: clang-18, cxx: clang++-18, coord_bits: 26, tests: full  }
-          - { id: mac21,   name: "macOS arm64",  os: macos-14,     cc: clang,    cxx: clang++,    coord_bits: 21, tests: full  }
-          - { id: mac26,   name: "macOS arm64",  os: macos-14,     cc: clang,    cxx: clang++,    coord_bits: 26, tests: width }
+          - { id: mac21,   name: "macOS arm64",  os: macos-15,     cc: clang,    cxx: clang++,    coord_bits: 21, tests: full  }
+          - { id: mac26,   name: "macOS arm64",  os: macos-15,     cc: clang,    cxx: clang++,    coord_bits: 26, tests: width }
           - { id: msvc21,  name: "Windows MSVC", os: windows-2022, cc: "",       cxx: "",         coord_bits: 21, tests: full  }
           - { id: msvc26,  name: "Windows MSVC", os: windows-2022, cc: "",       cxx: "",         coord_bits: 26, tests: width }
 
