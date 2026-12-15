@@ -203,7 +203,9 @@ consulted, quoted, or ported.**
 | 3 | Core redesign ($n$-ary, WNV, local BSP, convex split; single-threaded) | Complete (2026-08-29) |
 | 4 | Parallelism (core + exit; **determinism required**) | Complete (2026-08-29) |
 | **5** | **Thingi10K validation, holistic optimization, performance targets** | **Complete (2026-12-15, `v0.1.0`)** |
-| 6+ | Point-cloud codec, GWN, meshing | Not started |
+| 6 (`v0.2.0`) | Library polish (settle default `$b$`, official quantize/dequantize, public API refresh, `slice`/point queries/`split_shells`, `examples/`) | Planned |
+| 7 (`v0.3.0`) | Output quality & ecosystem (coplanar re-merging, snap rounding, C API / Python bindings, `DenseLeaf` exit tuning) | Planned |
+| 8 (`v0.4.0`) | Geometric core extensions (GWN: real-valued generalized winding number) | Planned |
 
 ### Phase 5 completion & EMBER++ comparison (2026-12-15, `v0.1.0`)
 
@@ -217,84 +219,9 @@ consulted, quoted, or ported.**
   - `Chain3 (A∪B)\C` (24K tris chained): Krisite `bool` **541.0 ms** (full manifold **751.3 ms**) vs EMBER++ 2,031.1 ms (total 2,090.8 ms) → **3.75×** soup / **2.78×** total.
   - All 8/8 Krisite outputs verified **edge- & vertex-manifold and consistently oriented** (EMBER++ `v0.1.0` outputs fan-triangulated soup and additionally offers an optional CUDA GPU backend). Full tables in [`docs/BENCH.md`](docs/BENCH.md).
 
-#### Historical Phase 5 progress log (2026-09-15)
+> **Ecosystem separation**: Point-cloud/mesh I/O (PLY/PCD/LASzip), point-cloud codecs (`.kris`/G-PCC), and surface reconstruction (Manifold DC) are separated into companion projects so Krisite core remains a zero-dependency MIT exact geometry kernel. See [`docs/ROADMAP.md`](docs/ROADMAP.md).
 
-**Correctness first, performance second** — the order matters.
-**The CP2/CP3 stratified runs and an additional five-pair GMP diagnostic are finished,
-and the saved numerical results have been checked for consistency.** Designing an independent
-check of the cause of identity 2's failures remains future work. This is neither full-population
-validation nor completion of Phase 5.
-
-| Stage | Scope | What it checks | Status |
-|---|---|---|---|
-| **CP1** | Solid, manifold, **non-self-intersecting** — 1,000 models → **500 pairs** | Initial real-data baseline | Initial run: 499 succeeded, 1 failed (historical version) |
-| **CP1.5** | — | Performance work to make CP2/CP3 feasible | Improvements implemented; historical extrapolations are not current execution budgets |
-| **CP2** | Inputs including self-intersections, under CP2 conditions | Real-data booleans and output checks | **295 stratified pairs finished; all passed the driver checks** |
-| **CP3** | No constraint on solidity, manifoldness or self-intersection, under CP3 conditions | Entry validation and real-data output checks | **295 stratified pairs finished; all passed the driver checks** |
-| **GMP diagnostic** | 2 CP2 pairs + 3 CP3 pairs | Exact volume consistency across four outputs | **Identity 1 residual recorded as zero for all five pairs**; not an independent correctness proof |
-| **CP4 onwards** | — | **Setting and pursuing performance targets** | Not started (**no target has been set yet**) |
-
-### Contact repair and sampled validation
-
-Vertex-level contact repair is implemented alongside radial pairing for surfaces meeting
-along an edge. The CP2/CP3 stratified runs on September 14–15, 2026 covered
-**295 pairs each, or 590 executions**, with no driver failures or stops.
-Repair was exercised in **20 executions on 132 edges**, with zero `unresolved` afterward.
-These are observations on the sample, not guarantees for every input.
-
-### What the GMP diagnostic established
-
-For five additional pairs, a synthetically calibrated checker computed exact signed volumes
-for four outputs ($A\cup B$, $A\cap B$, $A\setminus B$, and $B\setminus A$).
-**Identity 1: $V_U = V_{A\setminus B} + V_{B\setminus A} + V_I$** had a recorded residual of zero.
-All four outputs passed the topology checks and had zero `unresolved`.
-The compatibility hashes for the original three operations matched the corresponding
-CP2/CP3 records in **5 out of 5 cases**.
-Residuals for both identities were independently recomputed from the saved rational values
-and matched the records. Complete results and checksums are in
-[`docs/evidence/gmp_diag_r1/`](docs/evidence/gmp_diag_r1/README.md).
-
-**Identity 1 is not an independent oracle.** Common omissions and cancellation can escape it.
-The input-based identity 2 ($V_U+V_I=V_A+V_B$) failed for all five pairs, but the winding-number
-0/1 precondition for interpreting these as region volumes is unverified. The cause remains unresolved.
-
-**The 261 executions selected by the floating-point filters are diagnostic candidates,
-not completed exact checks.** Running the full candidate set is not approved.
-See [`docs/ROADMAP.md`](docs/ROADMAP.md) for current status,
-[`docs/SPEC-phase5.md`](docs/SPEC-phase5.md) §5.10.14.74 for validation limits, and
-[`docs/DESIGN-phase5-vertex-level.md`](docs/DESIGN-phase5-vertex-level.md) §32 for the implementation report's corrections.
-
-### Performance work (2026-09-07 to 09-08)
-
-The following records describe the configurations used at that time, not guaranteed
-runtime or execution budgets for the current version.
-
-**Every one of these is guarded by a check that the output does not change.**
-**Effects are measured in operation counts**, because wall-clock time moves by
-±15% between runs on the same binary.
-
-| Mechanism | Effect | Output |
-|---|---|---|
-| Split verification replaced by an equivalent incremental computation | Exit **1.8–2.4×**; the verification alone 11.9–36.4× | Byte-identical |
-| T-junction matching done once per polygon, with a binary search over an interval | **7.3–26×** fewer `side` evaluations | Byte-identical |
-| Output AABB narrowed to "the source polygon's box $\cap$ the cell box" | Leaves **−19 to −50%**; corner ray casts **−74 to −98.6%** | Byte-identical for a single operation (chains match in topology and volume) |
-| Reachability-based early-out (EMBER §4.5.2) | Fragments built **−0.5 to −40.8%** (effective for $\setminus$ and $\cap$, not for $\cup$) | Byte-identical |
-| **Fixing a defect in the float hint for representative points** | **Primary-path success rate 2.5–25.9% → 70.5–86.2%** | Byte-identical |
-
-**The last of these had been broken since Phase 3.**
-**The helper that converts a fixed-width integer to a `double` returned $2^{128}$
-for _every negative value_.**
-
-> **Exactness was never affected.** The hint only proposes a candidate; every decision
-> is made in exact arithmetic. **A broken hint still gives the right answer — just slower.**
-> **That is why no correctness test could find it.**
-> The full account is in
-> [`docs/DESIGN-phase5-hotspots.md`](docs/DESIGN-phase5-hotspots.md) §20.
-
-Measurements are in [`docs/BENCH.md`](docs/BENCH.md); the reasoning behind each
-decision is in [`docs/IMPL-phase5.md`](docs/IMPL-phase5.md) and
-[`docs/IMPL-v2.md`](docs/IMPL-v2.md).
-**[`docs/ROADMAP.md`](docs/ROADMAP.md) is the authoritative source for current status.**
+> Pre-`v0.1.0` Phase 5 progress logs and GMP diagnostic records are archived in [`docs/archive/ROADMAP-v0.1.0-history.md`](docs/archive/ROADMAP-v0.1.0-history.md), [`docs/LOG-phase5-checkpoints.md`](docs/LOG-phase5-checkpoints.md), and [`docs/evidence/gmp_diag_r1/`](docs/evidence/gmp_diag_r1/README.md).
 
 ## References
 
