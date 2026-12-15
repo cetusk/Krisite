@@ -15,13 +15,13 @@ namespace krisite::arith {
 
 namespace detail {
 
-constexpr std::size_t kmax(std::size_t a, std::size_t b) noexcept {
+KRISITE_HD constexpr std::size_t kmax(std::size_t a, std::size_t b) noexcept {
     return a > b ? a : b;
 }
 
 /// 2 の補数のまま加算（オーバーフロー検査なし、mod 2^(64N)）。
 template <std::size_t N>
-inline fixed_int<N> add_raw(const fixed_int<N>& a, const fixed_int<N>& b) noexcept {
+KRISITE_HD inline fixed_int<N> add_raw(const fixed_int<N>& a, const fixed_int<N>& b) noexcept {
     fixed_int<N> r{};
     unsigned char c = 0;
     for (std::size_t i = 0; i < N; ++i) {
@@ -32,7 +32,7 @@ inline fixed_int<N> add_raw(const fixed_int<N>& a, const fixed_int<N>& b) noexce
 
 /// 2 の補数のまま減算（オーバーフロー検査なし、mod 2^(64N)）。
 template <std::size_t N>
-inline fixed_int<N> sub_raw(const fixed_int<N>& a, const fixed_int<N>& b) noexcept {
+KRISITE_HD inline fixed_int<N> sub_raw(const fixed_int<N>& a, const fixed_int<N>& b) noexcept {
     fixed_int<N> r{};
     unsigned char c = 0;
     for (std::size_t i = 0; i < N; ++i) {
@@ -43,7 +43,8 @@ inline fixed_int<N> sub_raw(const fixed_int<N>& a, const fixed_int<N>& b) noexce
 
 /// r -= x << (64 * off)（mod 2^(64R)）。off + K <= R を仮定。
 template <std::size_t R, std::size_t K>
-inline void sub_shifted(fixed_int<R>& r, const fixed_int<K>& x, std::size_t off) noexcept {
+KRISITE_HD inline void sub_shifted(fixed_int<R>& r, const fixed_int<K>& x,
+                                   std::size_t off) noexcept {
     unsigned char bor = 0;
     for (std::size_t j = 0; off + j < R; ++j) {
         const u64 xv = (j < K) ? x.limb[j] : u64{0};
@@ -57,7 +58,7 @@ inline void sub_shifted(fixed_int<R>& r, const fixed_int<K>& x, std::size_t off)
 
 /// 同幅の加算。オーバーフローを検査する（SPEC §5.2 の「検査付き」）。
 template <std::size_t N>
-inline fixed_int<N> add(const fixed_int<N>& a, const fixed_int<N>& b) noexcept {
+KRISITE_HD inline fixed_int<N> add(const fixed_int<N>& a, const fixed_int<N>& b) noexcept {
     const fixed_int<N> r = detail::add_raw(a, b);
 #if KRISITE_CHECKED_ARITH
     const bool an = is_negative(a), bn = is_negative(b), rn = is_negative(r);
@@ -68,7 +69,7 @@ inline fixed_int<N> add(const fixed_int<N>& a, const fixed_int<N>& b) noexcept {
 
 /// 同幅の減算。オーバーフローを検査する。
 template <std::size_t N>
-inline fixed_int<N> sub(const fixed_int<N>& a, const fixed_int<N>& b) noexcept {
+KRISITE_HD inline fixed_int<N> sub(const fixed_int<N>& a, const fixed_int<N>& b) noexcept {
     const fixed_int<N> r = detail::sub_raw(a, b);
 #if KRISITE_CHECKED_ARITH
     const bool an = is_negative(a), bn = is_negative(b), rn = is_negative(r);
@@ -79,10 +80,10 @@ inline fixed_int<N> sub(const fixed_int<N>& a, const fixed_int<N>& b) noexcept {
 
 /// 符号反転。x が最小値のときのみオーバーフローする。
 template <std::size_t N>
-inline fixed_int<N> neg(const fixed_int<N>& x) noexcept {
+KRISITE_HD inline fixed_int<N> neg(const fixed_int<N>& x) noexcept {
 #if KRISITE_CHECKED_ARITH
     {
-        bool is_min = (x.limb[N - 1] == (u64{1} << 63));
+        KRISITE_HD bool is_min = (x.limb[N - 1] == (u64{1} << 63));
         for (std::size_t i = 0; i + 1 < N; ++i) is_min = is_min && (x.limb[i] == 0);
         KRISITE_CHECK(!is_min, "neg: 最小値の符号反転はオーバーフロー");
     }
@@ -92,28 +93,30 @@ inline fixed_int<N> neg(const fixed_int<N>& x) noexcept {
 
 /// 幅を 1 リム広げて加算。定義上オーバーフローしない。
 template <std::size_t N>
-inline fixed_int<N + 1> add_widen(const fixed_int<N>& a, const fixed_int<N>& b) noexcept {
+KRISITE_HD inline fixed_int<N + 1> add_widen(const fixed_int<N>& a,
+                                             const fixed_int<N>& b) noexcept {
     return detail::add_raw(widen<N + 1>(a), widen<N + 1>(b));
 }
 
 /// 幅を 1 リム広げて減算。定義上オーバーフローしない。
 template <std::size_t N>
-inline fixed_int<N + 1> sub_widen(const fixed_int<N>& a, const fixed_int<N>& b) noexcept {
+KRISITE_HD inline fixed_int<N + 1> sub_widen(const fixed_int<N>& a,
+                                             const fixed_int<N>& b) noexcept {
     return detail::sub_raw(widen<N + 1>(a), widen<N + 1>(b));
 }
 
 /// 異幅の加算。結果は max(N,M)+1 リム。
 template <std::size_t N, std::size_t M>
-inline fixed_int<detail::kmax(N, M) + 1> add_mixed(const fixed_int<N>& a,
-                                                   const fixed_int<M>& b) noexcept {
+KRISITE_HD inline fixed_int<detail::kmax(N, M) + 1> add_mixed(const fixed_int<N>& a,
+                                                              const fixed_int<M>& b) noexcept {
     constexpr std::size_t K = detail::kmax(N, M) + 1;
     return detail::add_raw(widen<K>(a), widen<K>(b));
 }
 
 /// 異幅の減算。結果は max(N,M)+1 リム。
 template <std::size_t N, std::size_t M>
-inline fixed_int<detail::kmax(N, M) + 1> sub_mixed(const fixed_int<N>& a,
-                                                   const fixed_int<M>& b) noexcept {
+KRISITE_HD inline fixed_int<detail::kmax(N, M) + 1> sub_mixed(const fixed_int<N>& a,
+                                                              const fixed_int<M>& b) noexcept {
     constexpr std::size_t K = detail::kmax(N, M) + 1;
     return detail::sub_raw(widen<K>(a), widen<K>(b));
 }
@@ -129,7 +132,7 @@ inline fixed_int<detail::kmax(N, M) + 1> sub_mixed(const fixed_int<N>& a,
 ///   a_u = a + 2^(64N)[a<0], b_u = b + 2^(64M)[b<0] とおくと
 ///   a*b ≡ a_u*b_u - (a_u << 64M)[b<0] - (b_u << 64N)[a<0]   (mod 2^(64(N+M)))
 template <std::size_t N, std::size_t M>
-inline fixed_int<N + M> mul(const fixed_int<N>& a, const fixed_int<M>& b) noexcept {
+KRISITE_HD inline fixed_int<N + M> mul(const fixed_int<N>& a, const fixed_int<M>& b) noexcept {
     constexpr std::size_t R = N + M;
     fixed_int<R> r = zero<R>();
 
@@ -160,7 +163,7 @@ inline fixed_int<N + M> mul(const fixed_int<N>& a, const fixed_int<M>& b) noexce
 
 /// -1 / 0 / +1。幅が違ってもよい。
 template <std::size_t N, std::size_t M>
-inline int cmp(const fixed_int<N>& a, const fixed_int<M>& b) noexcept {
+KRISITE_HD inline int cmp(const fixed_int<N>& a, const fixed_int<M>& b) noexcept {
     constexpr std::size_t K = detail::kmax(N, M);
     const fixed_int<K> x = widen<K>(a);
     const fixed_int<K> y = widen<K>(b);
@@ -174,7 +177,7 @@ inline int cmp(const fixed_int<N>& a, const fixed_int<M>& b) noexcept {
 }
 
 template <std::size_t N, std::size_t M>
-inline bool equal(const fixed_int<N>& a, const fixed_int<M>& b) noexcept {
+KRISITE_HD inline bool equal(const fixed_int<N>& a, const fixed_int<M>& b) noexcept {
     return cmp(a, b) == 0;
 }
 
@@ -182,7 +185,7 @@ inline bool equal(const fixed_int<N>& a, const fixed_int<M>& b) noexcept {
 
 /// 論理左シフト（mod 2^(64N)）。s は 0 以上。
 template <std::size_t N>
-inline fixed_int<N> shl_bits(const fixed_int<N>& x, std::size_t s) noexcept {
+KRISITE_HD inline fixed_int<N> shl_bits(const fixed_int<N>& x, std::size_t s) noexcept {
     fixed_int<N> r = zero<N>();
     const std::size_t ls = s / 64, bs = s % 64;
     if (ls >= N) return r;
@@ -197,7 +200,7 @@ inline fixed_int<N> shl_bits(const fixed_int<N>& x, std::size_t s) noexcept {
 
 /// 算術右シフト。
 template <std::size_t N>
-inline fixed_int<N> shr_bits(const fixed_int<N>& x, std::size_t s) noexcept {
+KRISITE_HD inline fixed_int<N> shr_bits(const fixed_int<N>& x, std::size_t s) noexcept {
     const u64 fill = is_negative(x) ? ~u64{0} : u64{0};
     fixed_int<N> r{};
     const std::size_t ls = s / 64, bs = s % 64;
@@ -243,7 +246,7 @@ struct vec3 {
 ///
 /// |結果| <= 2^(128L-1) なので 2L+1 リムに必ず収まる。
 template <std::size_t L>
-inline fixed_int<2 * L + 1> det2(const row2<L>& r0, const row2<L>& r1) noexcept {
+KRISITE_HD inline fixed_int<2 * L + 1> det2(const row2<L>& r0, const row2<L>& r1) noexcept {
     return sub_widen(mul(r0.a, r1.b), mul(r0.b, r1.a));
 }
 
@@ -252,7 +255,7 @@ inline fixed_int<2 * L + 1> det2(const row2<L>& r0, const row2<L>& r1) noexcept 
 /// **成分ごとに `det2` を書かないでください。** 外積は本プロジェクトで最も頻出する
 /// 構成（法線・辺平面・平行判定）で、取り違えの実績が 2 件あります。
 template <std::size_t L>
-inline vec3<2 * L + 1> cross(const vec3<L>& u, const vec3<L>& v) noexcept {
+KRISITE_HD inline vec3<2 * L + 1> cross(const vec3<L>& u, const vec3<L>& v) noexcept {
     return {det2(row2<L>{u.y, u.z}, row2<L>{v.y, v.z}),   // u.y*v.z - u.z*v.y
             det2(row2<L>{u.z, u.x}, row2<L>{v.z, v.x}),   // u.z*v.x - u.x*v.z
             det2(row2<L>{u.x, u.y}, row2<L>{v.x, v.y})};  // u.x*v.y - u.y*v.x
@@ -265,7 +268,7 @@ inline vec3<2 * L + 1> cross(const vec3<L>& u, const vec3<L>& v) noexcept {
 /// |det| <= 3 * 2^(64L-1) * 2^(128L-1) = 3*2^(192L-2) < 2^(192L) なので
 /// 3L+1 リム（192L+64 ビット）に十分収まる。
 template <std::size_t L>
-inline fixed_int<3 * L + 1> det3(const fixed_int<L> m[3][3]) noexcept {
+KRISITE_HD inline fixed_int<3 * L + 1> det3(const fixed_int<L> m[3][3]) noexcept {
     constexpr std::size_t R = 3 * L + 1;
     const fixed_int<R> t0 =
         mul(m[0][0], det2(row2<L>{m[1][1], m[1][2]}, row2<L>{m[2][1], m[2][2]}));

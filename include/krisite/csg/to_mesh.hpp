@@ -32,6 +32,7 @@
 #include "krisite/csg/polysoup.hpp"
 #include "krisite/csg/tjunction.hpp"
 #include "krisite/geom/predicates.hpp"
+#include "krisite/gpu/gpu_backend.hpp"
 #include "krisite/mesh/split.hpp"
 #include "krisite/mesh/tri_mesh.hpp"
 
@@ -239,6 +240,8 @@ struct ToMeshOptions {
     ///
     /// > **採れるのは CPU 時間です。** 壁時計に直すには並列効率で割ること。
     bool time_stages = false;
+    /// CUDA GPU バックエンドが有効なとき、構成点・射影ハッシュ計算を GPU で実行する。
+    bool use_gpu = false;
 };
 
 /// スープを三角メッシュにする（`SPEC-phase3.md` §6）。
@@ -579,10 +582,16 @@ inline SoupMesh to_mesh(const PolySoup& s, const ToMeshOptions& opt = {},
         geom::detail::hpoint_projective_hash_batch(points.data() + lo, hi - lo, pt_hash.data() + lo,
                                                    pt_hashed.data() + lo);
     };
-    if (c_chunks > 1) {
-        pool.run(c_chunks, construct_chunk, 1);
-    } else if (n_pk > 0) {
-        construct_chunk(0, 0u);
+    const bool gpu_pts_ok =
+        opt.use_gpu &&
+        gpu::batch_construct_points(s.table.data(), s.table.size(), point_key.data(), n_pk,
+                                    points.data(), approx.data(), pt_hash.data(), pt_hashed.data());
+    if (!gpu_pts_ok) {
+        if (c_chunks > 1) {
+            pool.run(c_chunks, construct_chunk, 1);
+        } else if (n_pk > 0) {
+            construct_chunk(0, 0u);
+        }
     }
     st.constructed_points = points.size();
     st.ms_construct = lap(t_stage);

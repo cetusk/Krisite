@@ -3408,3 +3408,41 @@ CP1 500 対から均等抽出した層化 50 対（2K〜196K 三角形/対、Uni
 | `Torus100K_adapt` | 100,000 | **1,936.9 ms** | **3,260.7 ms** | 7,622.4 ms | 7,768.4 ms | **3.94×** | **2.38×** |
 | `DenseLeaf_6.4K`（NSI=0） | 12,800 | **808.1 ms** | 1,354.2 ms | 1,301.8 ms | 1,332.0 ms | **1.61×** | 0.98× |
 | `Chain3_(A∪B)\C` | 23,960 | **1,586.8 ms** | **2,104.2 ms** | 4,253.4 ms | 4,373.5 ms | **2.68×** | **2.08×** |
+
+---
+
+## オプション CUDA GPU バックエンド実測・Krisite GPU vs EMBER++ `v0.1.0` GPU 同一 VM 比較（2026-12-16）
+
+**測定環境**:
+- Google Colab GPU（**NVIDIA Tesla T4 `sm_75` / 15,360 MiB VRAM**、CUDA 13.0 `nvcc 13.0.88 --fmad=false --expt-relaxed-constexpr`、2 vCPU / 1 物理コア、12 GiB RAM、`g++ 13.3.0 -O3 -DNDEBUG -ffp-contract=off -pthread`）
+- **Krisite**: `feat/cuda-gpu-backend`（`KRISITE_ENABLE_CUDA=ON`, `b=21`, `adaptive (d=10, lt=24)`, `to_mesh` 本番設定、CPU 側 `threads=2`）。`b=21`・`b=26` ともに `gpu_exact` 6/6 で **CPU ハッシュとビット完全一致（`EX=1`）および閉じた 2-多様体（`MF=1`）** を検証済み。
+- **[EMBER++](https://github.com/cetusk/ember-cpp) `v0.1.0`**: [`cetusk/ember-cpp`](https://github.com/cetusk/ember-cpp) tag `v0.1.0`（`19371ea`）、CUDA 有効ビルド（`use_gpu=0` / `use_gpu=1`、`EMBER_AUTO_LEAF_THRESHOLD`, `max_depth=12`）。
+
+### 1. CUDA 化対象ステージとビット完全一致の設計
+
+| ステージ | CUDA カーネル | 精度・決定性保証 | 備考 |
+|---|---|---|---|
+| 自己交差検査（`from_mesh`） | `cuda_self_intersect.cu` | 厳密 `coplanar_overlap` / `crosses_interior` + 最小共通セル正規重複排除 | `Torus50K` `verify_nsi` `105.5→25.8 ms`（**4.09×**） |
+| 局所配置（`arrange`） | `cuda_arrange.cu` | 6 面セルクリップ + 厳密 `skip_mode==2`（`axis_floor_ceil`）+ 順序保存 BSP 分割 | オーバーフロー葉（0.00–0.51%）のみ CPU 厳密フォールバック |
+| 領域分類（`classify`） | `cuda_classify.cu` | ストリーミング厳密代表点（角シフト含む）+ フラット CSR `RayIndex` 巻き数判定 | 477,533 領域で CPU フォールバック **0.00%** |
+| 構成点バッチ生成（縫合・`to_mesh`） | `cuda_points.cu` | 厳密 3 平面交点 `intersect3` + `ApproxPt` + `hpoint_projective_hash` | `--fmad=false` + PTX `__umul64hi` / `__clzll` |
+
+### 2. 同一 VM ヘッドツーヘッド比較（Tesla T4 + 2 vCPU、同一整数入力、3 回中央値）
+
+> **出力範囲の違い（CPU 比較と同様）**:
+> - **スープ比較（同一範囲）**: Krisite `bool`（厳密 `PolySoup`） vs EMBER++ `compute`（厳密多角形スープ）
+> - **合計（E2E）**: Krisite `bool + to_mesh` は **厳密多様体インデックス付き三角形メッシュ**を出力。EMBER++ 合計は扇三角形化スープ（非多様体修復なし）。
+
+| ケース | 入力面数 | `from_mesh` (CPU→GPU) | Krisite CPU (`bool` / 合計) | Krisite GPU (`bool` / 合計) | GPU/CPU 倍率 (`bool` / 合計) | EMBER++ CPU (`compute` / 合計) | EMBER++ GPU (`compute` / 合計) | GPU 比 E/K (`スープ` / 合計) | 体積相対誤差 | 一致 / 位相 |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---|
+| `Box2_12+12` | 24 | 0.1 → 0.1 ms | 1.0 / 1.4 ms | **0.9 / 1.3 ms** | 1.05× / 1.01× | 5.4 / 5.5 ms | 5.9 / 5.9 ms | **6.22× / 4.40×** | `0.0e+00` | `EX=1` / MANIFOLD |
+| `Sphere8K_4K+4K` | 7,920 | 22.7 → **14.6 ms** | 337.5 / 440.5 ms | **121.5 / 219.7 ms** | **2.78× / 2.00×** | 742.5 / 769.5 ms | 347.9 / 375.6 ms | **2.86× / 1.71×** | `2.0e-15` | `EX=1` / MANIFOLD |
+| `Torus20K_adapt` | 20,000 | 75.9 → **49.1 ms** | 1,002.7 / 1,301.8 ms | **365.5 / 597.4 ms** | **2.74× / 2.18×** | 1,087.0 / 1,117.7 ms | 705.1 / 752.3 ms | **1.93× / 1.26×** | `1.2e-14` | `EX=1` / MANIFOLD |
+| `Torus50K_adapt` | 51,200 | 184.8 → **116.3 ms** | 1,755.6 / 2,305.5 ms | **696.5 / 1,135.5 ms** | **2.52× / 2.03×** | 3,247.6 / 3,316.8 ms | 2,077.3 / 2,138.9 ms | **2.98× / 1.88×** | `1.1e-14` | `EX=1` / MANIFOLD |
+| `Torus100K_adapt` | 100,000 | 369.6 → **227.8 ms** | 2,943.0 / 3,892.6 ms | **1,176.7 / 1,987.5 ms** | **2.50× / 1.96×** | 6,940.8 / 7,038.7 ms | 4,243.2 / 4,346.3 ms | **3.61× / 2.19×** | `6.3e-15` | `EX=1` / MANIFOLD |
+| `DenseLeaf_6.4K` | 6,144 | 9.2 → 9.3 ms | 506.2 / 551.0 ms | 459.6 / 500.2 ms | 1.10× / 1.10× | 886.8 / 894.9 ms | **94.5 / 108.9 ms** | 0.21× / 0.22× | `0.0e+00` | `EX=1` / MANIFOLD |
+| `Chain3_(A∪B)\C` | 23,960 | — | 2,464.8 / 2,906.7 ms | **866.2 / 1,240.9 ms** | **2.85× / 2.34×** | 3,159.8 / 3,273.9 ms | 1,812.4 / 1,899.3 ms | **2.09× / 1.53×** | `1.2e-14` | `EX=1` / MANIFOLD |
+
+> **所見（`DenseLeaf_6.4K` と今後の課題）**:
+> - 通常の適応八分木ワークロード（`Sphere8K` / `Torus20K〜100K` / `Chain3`）では、Krisite GPU は Krisite CPU（2 vCPU）比 **2.50×〜2.85×（`bool`）/ 1.96×〜2.34×（多様体 E2E）** 高速化し、EMBER++ `v0.1.0` GPU 比でも **1.93×〜3.61×（スープ）/ 1.26×〜2.19×（多様体 E2E vs スープ）** を達成（全件 `EX=1`・`MF=1`）。
+> - 一方、単一葉に全 6,144 面が集中する極端ケース `DenseLeaf_6.4K` では、1 ポリゴンあたりの断片数上限（`kMaxArrPieces=12`）を超過して CPU フォールバックとなるため GPU 効果は 1.10× に留まり、単一葉向け専用 GPU multicut を持つ EMBER++ GPU（94.5 ms）に譲る。高密度単一葉の GPU multicut 化は Phase 7 の高密度葉最適化と合わせて検討する。

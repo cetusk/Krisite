@@ -24,7 +24,7 @@
 
 namespace krisite::geom {
 
-#if defined(KRISITE_COUNT_PREDICATES)
+#if defined(KRISITE_COUNT_PREDICATES) && !defined(__CUDA_ARCH__)
 
 namespace counters {
 

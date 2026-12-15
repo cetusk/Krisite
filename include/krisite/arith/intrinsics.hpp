@@ -11,6 +11,8 @@
 
 #include <cstdint>
 
+#include "krisite/config.hpp"
+
 // ---- 経路の判定 -------------------------------------------------------------
 //
 // KRISITE_HAS_INT128 : unsigned __int128 が使えるか
@@ -58,14 +60,14 @@ namespace krisite::arith::intr {
 using u64 = std::uint64_t;
 
 /// out = a + b + cin、返り値は桁上がり（0 または 1）。
-inline unsigned char addcarry64(unsigned char cin, u64 a, u64 b, u64* out) noexcept {
-#if KRISITE_HAS_X86_64 && (defined(__GNUC__) || defined(__clang__))
+KRISITE_HD inline unsigned char addcarry64(unsigned char cin, u64 a, u64 b, u64* out) noexcept {
+#if !defined(__CUDA_ARCH__) && KRISITE_HAS_X86_64 && (defined(__GNUC__) || defined(__clang__))
     unsigned long long r = 0;
     const unsigned char c = _addcarry_u64(cin, static_cast<unsigned long long>(a),
                                           static_cast<unsigned long long>(b), &r);
     *out = static_cast<u64>(r);
     return c;
-#elif KRISITE_HAS_MSVC_X64
+#elif !defined(__CUDA_ARCH__) && KRISITE_HAS_MSVC_X64
     unsigned __int64 r = 0;
     const unsigned char c = _addcarry_u64(cin, a, b, &r);
     *out = static_cast<u64>(r);
@@ -82,14 +84,14 @@ inline unsigned char addcarry64(unsigned char cin, u64 a, u64 b, u64* out) noexc
 }
 
 /// out = a - b - bin、返り値は借り（0 または 1）。
-inline unsigned char subborrow64(unsigned char bin, u64 a, u64 b, u64* out) noexcept {
-#if KRISITE_HAS_X86_64 && (defined(__GNUC__) || defined(__clang__))
+KRISITE_HD inline unsigned char subborrow64(unsigned char bin, u64 a, u64 b, u64* out) noexcept {
+#if !defined(__CUDA_ARCH__) && KRISITE_HAS_X86_64 && (defined(__GNUC__) || defined(__clang__))
     unsigned long long r = 0;
     const unsigned char c = _subborrow_u64(bin, static_cast<unsigned long long>(a),
                                            static_cast<unsigned long long>(b), &r);
     *out = static_cast<u64>(r);
     return c;
-#elif KRISITE_HAS_MSVC_X64
+#elif !defined(__CUDA_ARCH__) && KRISITE_HAS_MSVC_X64
     unsigned __int64 r = 0;
     const unsigned char c = _subborrow_u64(bin, a, b, &r);
     *out = static_cast<u64>(r);
@@ -105,12 +107,15 @@ inline unsigned char subborrow64(unsigned char bin, u64 a, u64 b, u64* out) noex
 }
 
 /// 符号なし 64x64 -> 128。lo に下位、hi に上位を書く。
-inline void mul64(u64 a, u64 b, u64* lo, u64* hi) noexcept {
-#if KRISITE_HAS_INT128
+KRISITE_HD inline void mul64(u64 a, u64 b, u64* lo, u64* hi) noexcept {
+#if defined(__CUDA_ARCH__)
+    *lo = a * b;
+    *hi = __umul64hi(a, b);
+#elif KRISITE_HAS_INT128
     const unsigned __int128 p = static_cast<unsigned __int128>(a) * b;
     *lo = static_cast<u64>(p);
     *hi = static_cast<u64>(p >> 64);
-#elif KRISITE_HAS_MSVC_X64
+#elif !defined(__CUDA_ARCH__) && KRISITE_HAS_MSVC_X64
     unsigned __int64 h = 0;
     *lo = static_cast<u64>(_umul128(a, b, &h));
     *hi = static_cast<u64>(h);
@@ -129,10 +134,14 @@ inline void mul64(u64 a, u64 b, u64* lo, u64* hi) noexcept {
 }
 
 /// x の先頭ゼロビット数（x == 0 のとき 64）。
-inline int clz64(u64 x) noexcept {
+KRISITE_HD inline int clz64(u64 x) noexcept {
     if (x == 0) return 64;
 #if defined(__GNUC__) || defined(__clang__)
+#if defined(__CUDA_ARCH__)
+    return __clzll(static_cast<long long>(x));
+#else
     return __builtin_clzll(static_cast<unsigned long long>(x));
+#endif
 #elif defined(_MSC_VER)
     unsigned long idx = 0;
     _BitScanReverse64(&idx, x);

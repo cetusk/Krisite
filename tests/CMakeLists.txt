@@ -730,3 +730,7 @@ target_link_libraries(dump_quantized PRIVATE krisite krisite_test_util)
 #   cmake --build build --target dump_boolean -j4
 add_executable(dump_boolean EXCLUDE_FROM_ALL thingi10k/dump_boolean.cpp)
 target_link_libraries(dump_boolean PRIVATE krisite krisite_test_util)
+
+if(KRISITE_ENABLE_CUDA)
+    krisite_add_test(gpu_exact gpu/test_gpu_exact.cpp)
+endif()

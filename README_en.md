@@ -148,6 +148,7 @@ ctest --test-dir build --output-on-failure
 | `KRISITE_DEFAULT_ADAPTIVE` | OFF | Make adaptive subdivision the default |
 | `KRISITE_DEFAULT_THREADS` | 1 | Default for `BoolOptions::threads` |
 | `KRISITE_BUILD_BENCH` | OFF | Build the benchmarks |
+| `KRISITE_ENABLE_CUDA` | **OFF** | Optional CUDA GPU backend (requires `nvcc`, `--fmad=false`, bit-exact with CPU) |
 | `KRISITE_INSTALL` | ON when top-level | Generate header-only package install/export targets |
 
 ### Platform validation happens in CI
@@ -227,7 +228,7 @@ consulted, quoted, or ported.**
 | Core engine | Fixed-width exact integer plane-based, closed $n$-ary WNV | Fixed-width exact integer plane-based octree arrangements |
 | Determinism | Bit-exact `t=1 == t=N` (TSan 0 races) | Multi-threaded CPU |
 | Output mesh | **Manifold indexed triangle mesh** (T-junction resolution, contact splitting, vertex pinch repair) | **Fan-triangulated polygon soup** (`double` coords, no manifold repair) |
-| GPU support | None (pure CPU) | Optional CUDA GPU backend |
+| GPU support | Optional CUDA GPU backend (default OFF, bit-exact `EX=1` with CPU) | Optional CUDA GPU backend |
 
 #### Same-VM head-to-head benchmark (CPU `t=8`, identical integer inputs, Union, median of 3 runs)
 
@@ -243,6 +244,21 @@ Colab CPU High-RAM (8 vCPU / 4 physical cores, `g++ 13.3.0 -O3 -DNDEBUG -ffp-con
 | `Torus100K_adapt` | 100,000 | **750.6 ms** | **1,307.8 ms** | 4,781.2 ms | 4,843.8 ms | **6.37×** | **3.70×** | `4.8e-15` | MANIFOLD |
 | `DenseLeaf_6.4K` (NSI=0) | 12,800 | **249.1 ms** | 461.7 ms | 383.3 ms | 392.6 ms | **1.54×** | 0.85× | `9.5e-15` | MANIFOLD |
 | `Chain3_(A∪B)\C` | 23,960 | **541.0 ms** | **751.3 ms** | 2,031.1 ms | 2,090.8 ms | **3.75×** | **2.78×** | `5.5e-15` | MANIFOLD |
+
+
+#### Same-VM Benchmark Comparison (GPU Tesla T4 + 2 vCPU, identical integer inputs, 3-run median)
+
+Colab Tesla T4 (`sm_75`, CUDA 13.0, `--fmad=false`, 2 vCPU). All 7 workloads pass Krisite GPU == CPU bit-exact hash (`EX=1`) and watertight 2-manifold (`MF=1`). Full table (including `from_mesh` and CPU baselines) in [`docs/BENCH.md`](docs/BENCH.md).
+
+| Case | Input tris | Krisite GPU `bool` | Krisite GPU total (manifold) | GPU/CPU (`bool`/total) | EMBER++ GPU `compute` | EMBER++ GPU total (soup) | GPU E/K (soup/total) |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| `Box2_12+12` | 24 | **0.9 ms** | **1.3 ms** | 1.05× / 1.01× | 5.9 ms | 5.9 ms | **6.22× / 4.40×** |
+| `Sphere8K_4K+4K` | 7,920 | **121.5 ms** | **219.7 ms** | **2.78× / 2.00×** | 347.9 ms | 375.6 ms | **2.86× / 1.71×** |
+| `Torus20K_adapt` | 20,000 | **365.5 ms** | **597.4 ms** | **2.74× / 2.18×** | 705.1 ms | 752.3 ms | **1.93× / 1.26×** |
+| `Torus50K_adapt` | 51,200 | **696.5 ms** | **1,135.5 ms** | **2.52× / 2.03×** | 2,077.3 ms | 2,138.9 ms | **2.98× / 1.88×** |
+| `Torus100K_adapt` | 100,000 | **1,176.7 ms** | **1,987.5 ms** | **2.50× / 1.96×** | 4,243.2 ms | 4,346.3 ms | **3.61× / 2.19×** |
+| `DenseLeaf_6.4K` | 6,144 | 459.6 ms | 500.2 ms | 1.10× / 1.10× | **94.5 ms** | **108.9 ms** | 0.21× / 0.22× |
+| `Chain3_(A∪B)\C` | 23,960 | **866.2 ms** | **1,240.9 ms** | **2.85× / 2.34×** | 1,812.4 ms | 1,899.3 ms | **2.09× / 1.53×** |
 
 > **Ecosystem separation**: Point-cloud/mesh I/O (PLY/PCD/LASzip), point-cloud codecs (`.kris`/G-PCC), and surface reconstruction (Manifold DC) are separated into companion projects so Krisite core remains a zero-dependency MIT exact geometry kernel. See [`docs/ROADMAP.md`](docs/ROADMAP.md).
 

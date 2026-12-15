@@ -27,11 +27,19 @@ namespace detail {
 
 #if KRISITE_CHECKED_ARITH
 /// 検査失敗時の停止。可変な静的状態を持たない（SPEC §5.1 の制約）。
-[[noreturn]] inline void check_fail(const char* expr, const char* msg, const char* file,
-                                    int line) noexcept {
+[[noreturn]] KRISITE_HD inline void check_fail(const char* expr, const char* msg, const char* file,
+                                               int line) noexcept {
+#if defined(__CUDA_ARCH__)
+    (void)expr;
+    (void)msg;
+    (void)file;
+    (void)line;
+    __trap();
+#else
     std::fprintf(stderr, "krisite: 算術検査に失敗: %s\n  条件: %s\n  位置: %s:%d\n", msg, expr,
                  file, line);
     std::abort();
+#endif
 }
 #endif
 
@@ -60,15 +68,15 @@ struct fixed_int {
 
     std::array<u64, N> limb;
 
-    constexpr u64& operator[](std::size_t i) noexcept { return limb[i]; }
-    constexpr const u64& operator[](std::size_t i) const noexcept { return limb[i]; }
+    KRISITE_HD constexpr u64& operator[](std::size_t i) noexcept { return limb[i]; }
+    KRISITE_HD constexpr const u64& operator[](std::size_t i) const noexcept { return limb[i]; }
 };
 
 // ---- 生成 -------------------------------------------------------------------
 
 /// すべてのリムが 0。
 template <std::size_t N>
-constexpr fixed_int<N> zero() noexcept {
+KRISITE_HD constexpr fixed_int<N> zero() noexcept {
     fixed_int<N> r{};
     for (std::size_t i = 0; i < N; ++i) r.limb[i] = 0;
     return r;
@@ -76,7 +84,7 @@ constexpr fixed_int<N> zero() noexcept {
 
 /// 符号付き 64bit から符号拡張して構築。
 template <std::size_t N>
-constexpr fixed_int<N> from_i64(i64 v) noexcept {
+KRISITE_HD constexpr fixed_int<N> from_i64(i64 v) noexcept {
     const u64 fill = (v < 0) ? ~u64{0} : u64{0};
     fixed_int<N> r{};
     r.limb[0] = static_cast<u64>(v);
@@ -88,12 +96,12 @@ constexpr fixed_int<N> from_i64(i64 v) noexcept {
 
 /// 負かどうか。最上位リムの符号ビットのみを見る。
 template <std::size_t N>
-constexpr bool is_negative(const fixed_int<N>& x) noexcept {
+KRISITE_HD constexpr bool is_negative(const fixed_int<N>& x) noexcept {
     return (x.limb[N - 1] >> 63) != 0;
 }
 
 template <std::size_t N>
-constexpr bool is_zero(const fixed_int<N>& x) noexcept {
+KRISITE_HD constexpr bool is_zero(const fixed_int<N>& x) noexcept {
     u64 acc = 0;
     for (std::size_t i = 0; i < N; ++i) acc |= x.limb[i];
     return acc == 0;
@@ -106,7 +114,7 @@ constexpr bool is_zero(const fixed_int<N>& x) noexcept {
 /// 述語のホットパスでは符号が非零であることが多く、その場合も走査は短絡できないが、
 /// 負側は即座に返るため最上位リムだけで決着する経路が確保されている。
 template <std::size_t N>
-constexpr int sign(const fixed_int<N>& x) noexcept {
+KRISITE_HD constexpr int sign(const fixed_int<N>& x) noexcept {
     if (is_negative(x)) return -1;
     return is_zero(x) ? 0 : 1;
 }
@@ -114,7 +122,7 @@ constexpr int sign(const fixed_int<N>& x) noexcept {
 /// この値を表すのに必要な符号付きビット数（最小の n。-2^(n-1) <= x <= 2^(n-1)-1）。
 /// SPEC §8.4（ビット幅の実測）で使う。
 template <std::size_t N>
-inline std::size_t min_bits(const fixed_int<N>& x) noexcept {
+KRISITE_HD inline std::size_t min_bits(const fixed_int<N>& x) noexcept {
     const u64 fill = is_negative(x) ? ~u64{0} : u64{0};
     std::size_t redundant = 0;
     std::size_t i = N;
@@ -135,7 +143,7 @@ inline std::size_t min_bits(const fixed_int<N>& x) noexcept {
 
 /// 符号拡張して広げる（M >= N）。
 template <std::size_t M, std::size_t N>
-constexpr fixed_int<M> widen(const fixed_int<N>& x) noexcept {
+KRISITE_HD constexpr fixed_int<M> widen(const fixed_int<N>& x) noexcept {
     static_assert(M >= N, "widen は幅を狭められない。narrow を使うこと");
     const u64 fill = is_negative(x) ? ~u64{0} : u64{0};
     fixed_int<M> r{};
@@ -149,7 +157,7 @@ constexpr fixed_int<M> widen(const fixed_int<N>& x) noexcept {
 /// SPEC §3 のビット幅解析が正しければ必ず成功する。ここで停止したということは
 /// 実測が理論上界を超えたということであり、**設計の誤りです。即座に報告してください。**
 template <std::size_t M, std::size_t N>
-inline fixed_int<M> narrow(const fixed_int<N>& x) noexcept {
+KRISITE_HD inline fixed_int<M> narrow(const fixed_int<N>& x) noexcept {
     static_assert(M <= N, "narrow は幅を広げられない。widen を使うこと");
 #if KRISITE_CHECKED_ARITH
     {
@@ -168,7 +176,7 @@ inline fixed_int<M> narrow(const fixed_int<N>& x) noexcept {
 
 /// M >= N なら widen、M < N なら narrow。
 template <std::size_t M, std::size_t N>
-inline fixed_int<M> resize(const fixed_int<N>& x) noexcept {
+KRISITE_HD inline fixed_int<M> resize(const fixed_int<N>& x) noexcept {
     if constexpr (M >= N) {
         return widen<M>(x);
     } else {

@@ -11,6 +11,7 @@ set(KRISITE_COORD_BITS 21 CACHE STRING "入力座標のビット幅 b")
 option(KRISITE_BUILD_TESTS "テストのビルド" ON)
 option(KRISITE_BUILD_TESTS_WITH_GMP "GMP 差分テスト（LGPL、テスト専用）" OFF)
 option(KRISITE_BUILD_BENCH "ベンチマークのビルド" OFF)
+option(KRISITE_ENABLE_CUDA "オプションの CUDA GPU バックエンド（nvcc が必要、--fmad=false）" OFF)
 option(KRISITE_CHECKED_ARITH "全演算のオーバーフロー検査（Debug では自動で ON）" OFF)
 option(KRISITE_BUILD_MUTANTS "変異テスト（SPEC-phase1 §10.5）のビルド" OFF)
 option(KRISITE_BUILD_TESTS_WITH_MANIFOLD "Manifold 正解器（Apache-2.0、テスト専用）" OFF)
@@ -58,6 +59,41 @@ if(MSVC)
 else()
     # -ffp-contract=off: binary64 FP フィルタの厳密 IEEE-754 誤差上界を保つ。
     target_compile_options(krisite INTERFACE -Wall -Wextra -ffp-contract=off)
+endif()
+
+# ---- オプションの CUDA GPU バックエンド（既定 OFF）---------------------------
+if(KRISITE_ENABLE_CUDA)
+    if(NOT DEFINED CMAKE_CUDA_ARCHITECTURES)
+        if(CMAKE_VERSION VERSION_GREATER_EQUAL 3.24)
+            set(CMAKE_CUDA_ARCHITECTURES "native")
+        else()
+            set(CMAKE_CUDA_ARCHITECTURES "75;80;86;89")
+        endif()
+    endif()
+    enable_language(CUDA)
+    find_package(CUDAToolkit REQUIRED)
+    add_library(krisite_cuda STATIC
+        src/gpu/cuda_self_intersect.cu
+        src/gpu/cuda_points.cu
+        src/gpu/cuda_classify.cu
+        src/gpu/cuda_arrange.cu
+        src/gpu/cuda_common.cu)
+    target_include_directories(krisite_cuda PUBLIC
+        $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>
+        $<INSTALL_INTERFACE:include>)
+    target_compile_definitions(krisite_cuda PUBLIC
+        KRISITE_COORD_BITS=${KRISITE_COORD_BITS}
+        KRISITE_ENABLE_CUDA=1)
+    set_target_properties(krisite_cuda PROPERTIES
+        CUDA_STANDARD 20
+        CUDA_STANDARD_REQUIRED ON
+        CUDA_EXTENSIONS OFF)
+    target_compile_options(krisite_cuda PRIVATE
+        $<$<COMPILE_LANGUAGE:CUDA>:--fmad=false;--expt-relaxed-constexpr>
+        $<$<AND:$<COMPILE_LANGUAGE:CUDA>,$<CXX_COMPILER_ID:GNU,Clang>>:-Xcompiler=-Wall,-Wextra,-ffp-contract=off>)
+    target_link_libraries(krisite_cuda PUBLIC CUDA::cudart)
+    target_link_libraries(krisite INTERFACE krisite_cuda)
+    target_compile_definitions(krisite INTERFACE KRISITE_ENABLE_CUDA=1)
 endif()
 
 # ---- GMP（テスト専用。ライブラリ本体には絶対にリンクしない）------------------
@@ -140,20 +176,35 @@ if(KRISITE_INSTALL)
     include(GNUInstallDirs)
     include(CMakePackageConfigHelpers)
     install(TARGETS krisite EXPORT KrisiteTargets)
+    if(KRISITE_ENABLE_CUDA)
+        install(TARGETS krisite_cuda EXPORT KrisiteTargets ARCHIVE DESTINATION ${CMAKE_INSTALL_LIBDIR})
+    endif()
     install(DIRECTORY include/krisite DESTINATION ${CMAKE_INSTALL_INCLUDEDIR})
     install(EXPORT KrisiteTargets
         FILE KrisiteTargets.cmake
         NAMESPACE Krisite::
         DESTINATION ${CMAKE_INSTALL_LIBDIR}/cmake/Krisite)
-    write_basic_package_version_file(
-        "${CMAKE_CURRENT_BINARY_DIR}/KrisiteConfigVersion.cmake"
-        VERSION ${PROJECT_VERSION}
-        COMPATIBILITY SameMajorVersion
-        ARCH_INDEPENDENT)
-    file(WRITE "${CMAKE_CURRENT_BINARY_DIR}/KrisiteConfig.cmake"
-        "include(CMakeFindDependencyMacro)\n"
-        "find_dependency(Threads)\n"
-        "include(\"\${CMAKE_CURRENT_LIST_DIR}/KrisiteTargets.cmake\")\n")
+    if(KRISITE_ENABLE_CUDA)
+        write_basic_package_version_file(
+            "${CMAKE_CURRENT_BINARY_DIR}/KrisiteConfigVersion.cmake"
+            VERSION ${PROJECT_VERSION}
+            COMPATIBILITY SameMajorVersion)
+        file(WRITE "${CMAKE_CURRENT_BINARY_DIR}/KrisiteConfig.cmake"
+            "include(CMakeFindDependencyMacro)\n"
+            "find_dependency(Threads)\n"
+            "find_dependency(CUDAToolkit)\n"
+            "include(\"\${CMAKE_CURRENT_LIST_DIR}/KrisiteTargets.cmake\")\n")
+    else()
+        write_basic_package_version_file(
+            "${CMAKE_CURRENT_BINARY_DIR}/KrisiteConfigVersion.cmake"
+            VERSION ${PROJECT_VERSION}
+            COMPATIBILITY SameMajorVersion
+            ARCH_INDEPENDENT)
+        file(WRITE "${CMAKE_CURRENT_BINARY_DIR}/KrisiteConfig.cmake"
+            "include(CMakeFindDependencyMacro)\n"
+            "find_dependency(Threads)\n"
+            "include(\"\${CMAKE_CURRENT_LIST_DIR}/KrisiteTargets.cmake\")\n")
+    endif()
     install(FILES
         "${CMAKE_CURRENT_BINARY_DIR}/KrisiteConfig.cmake"
         "${CMAKE_CURRENT_BINARY_DIR}/KrisiteConfigVersion.cmake"

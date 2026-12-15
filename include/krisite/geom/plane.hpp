@@ -50,7 +50,7 @@ struct PlaneSum {
 /// **2 枚の平面の和**（`sign` は $+1$ か $-1$）。
 ///
 /// $Q = P_3 + \mathrm{sign}\cdot P_4$。**係数どうしの和なので 1 ビット増えます。**
-inline PlaneSum plane_sum(const PlaneD& p3, const PlaneD& p4, int sign) noexcept {
+KRISITE_HD inline PlaneSum plane_sum(const PlaneD& p3, const PlaneD& p4, int sign) noexcept {
     using namespace arith;
     const auto combine = [sign](const auto& x, const auto& y) {
         return (sign >= 0) ? add_widen(x, y) : sub_widen(x, y);
@@ -65,12 +65,13 @@ inline PlaneSum plane_sum(const PlaneD& p3, const PlaneD& p4, int sign) noexcept
 
 /// 法線が零ベクトル（= 退化三角形から作られた平面）か。
 template <std::size_t NB, std::size_t DB>
-inline bool is_degenerate(const Plane<NB, DB>& pl) noexcept {
+KRISITE_HD inline bool is_degenerate(const Plane<NB, DB>& pl) noexcept {
     return arith::is_zero(pl.a) && arith::is_zero(pl.b) && arith::is_zero(pl.c);
 }
 
 /// 座標差を fixed_int<kDiff> で返す。|a-b| < 2^b なので b+1 ビットに収まる（§3.1）。
-inline arith::fixed_int<limbs::kDiff> coord_diff(std::int32_t a, std::int32_t b) noexcept {
+KRISITE_HD inline arith::fixed_int<limbs::kDiff> coord_diff(std::int32_t a,
+                                                            std::int32_t b) noexcept {
     return arith::from_i64<limbs::kDiff>(static_cast<arith::i64>(a) - static_cast<arith::i64>(b));
 }
 
@@ -79,7 +80,8 @@ inline arith::fixed_int<limbs::kDiff> coord_diff(std::int32_t a, std::int32_t b)
 /// N = (p2-p1) x (p3-p1)、d = -N・p1（SPEC §3.1。平面は N・x + d = 0）。
 /// 退化三角形（面積 0）では N = 0, d = 0 となる。これは誤りではなく、
 /// 呼び出し側が is_degenerate() で判定する。
-inline PlaneD plane_from_triangle(const IPoint& p1, const IPoint& p2, const IPoint& p3) noexcept {
+KRISITE_HD inline PlaneD plane_from_triangle(const IPoint& p1, const IPoint& p2,
+                                             const IPoint& p3) noexcept {
     using namespace arith;
     KRISITE_CHECK(in_range(p1) && in_range(p2) && in_range(p3),
                   "plane_from_triangle: 座標が §2 の範囲外");
@@ -121,7 +123,7 @@ inline PlaneD plane_from_triangle(const IPoint& p1, const IPoint& p2, const IPoi
 /// `plane_from_triangle` では作れない平面です。
 ///
 /// ビット幅: d が b+1 で kOffset に自明に収まる → widths.hpp bits::kAxisOffset
-inline PlaneD plane_axis_aligned(Axis axis, std::int64_t coord) noexcept {
+KRISITE_HD inline PlaneD plane_axis_aligned(Axis axis, std::int64_t coord) noexcept {
     KRISITE_CHECK(coord >= kCoordMin && coord <= -kCoordMin,
                   "plane_axis_aligned: 座標が [-2^(b-1), 2^(b-1)] の外");
     PlaneD pl{};
@@ -160,8 +162,8 @@ inline PlaneD plane_axis_aligned(Axis axis, std::int64_t coord) noexcept {
 /// そのうち高々 1 つです。
 ///
 /// `ns` には支持平面の法線を渡します（条件 2 の判定に使う）。
-inline PlaneD plane_from_edge(const IPoint& p1, const IPoint& p2, const PlaneD& support,
-                              Axis* chosen = nullptr) noexcept {
+KRISITE_HD inline PlaneD plane_from_edge(const IPoint& p1, const IPoint& p2, const PlaneD& support,
+                                         Axis* chosen = nullptr) noexcept {
     const std::int64_t dx = static_cast<std::int64_t>(p2.x) - p1.x;
     const std::int64_t dy = static_cast<std::int64_t>(p2.y) - p1.y;
     const std::int64_t dz = static_cast<std::int64_t>(p2.z) - p1.z;
@@ -224,7 +226,7 @@ inline PlaneD plane_from_edge(const IPoint& p1, const IPoint& p2, const PlaneD& 
 /// **幾何的な移動量が $2^{-s}$ になります。** `fine = false` なら何もしません。
 ///
 /// 上げ幅は **`kNormal` / `kOffset` の余裕の範囲**に限ります（型を変えないため）。
-inline PlaneD plane_scaled_for_shift(const PlaneD& pl, bool fine) noexcept {
+KRISITE_HD inline PlaneD plane_scaled_for_shift(const PlaneD& pl, bool fine) noexcept {
     if (!fine) return pl;
     const std::size_t na = arith::min_bits(pl.a), nb = arith::min_bits(pl.b),
                       nc = arith::min_bits(pl.c), nd = arith::min_bits(pl.d);
@@ -249,7 +251,7 @@ inline PlaneD plane_scaled_for_shift(const PlaneD& pl, bool fine) noexcept {
 /// 内側が負の辺平面なら、正の delta で平面が内側へ動きます。
 ///
 /// ずらし幅は $2^{kShiftLog2}$ までに制限します（`widths.hpp` bits::kOffsetShifted）。
-inline PlaneD plane_shifted(const PlaneD& pl, std::int64_t delta) noexcept {
+KRISITE_HD inline PlaneD plane_shifted(const PlaneD& pl, std::int64_t delta) noexcept {
     KRISITE_CHECK(delta != 0, "plane_shifted: delta == 0");
     KRISITE_CHECK(delta > -(std::int64_t{1} << bits::kShiftLog2) &&
                       delta < (std::int64_t{1} << bits::kShiftLog2),
@@ -261,7 +263,7 @@ inline PlaneD plane_shifted(const PlaneD& pl, std::int64_t delta) noexcept {
 
 /// 4 成分すべてが零か（退化三角形から作られた平面。比例判定で特別扱いが要る）。
 template <std::size_t NB, std::size_t DB>
-inline bool is_null(const Plane<NB, DB>& pl) noexcept {
+KRISITE_HD inline bool is_null(const Plane<NB, DB>& pl) noexcept {
     return is_degenerate(pl) && arith::is_zero(pl.d);
 }
 
@@ -284,7 +286,7 @@ inline bool is_null(const Plane<NB, DB>& pl) noexcept {
 /// **リムの並びは `widths.hpp` の静的検査で `PlaneD` と同じことが保証されています。**
 /// 幅の主張が違うだけなので、行列式の計算はそのまま使えます。
 template <class P3>
-inline HPointD intersect3(const PlaneD& p1, const PlaneD& p2, const P3& p3) noexcept {
+KRISITE_HD inline HPointD intersect3(const PlaneD& p1, const PlaneD& p2, const P3& p3) noexcept {
     KRISITE_COUNT(intersect3_calls);
     using namespace arith;
     // 列によって幅が違うので、行列式は最大幅にそろえて計算する（正しさ優先。SPEC §0）。
