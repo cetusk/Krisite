@@ -107,6 +107,22 @@ public:
         return at(idx).point;
     }
 
+    /// 読み取り専用の検索（スレッド安全・統計非変更）。見つからなければ `nullptr`。
+    const geom::HPointD* find_const(PlaneId a, PlaneId b, PlaneId c) const noexcept {
+        Key k{a, b, c};
+        std::sort(k.begin(), k.end());
+#if defined(KRISITE_MUTATION_CACHE_KEY_DROP)
+        k[2] = k[0];
+#endif
+        if (use_map_) {
+            const auto it = map_.find(k);
+            return (it != map_.end()) ? &it->second.point : nullptr;
+        }
+        if (buckets_.empty()) return nullptr;
+        const std::size_t slot = probe(k);
+        return (buckets_[slot].idx != kEmpty) ? &at(buckets_[slot].idx).point : nullptr;
+    }
+
     /// **この3つ組が 1 度でも「覚えていた側」から返されたか**（SPEC-phase2 §13 の CP5）。
     ///
     /// CP5 の「構成点の保持 × T 解決」は、**保持された点がそのまま T 頂点として

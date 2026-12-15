@@ -99,14 +99,65 @@ inline double approx(const arith::fixed_int<N>& x) noexcept {
 /// 辺平面 `e` について、断片の**内側の符号**を返す（頂点のうち載っていないものの符号）。
 ///
 /// 凸多角形なので、辺の上に無い頂点はすべて同じ側にあります。
-inline int inward_sign(const PlaneTable& t, const std::vector<geom::HPointD>& vs, PlaneId e,
-                       std::size_t* side_tests) {
-    for (const geom::HPointD& v : vs) {
+inline int inward_sign(const PlaneTable& t, const geom::HPointD* vs, std::size_t n,
+                       std::size_t edge_idx, PlaneId e, std::size_t* side_tests) {
+    // 頂点 edge_idx と (edge_idx+1)%n は辺平面 e 上に載る（side == 0）ため、
+    // 対角側の頂点 (edge_idx+2)%n から試すことで side == 0 による多倍長フォールバックを避ける。
+    const geom::PlaneD& ep = t.at(e);
+    for (std::size_t j = 0; j < n; ++j) {
+        const std::size_t idx = (edge_idx + 2 + j) % n;
         if (side_tests != nullptr) ++*side_tests;
-        const int s = geom::side(t.at(e), v);
+        const int s = geom::side(ep, vs[idx]);
         if (s != 0) return s;
     }
     return 0;  // 全頂点が載っている = 退化した断片
+}
+
+/// 2 枚の軸平行平面と支持平面 sp の交点（geom::intersect3(a0, a1, sp) と符号含め完全一致）。
+inline geom::HPointD intersect_axis_line_plane(std::size_t axis, const std::int64_t ic[3],
+                                               const geom::PlaneD& sp) noexcept {
+    using namespace arith;
+    constexpr std::size_t LP = geom::limbs::kPlaneAabb;
+    geom::HPointD h{};
+    if (axis == 0) {
+        // a0: Y - ic[1] = 0, a1: Z - ic[2] = 0 => w = +a, x = -(b*cy + c*cz + d), y = a*cy, z =
+        // a*cz
+        const auto cy = from_i64<geom::limbs::kAxisOffset>(ic[1]);
+        const auto cz = from_i64<geom::limbs::kAxisOffset>(ic[2]);
+        auto s = widen<LP>(mul(sp.b, cy));
+        s = add(s, widen<LP>(mul(sp.c, cz)));
+        s = add(s, widen<LP>(sp.d));
+        h.w = resize<geom::limbs::kHomoW>(sp.a);
+        h.x = resize<geom::limbs::kHomoXyz>(neg(s));
+        h.y = resize<geom::limbs::kHomoXyz>(mul(sp.a, cy));
+        h.z = resize<geom::limbs::kHomoXyz>(mul(sp.a, cz));
+    } else if (axis == 1) {
+        // a0: X - ic[0] = 0, a1: Z - ic[2] = 0 => w = -b, x = -b*cx, y = +(a*cx + c*cz + d), z =
+        // -b*cz
+        const auto cx = from_i64<geom::limbs::kAxisOffset>(ic[0]);
+        const auto cz = from_i64<geom::limbs::kAxisOffset>(ic[2]);
+        auto s = widen<LP>(mul(sp.a, cx));
+        s = add(s, widen<LP>(mul(sp.c, cz)));
+        s = add(s, widen<LP>(sp.d));
+        const auto nb = neg(sp.b);
+        h.w = resize<geom::limbs::kHomoW>(nb);
+        h.x = resize<geom::limbs::kHomoXyz>(mul(nb, cx));
+        h.y = resize<geom::limbs::kHomoXyz>(s);
+        h.z = resize<geom::limbs::kHomoXyz>(mul(nb, cz));
+    } else {
+        // a0: X - ic[0] = 0, a1: Y - ic[1] = 0 => w = +c, x = c*cx, y = c*cy, z = -(a*cx + b*cy +
+        // d)
+        const auto cx = from_i64<geom::limbs::kAxisOffset>(ic[0]);
+        const auto cy = from_i64<geom::limbs::kAxisOffset>(ic[1]);
+        auto s = widen<LP>(mul(sp.a, cx));
+        s = add(s, widen<LP>(mul(sp.b, cy)));
+        s = add(s, widen<LP>(sp.d));
+        h.w = resize<geom::limbs::kHomoW>(sp.c);
+        h.x = resize<geom::limbs::kHomoXyz>(mul(sp.c, cx));
+        h.y = resize<geom::limbs::kHomoXyz>(mul(sp.c, cy));
+        h.z = resize<geom::limbs::kHomoXyz>(neg(s));
+    }
+    return h;
 }
 
 }  // namespace detail
@@ -117,18 +168,34 @@ inline int inward_sign(const PlaneTable& t, const std::vector<geom::HPointD>& vs
 /// です。相対内部の点は相手の平面配置のセルの内部にあるので、$\partial B$ には
 /// 決して載りません（`SPEC-phase1.md` §6.1 の論証）。
 inline geom::HPointD interior_point(const PlaneTable& t, const Fragment& f,
-                                    PointCache* cache = nullptr, InteriorStats* st = nullptr) {
+                                    PointCache* cache = nullptr, InteriorStats* st = nullptr,
+                                    const PointCache* ro_cache = nullptr) {
     const std::size_t n = vertex_count(f);
     KRISITE_CHECK(n >= 3, "interior_point: 頂点が 3 未満");
 
     std::size_t* const sides = (st != nullptr) ? &st->side_tests : nullptr;
     if (st != nullptr) st->vertex_builds += n;
 
-    std::vector<geom::HPointD> vs(n);
-    for (std::size_t i = 0; i < n; ++i) vs[i] = fragment_vertex(t, f, i, cache);
+    detail::Scratch<geom::HPointD> vs_buf;
+    geom::HPointD* const vs = vs_buf.get(n);
+    for (std::size_t i = 0; i < n; ++i) {
+        if (ro_cache != nullptr) {
+            const PlaneId a = f.support;
+            const PlaneId b = f.edge[(i + n - 1) % n];
+            const PlaneId c = f.edge[i];
+            if (const geom::HPointD* hp = ro_cache->find_const(a, b, c)) {
+                vs[i] = *hp;
+                continue;
+            }
+        }
+        vs[i] = fragment_vertex(t, f, i, cache);
+    }
 
-    std::vector<int> inward(n);
-    for (std::size_t k = 0; k < n; ++k) inward[k] = detail::inward_sign(t, vs, f.edge[k], sides);
+    detail::Scratch<int> inward_buf;
+    int* const inward = inward_buf.get(n);
+    for (std::size_t k = 0; k < n; ++k) {
+        inward[k] = detail::inward_sign(t, vs, n, k, f.edge[k], sides);
+    }
 
     // 候補が相対内部にあるか。**辺平面すべてに対して内側で、かつ載っていないこと。**
     bool any_degenerate = false;
@@ -150,7 +217,8 @@ inline geom::HPointD interior_point(const PlaneTable& t, const Fragment& f,
     // ---- 主経路: float ヒント + 軸平行直線（EMBER §4.4）------------------------
     {
         double cx = 0.0, cy = 0.0, cz = 0.0;
-        for (const geom::HPointD& v : vs) {
+        for (std::size_t i = 0; i < n; ++i) {
+            const geom::HPointD& v = vs[i];
             const double w = detail::approx(v.w);
             cx += detail::approx(v.x) / w;
             cy += detail::approx(v.y) / w;
@@ -179,7 +247,7 @@ inline geom::HPointD interior_point(const PlaneTable& t, const Fragment& f,
             ic[i] = static_cast<std::int64_t>(r);
         }
         if (in_range) {
-            // 軸平行直線 = 残り 2 軸の軸平行平面の交わり
+#if defined(KRISITE_COUNT_PREDICATES)
             const geom::Axis other[3][2] = {{geom::Axis::Y, geom::Axis::Z},
                                             {geom::Axis::X, geom::Axis::Z},
                                             {geom::Axis::X, geom::Axis::Y}};
@@ -187,8 +255,10 @@ inline geom::HPointD interior_point(const PlaneTable& t, const Fragment& f,
                 geom::plane_axis_aligned(other[axis][0], ic[static_cast<int>(other[axis][0])]);
             const geom::PlaneD a1 =
                 geom::plane_axis_aligned(other[axis][1], ic[static_cast<int>(other[axis][1])]);
-            // w = ±N_s[axis] != 0（最大成分を選んだので非零）
             const geom::HPointD x = geom::intersect3(a0, a1, sp);
+#else
+            const geom::HPointD x = detail::intersect_axis_line_plane(axis, ic, sp);
+#endif
             if (strictly_inside(x)) {
                 if (st != nullptr) ++st->axis_line;
                 return x;

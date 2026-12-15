@@ -140,40 +140,6 @@ inline arith::fixed_int<limbs::kPlaneAabb> plane_box_value(const PlaneD& pl,
     return acc;
 }
 
-/// 平面がセルの**閉領域** `[lo, hi]` と交わるか（SPEC-phase2 §2.3）。
-///
-/// 8 隅を回る必要はありません。`N` の各成分の符号に応じて `lo` / `hi` を選べば、
-/// `N・x + d` の最小値と最大値が**内積 2 回**で出ます。
-/// 最小値 $\le 0 \le$ 最大値なら横切ります。
-///
-/// **成分が 0 の軸はどちらを選んでも同じです**（その軸は寄与しない）。
-inline bool plane_crosses_box(const PlaneD& pl, const std::int64_t lo[3],
-                              const std::int64_t hi[3]) noexcept {
-    const int sa[3] = {arith::sign(pl.a), arith::sign(pl.b), arith::sign(pl.c)};
-    std::int64_t pmin[3], pmax[3];
-    for (int t = 0; t < 3; ++t) {
-        KRISITE_CHECK(lo[t] <= hi[t], "plane_crosses_box: lo > hi");
-        pmin[t] = (sa[t] >= 0) ? lo[t] : hi[t];
-        pmax[t] = (sa[t] >= 0) ? hi[t] : lo[t];
-    }
-    return arith::sign(plane_box_value(pl, pmin)) <= 0 &&
-           arith::sign(plane_box_value(pl, pmax)) >= 0;
-}
-
-inline int side(const PlaneD& pl, const IPoint& p) noexcept {
-    KRISITE_COUNT(side_calls);
-    KRISITE_COUNT_ATOMIC(side_ipoint_calls);
-    return arith::sign(side_value(pl, p));
-}
-
-/// **最重要**。構成点の平面に対する側。
-///
-/// SPEC §7.2:  sign(w) * sign(a*x + b*y + c*z + d*w)
-/// 平面 [a,b,c,d] と点 [x,y,z,w] の**単一の 4 次元内積**であり、
-/// これが同次 4 元表現（平面 N・x + d = 0）を採る理由そのものである（§3.1）。
-///
-/// ビット幅: N・V が 9b+19、d*w が 9b+17、総和 9b+20 → §3.1 / widths.hpp bits::kSide
-/// side() の被符号値 N・V + d*w（SPEC §8.4 のビット幅実測で使う）。
 namespace detail {
 
 /// 厳密 IEEE-754 binary64 近似変換（相殺なし・全符号付き値および最小値で安全）。
@@ -225,6 +191,78 @@ inline double to_double_approx(const arith::fixed_int<N>& v) noexcept {
 inline constexpr double kFpFilterEps = 32.0 * 1.1102230246251565e-16;
 
 }  // namespace detail
+
+/// 平面がセルの**閉領域** `[lo, hi]` と交わるか（SPEC-phase2 §2.3）。
+///
+/// 8 隅を回る必要はありません。`N` の各成分の符号に応じて `lo` / `hi` を選べば、
+/// `N・x + d` の最小値と最大値が**内積 2 回**で出ます。
+/// 最小値 $\le 0 \le$ 最大値なら横切ります。
+///
+/// **成分が 0 の軸はどちらを選んでも同じです**（その軸は寄与しない）。
+inline bool plane_crosses_box(const PlaneD& pl, const std::int64_t lo[3],
+                              const std::int64_t hi[3]) noexcept {
+    const int sa[3] = {arith::sign(pl.a), arith::sign(pl.b), arith::sign(pl.c)};
+    std::int64_t pmin[3], pmax[3];
+    for (int t = 0; t < 3; ++t) {
+        KRISITE_CHECK(lo[t] <= hi[t], "plane_crosses_box: lo > hi");
+        pmin[t] = (sa[t] >= 0) ? lo[t] : hi[t];
+        pmax[t] = (sa[t] >= 0) ? hi[t] : lo[t];
+    }
+#if !defined(KRISITE_COUNT_PREDICATES)
+    {
+        const double da = detail::to_double_approx(pl.a);
+        const double db = detail::to_double_approx(pl.b);
+        const double dc = detail::to_double_approx(pl.c);
+        const double dd = detail::to_double_approx(pl.d);
+        const double a0 = da * static_cast<double>(pmin[0]);
+        const double b0 = db * static_cast<double>(pmin[1]);
+        const double c0 = dc * static_cast<double>(pmin[2]);
+        const double smin = (a0 + b0) + (c0 + dd);
+        const double mmin = (std::fabs(a0) + std::fabs(b0)) + (std::fabs(c0) + std::fabs(dd));
+        if (std::isfinite(mmin) && smin > detail::kFpFilterEps * mmin) return false;
+        const double a1 = da * static_cast<double>(pmax[0]);
+        const double b1 = db * static_cast<double>(pmax[1]);
+        const double c1 = dc * static_cast<double>(pmax[2]);
+        const double smax = (a1 + b1) + (c1 + dd);
+        const double mmax = (std::fabs(a1) + std::fabs(b1)) + (std::fabs(c1) + std::fabs(dd));
+        if (std::isfinite(mmax) && smax < -detail::kFpFilterEps * mmax) return false;
+        if (std::isfinite(mmin) && std::isfinite(mmax) && smin < -detail::kFpFilterEps * mmin &&
+            smax > detail::kFpFilterEps * mmax) {
+            return true;
+        }
+    }
+#endif
+    return arith::sign(plane_box_value(pl, pmin)) <= 0 &&
+           arith::sign(plane_box_value(pl, pmax)) >= 0;
+}
+
+inline int side(const PlaneD& pl, const IPoint& p) noexcept {
+    KRISITE_COUNT(side_calls);
+    KRISITE_COUNT_ATOMIC(side_ipoint_calls);
+#if !defined(KRISITE_COUNT_PREDICATES)
+    {
+        const double p0 = detail::to_double_approx(pl.a) * static_cast<double>(p.x);
+        const double p1 = detail::to_double_approx(pl.b) * static_cast<double>(p.y);
+        const double p2 = detail::to_double_approx(pl.c) * static_cast<double>(p.z);
+        const double p3 = detail::to_double_approx(pl.d);
+        const double sum = (p0 + p1) + (p2 + p3);
+        const double mag = (std::fabs(p0) + std::fabs(p1)) + (std::fabs(p2) + std::fabs(p3));
+        if (std::isfinite(mag) && std::fabs(sum) > detail::kFpFilterEps * mag) {
+            return (sum > 0.0) ? 1 : -1;
+        }
+    }
+#endif
+    return arith::sign(side_value(pl, p));
+}
+
+/// **最重要**。構成点の平面に対する側。
+///
+/// SPEC §7.2:  sign(w) * sign(a*x + b*y + c*z + d*w)
+/// 平面 [a,b,c,d] と点 [x,y,z,w] の**単一の 4 次元内積**であり、
+/// これが同次 4 元表現（平面 N・x + d = 0）を採る理由そのものである（§3.1）。
+///
+/// ビット幅: N・V が 9b+19、d*w が 9b+17、総和 9b+20 → §3.1 / widths.hpp bits::kSide
+/// side() の被符号値 N・V + d*w（SPEC §8.4 のビット幅実測で使う）。
 
 inline arith::fixed_int<limbs::kSide> side_value(const PlaneD& pl, const HPointD& v) noexcept {
     using namespace arith;
@@ -481,6 +519,79 @@ inline int cmp_axis_int(const HPointD& h, std::int64_t c, Axis ax) noexcept {
     }
     const int s = arith::sign(cmp_axis_int_value(h, c, ax));
     return (arith::sign(h.w) >= 0) ? s : -s;
+}
+
+/// 有理点 `h` の 1 軸に対する厳密な `floor(x/w)` と `ceil(x/w)` を求める。
+///
+/// 任意の整数 `M` に対して `x/w < M <=> fl < M` および `x/w > M <=> ce > M` が厳密に成り立つ。
+/// 範囲外または非有限なら `false` を返し、呼び出し側が `cmp_axis_int` へフォールバックする。
+inline bool axis_floor_ceil(const HPointD& h, Axis ax, std::int64_t& fl,
+                            std::int64_t& ce) noexcept {
+    const double dx = detail::to_double_approx(detail::component(h, ax));
+    const double dw = detail::to_double_approx(h.w);
+    if (!std::isfinite(dx) || !std::isfinite(dw) || dw == 0.0) return false;
+    const double d = dx / dw;
+    constexpr std::int64_t kLo = kCoordMin;
+    constexpr std::int64_t kHi = -kCoordMin;
+    if (!std::isfinite(d) || d < static_cast<double>(kLo) || d > static_cast<double>(kHi)) {
+        return false;
+    }
+    const double err = 1.0e-12 * std::fabs(d) + 1.0e-9;
+    const double fl_d = std::floor(d - err);
+    const double ce_d = std::ceil(d + err);
+    if (std::isfinite(fl_d) && std::isfinite(ce_d) && fl_d + 1.0 == ce_d &&
+        fl_d >= static_cast<double>(kLo) && ce_d <= static_cast<double>(kHi)) {
+        fl = static_cast<std::int64_t>(fl_d);
+        ce = static_cast<std::int64_t>(ce_d);
+        return true;
+    }
+    std::int64_t m = static_cast<std::int64_t>(std::floor(d));
+    if (m < kLo || m > kHi) return false;
+    int c = cmp_axis_int(h, m, ax);
+    if (c == 0) {
+        fl = ce = m;
+        return true;
+    }
+    if (c > 0) {
+        for (int step = 0; step < 8; ++step) {
+            if (m >= kHi) return false;
+            const int c1 = cmp_axis_int(h, m + 1, ax);
+            if (c1 < 0) {
+                fl = m;
+                ce = m + 1;
+                return true;
+            }
+            if (c1 == 0) {
+                fl = ce = m + 1;
+                return true;
+            }
+            ++m;
+        }
+        return false;
+    }
+    for (int step = 0; step < 8; ++step) {
+        if (m <= kLo) return false;
+        const int c1 = cmp_axis_int(h, m - 1, ax);
+        if (c1 > 0) {
+            fl = m - 1;
+            ce = m;
+            return true;
+        }
+        if (c1 == 0) {
+            fl = ce = m - 1;
+            return true;
+        }
+        --m;
+    }
+    return false;
+}
+
+inline bool axis_floor_ceil(const IPoint& p, Axis ax, std::int64_t& fl, std::int64_t& ce) noexcept {
+    const std::int64_t v = (ax == Axis::X)   ? static_cast<std::int64_t>(p.x)
+                           : (ax == Axis::Y) ? static_cast<std::int64_t>(p.y)
+                                             : static_cast<std::int64_t>(p.z);
+    fl = ce = v;
+    return true;
 }
 
 /// 同次点の軸別比較。x1/w1 と x2/w2 の大小を除算なしで判定する。

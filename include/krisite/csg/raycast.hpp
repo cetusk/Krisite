@@ -228,22 +228,28 @@ inline void winding_split(const mesh::TriMesh& m, const Point& p, const geom::Pl
     const RayIndex* idx = sup.index[static_cast<int>(along)];
     if (idx != nullptr && !idx->ready()) idx = nullptr;
 
+    const geom::Axis uu = detail::proj_u(along);
+    const geom::Axis vv = detail::proj_v(along);
+    std::int64_t p_fl[3] = {0, 0, 0}, p_ce[3] = {0, 0, 0};
+    bool have_fc = false;
+    if (sup.prefilter) {
+        have_fc = geom::axis_floor_ceil(p, geom::Axis::X, p_fl[0], p_ce[0]) &&
+                  geom::axis_floor_ceil(p, geom::Axis::Y, p_fl[1], p_ce[1]) &&
+                  geom::axis_floor_ceil(p, geom::Axis::Z, p_fl[2], p_ce[2]);
+    }
+    const int ai = static_cast<int>(along);
+    const int ui = static_cast<int>(uu);
+    const int vi = static_cast<int>(vv);
+
     auto visit = [&](std::size_t j) {
         const mesh::Tri& t = m.triangles[j];
         const geom::IPoint& a = m.vertices[t[0]];
         const geom::IPoint& b = m.vertices[t[1]];
         const geom::IPoint& c = m.vertices[t[2]];
-        const geom::PlaneD pl =
-            (sup.planes != nullptr) ? sup.planes[j] : geom::plane_from_triangle(a, b, c);
-        if (geom::is_degenerate(pl)) return;
 
         // ---- ★ D-2 → D-1 の前判定（`prefilter` が真のときだけ）--------------------
-        //
-        // **順序は D-2 が先です。** 1 回の比較で 42〜45% を落としてから、
-        // D-1 の 2.3〜2.7 回を残りに掛けるほうが安い（`BENCH.md` の実測）。
+        // 平面 `sup.planes[j]`（112B）を触る前に 5 回の整数比較で 99% の非交差候補を落とす。
         if (sup.prefilter) {
-            // **D-2**: 三角形が丸ごとレイの手前にあるなら、前方では交わりません。
-            // **境界は残します**（`>` であって `>=` ではない）。
             std::int64_t amax = static_cast<std::int64_t>(detail::comp(a, along));
             {
                 const std::int64_t b1 = static_cast<std::int64_t>(detail::comp(b, along));
@@ -251,24 +257,43 @@ inline void winding_split(const mesh::TriMesh& m, const Point& p, const geom::Pl
                 if (b1 > amax) amax = b1;
                 if (c1 > amax) amax = c1;
             }
-            if (geom::cmp_axis_int(p, amax, along) > 0) return;
-            // **D-1**: 投影した AABB の外なら交わりません。**境界は残します。**
-            const geom::Axis uu = detail::proj_u(along), vv = detail::proj_v(along);
+            if (have_fc) {
+                if (p_ce[ai] > amax) return;
+            } else {
+                if (geom::cmp_axis_int(p, amax, along) > 0) return;
+            }
             std::int64_t ulo = static_cast<std::int64_t>(detail::comp(a, uu)), uhi = ulo;
             std::int64_t vlo = static_cast<std::int64_t>(detail::comp(a, vv)), vhi = vlo;
-            for (const geom::IPoint* qq : {&b, &c}) {
-                const std::int64_t cu = static_cast<std::int64_t>(detail::comp(*qq, uu));
-                const std::int64_t cv = static_cast<std::int64_t>(detail::comp(*qq, vv));
-                if (cu < ulo) ulo = cu;
-                if (cu > uhi) uhi = cu;
-                if (cv < vlo) vlo = cv;
-                if (cv > vhi) vhi = cv;
+            const std::int64_t bu = static_cast<std::int64_t>(detail::comp(b, uu));
+            const std::int64_t cu = static_cast<std::int64_t>(detail::comp(c, uu));
+            if (bu < ulo) ulo = bu;
+            if (bu > uhi) uhi = bu;
+            if (cu < ulo) ulo = cu;
+            if (cu > uhi) uhi = cu;
+            if (have_fc) {
+                if (p_fl[ui] < ulo || p_ce[ui] > uhi) return;
+            } else {
+                if (geom::cmp_axis_int(p, ulo, uu) < 0) return;
+                if (geom::cmp_axis_int(p, uhi, uu) > 0) return;
             }
-            if (geom::cmp_axis_int(p, ulo, uu) < 0) return;
-            if (geom::cmp_axis_int(p, uhi, uu) > 0) return;
-            if (geom::cmp_axis_int(p, vlo, vv) < 0) return;
-            if (geom::cmp_axis_int(p, vhi, vv) > 0) return;
+            const std::int64_t bv = static_cast<std::int64_t>(detail::comp(b, vv));
+            const std::int64_t cv = static_cast<std::int64_t>(detail::comp(c, vv));
+            if (bv < vlo) vlo = bv;
+            if (bv > vhi) vhi = bv;
+            if (cv < vlo) vlo = cv;
+            if (cv > vhi) vhi = cv;
+            if (have_fc) {
+                if (p_fl[vi] < vlo || p_ce[vi] > vhi) return;
+            } else {
+                if (geom::cmp_axis_int(p, vlo, vv) < 0) return;
+                if (geom::cmp_axis_int(p, vhi, vv) > 0) return;
+            }
         }
+
+        geom::PlaneD pl_tmp;
+        const geom::PlaneD& pl =
+            (sup.planes != nullptr) ? sup.planes[j] : (pl_tmp = geom::plane_from_triangle(a, b, c));
+        if (geom::is_degenerate(pl)) return;
 
         if (sup.kept != nullptr) ++*sup.kept;
 
