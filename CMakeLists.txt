@@ -2,7 +2,7 @@
 #
 # Phase 0: 固定幅厳密整数演算と平面ベース述語（docs/SPEC-phase0.md）
 cmake_minimum_required(VERSION 3.20)
-project(Krisite VERSION 0.0.1 LANGUAGES CXX
+project(Krisite VERSION 0.1.0 LANGUAGES CXX
         DESCRIPTION "Exact, plane-based geometry for point clouds and meshes")
 
 # ---- オプション（README.md「CMake オプション」の表）--------------------------
@@ -127,6 +127,37 @@ if(KRISITE_BUILD_TESTS AND KRISITE_BUILD_TESTS_WITH_MANIFOLD)
     else()
         message(FATAL_ERROR "Manifold の LICENSE が見つかりません。")
     endif()
+endif()
+
+# ---- インストール（ヘッダオンリーパッケージ）--------------------------------
+if(CMAKE_CURRENT_SOURCE_DIR STREQUAL CMAKE_SOURCE_DIR)
+    set(_krisite_install_default ON)
+else()
+    set(_krisite_install_default OFF)
+endif()
+option(KRISITE_INSTALL "インストールターゲットを生成する" ${_krisite_install_default})
+if(KRISITE_INSTALL)
+    include(GNUInstallDirs)
+    include(CMakePackageConfigHelpers)
+    install(TARGETS krisite EXPORT KrisiteTargets)
+    install(DIRECTORY include/krisite DESTINATION ${CMAKE_INSTALL_INCLUDEDIR})
+    install(EXPORT KrisiteTargets
+        FILE KrisiteTargets.cmake
+        NAMESPACE Krisite::
+        DESTINATION ${CMAKE_INSTALL_LIBDIR}/cmake/Krisite)
+    write_basic_package_version_file(
+        "${CMAKE_CURRENT_BINARY_DIR}/KrisiteConfigVersion.cmake"
+        VERSION ${PROJECT_VERSION}
+        COMPATIBILITY SameMajorVersion
+        ARCH_INDEPENDENT)
+    file(WRITE "${CMAKE_CURRENT_BINARY_DIR}/KrisiteConfig.cmake"
+        "include(CMakeFindDependencyMacro)\n"
+        "find_dependency(Threads)\n"
+        "include(\"\${CMAKE_CURRENT_LIST_DIR}/KrisiteTargets.cmake\")\n")
+    install(FILES
+        "${CMAKE_CURRENT_BINARY_DIR}/KrisiteConfig.cmake"
+        "${CMAKE_CURRENT_BINARY_DIR}/KrisiteConfigVersion.cmake"
+        DESTINATION ${CMAKE_INSTALL_LIBDIR}/cmake/Krisite)
 endif()
 
 # ---- テスト -----------------------------------------------------------------
