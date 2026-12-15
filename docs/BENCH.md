@@ -3365,7 +3365,7 @@ CP1 500 対から均等抽出した層化 50 対（2K〜196K 三角形/対、Uni
 **測定環境**:
 - Google Colab CPU High-RAM（8 vCPU / 4 物理コア / 50 GiB RAM、`g++ 13.3.0 -O3 -DNDEBUG -ffp-contract=off -pthread`）
 - **Krisite `v0.1.0` 候補**: `perf/step4-v010-opt`（PR #91、`f2f5484`）、`b=21`、`adaptive (d=10, lt=24)` / `d=6`、`to_mesh` 本番設定（`verify_split_manifold=OFF, verify_split_delta=OFF, radial_sort=ON, repair_unresolved=ON`）
-- **EMBER++ `v0.1.0`**: `cetusk/ember-cpp` tag `v0.1.0`（`19371ea`）、CPU モード（`use_gpu=0`、`EMBER_AUTO_LEAF_THRESHOLD`, `max_depth=12`）
+- **[EMBER++](https://github.com/cetusk/ember-cpp) `v0.1.0`**: [`cetusk/ember-cpp`](https://github.com/cetusk/ember-cpp) tag `v0.1.0`（`19371ea`）、CPU モード（`use_gpu=0`、`EMBER_AUTO_LEAF_THRESHOLD`, `max_depth=12`）
 
 ### 1. Step 4 最終最適化の効果（PR #91、交互 A/B・`t=8`・vs `e4b99fc`）
 
