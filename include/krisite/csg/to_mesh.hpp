@@ -40,7 +40,7 @@ namespace krisite::csg {
 /// 出力メッシュ（構成点 + 三角形）。`boolean.hpp` の `BoolMesh` と同じ形です。
 /// **細分した辺 1 本の由来**（`DESIGN-phase5-vertex-level.md` §9.3）。
 struct EdgeSplitSource {
-    std::uint32_t v = 0, w = 0;  ///< 細分した辺の両端（細分の【前】の番号）
+    std::uint32_t v = 0, w = 0;            ///< 細分した辺の両端（細分の【前】の番号）
     PlaneId p1 = kNoPlane, p2 = kNoPlane;  ///< 辺の載る直線を張る 2 枚
     PlaneId p3 = kNoPlane, p4 = kNoPlane;  ///< v だけ / w だけを通る 1 枚ずつ
     std::int8_t sign = 0;                  ///< $Q = P_3 + \mathrm{sign}\cdot P_4$
