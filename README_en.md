@@ -19,9 +19,8 @@ point-cloud compression, meshing, and exact boolean operations.
 **Side-of-plane, orientation and intersection decisions are made in fixed-width exact
 integer arithmetic** — no floating point, no tolerances.
 
-The project is currently in **Phase 5 (Thingi10K validation and performance
-targets)**. [`docs/ROADMAP.md`](docs/ROADMAP.md) is the single source of truth for
-where it stands (Japanese).
+**Phase 5 (Thingi10K validation, holistic optimization, and performance targets) is complete**, and **`v0.1.0`** is released.
+[`docs/ROADMAP.md`](docs/ROADMAP.md) is the single source of truth for project status (Japanese).
 
 ## What exists today
 
@@ -149,6 +148,7 @@ ctest --test-dir build --output-on-failure
 | `KRISITE_DEFAULT_ADAPTIVE` | OFF | Make adaptive subdivision the default |
 | `KRISITE_DEFAULT_THREADS` | 1 | Default for `BoolOptions::threads` |
 | `KRISITE_BUILD_BENCH` | OFF | Build the benchmarks |
+| `KRISITE_INSTALL` | ON when top-level | Generate header-only package install/export targets |
 
 ### Platform validation happens in CI
 
@@ -174,7 +174,8 @@ benchmarks. The operational policy lives in [`docs/ROADMAP.md`](docs/ROADMAP.md)
 | [`docs/DECISION-core-contract.md`](docs/DECISION-core-contract.md) | How the core contract ($n$-ary, WNV, core/post-processing split) was decided |
 | [`docs/LOG-phase3-design.md`](docs/LOG-phase3-design.md) | The deliberation log behind the Phase 3 spec |
 | [`docs/LOG-phase5-checkpoints.md`](docs/LOG-phase5-checkpoints.md) | The Phase 5 checkpoint records |
-| [`docs/BENCH.md`](docs/BENCH.md) | **Benchmarks and measurements** (numbers are authoritative here) |
+| [`docs/BENCH.md`](docs/BENCH.md) | **Benchmarks and measurements** (Thingi10K & EMBER++ comparison; numbers are authoritative here) |
+| [`CHANGELOG.md`](CHANGELOG.md) | Release notes (`v0.1.0`) |
 | [`THIRD_PARTY_LICENSES.md`](THIRD_PARTY_LICENSES.md) | Third-party components and the machinery that enforces their constraints |
 | [`docs/STYLE.md`](docs/STYLE.md) | Coding conventions |
 
@@ -201,10 +202,22 @@ consulted, quoted, or ported.**
 | 2 | Adaptive subdivision, constructed-point reuse, output semantics | Complete (2026-08-28) |
 | 3 | Core redesign ($n$-ary, WNV, local BSP, convex split; single-threaded) | Complete (2026-08-29) |
 | 4 | Parallelism (core + exit; **determinism required**) | Complete (2026-08-29) |
-| **5** | **Thingi10K validation, performance targets** | **In progress** (breakdown below) |
+| **5** | **Thingi10K validation, holistic optimization, performance targets** | **Complete (2026-12-15, `v0.1.0`)** |
 | 6+ | Point-cloud codec, GWN, meshing | Not started |
 
-### Phase 5 breakdown (2026-09-15)
+### Phase 5 completion & EMBER++ comparison (2026-12-15, `v0.1.0`)
+
+- **Thingi10K real-data validation (`b=21, d=6, t=8, verify_delta=1`)**:
+  - **CP1 (all 500 pairs, 1,500 ops)**: **500/500 passed, 0 failures, 0 stops, 500/500 bit-exact hash match**, total **37.2 min** (**3.77×** faster than pre-optimization 140.3 min).
+  - **CP2b / CP3**: Against the 295/295 passing baselines, 15/15 stratified pairs each (including vertex-level pinch-repaired cases) verified **100% pass and bit-exact**.
+  - **CP4 production benchmark (50 stratified CP1 pairs, verification OFF, Union, Colab 4 physical cores / 8 vCPU)**: `boolean` **p50 = 436.9 ms**, `to_mesh` **p50 = 153.3 ms**, verify ON/OFF ratio `1.00–1.10×`.
+- **Krisite `v0.1.0` vs EMBER++ `v0.1.0` head-to-head (same VM, CPU `t=8`, Union, volume rel. error ≤ `2.0e-14`)**:
+  - `Torus20K` (20K tris): Krisite `bool` **216.8 ms** (full manifold **355.6 ms**) vs EMBER++ `compute` 799.7 ms (total 816.7 ms) → **3.69×** soup / **2.30×** total.
+  - `Torus100K` (100K tris): Krisite `bool` **750.6 ms** (full manifold **1,307.8 ms**) vs EMBER++ `compute` 4,781.2 ms (total 4,843.8 ms) → **6.37×** soup / **3.70×** total.
+  - `Chain3 (A∪B)\C` (24K tris chained): Krisite `bool` **541.0 ms** (full manifold **751.3 ms**) vs EMBER++ 2,031.1 ms (total 2,090.8 ms) → **3.75×** soup / **2.78×** total.
+  - All 8/8 Krisite outputs verified **edge- & vertex-manifold and consistently oriented** (EMBER++ `v0.1.0` outputs fan-triangulated soup and additionally offers an optional CUDA GPU backend). Full tables in [`docs/BENCH.md`](docs/BENCH.md).
+
+#### Historical Phase 5 progress log (2026-09-15)
 
 **Correctness first, performance second** — the order matters.
 **The CP2/CP3 stratified runs and an additional five-pair GMP diagnostic are finished,

@@ -17,7 +17,7 @@
 
 **固定幅整数の厳密演算による、平面の側・向き・交差の判定です**（浮動小数点や許容誤差を使わない）。
 
-現在は **Phase 5（Thingi10K での実データ検証・性能目標）**を進めています。
+現在は **Phase 5（Thingi10K 実データ検証・全体最適化・性能目標）を完了し、`v0.1.0` をリリースしています**。
 現在地は [`docs/ROADMAP.md`](docs/ROADMAP.md) が唯一の情報源です。
 
 ## いま提供しているもの
@@ -141,6 +141,7 @@ ctest --test-dir build --output-on-failure
 | `KRISITE_DEFAULT_ADAPTIVE` | OFF | ブール演算の既定を適応分割にする |
 | `KRISITE_DEFAULT_THREADS` | 1 | `BoolOptions::threads` の既定 |
 | `KRISITE_BUILD_BENCH` | OFF | ベンチマークのビルド |
+| `KRISITE_INSTALL` | トップレベル時 ON | ヘッダオンリーパッケージのインストールターゲットを生成 |
 
 ### プラットフォーム検証は CI で行います
 
@@ -166,7 +167,8 @@ Linux(GCC/Clang) / macOS(Apple Silicon) / Windows(MSVC) × `b = 21, 26` のマ�
 | [`docs/DECISION-core-contract.md`](docs/DECISION-core-contract.md) | 中核の契約（$n$ 項・WNV・中核と後処理の分離）を決めた経緯 |
 | [`docs/LOG-phase3-design.md`](docs/LOG-phase3-design.md) | Phase 3 の仕様を決めるまでの議論ログ |
 | [`docs/LOG-phase5-checkpoints.md`](docs/LOG-phase5-checkpoints.md) | Phase 5 のチェックポイントの記録 |
-| [`docs/BENCH.md`](docs/BENCH.md) | **ベンチマークと実測値**（数値はここが正） |
+| [`docs/BENCH.md`](docs/BENCH.md) | **ベンチマークと実測値**（Thingi10K・EMBER++ 比較を含む。数値はここが正） |
+| [`CHANGELOG.md`](CHANGELOG.md) | リリースノート（`v0.1.0`） |
 | [`THIRD_PARTY_LICENSES.md`](THIRD_PARTY_LICENSES.md) | 第三者コンポーネントの扱いと、それを機構で保証する仕組み |
 | [`docs/STYLE.md`](docs/STYLE.md) | コーディング規約 |
 | [`assets/BRAND.md`](assets/BRAND.md) | ロゴとテーマカラーの定義 |
@@ -192,10 +194,22 @@ Manifold（Apache-2.0）は**テストの正解器としてのみ**使い、既�
 | 2 | 適応分割・構成点の保持・意味論の確定 | 完了（2026-08-28） |
 | 3 | 中核の再設計（$n$ 項、WNV、局所 BSP、凸分割。単スレッド） | 完了（2026-08-29） |
 | 4 | 並列化（中核 + 出口。**決定性を要求**） | 完了（2026-08-29） |
-| **5** | **実データ検証（Thingi10K）・性能目標** | **進行中**（内訳は下記） |
+| **5** | **実データ検証（Thingi10K）・全体最適化・性能目標** | **完了（2026-12-15、`v0.1.0`）** |
 | 6+ | 点群コーデック、GWN、メッシュ化 | 未着手 |
 
-### Phase 5 の内訳（2026-09-15）
+### Phase 5 完了結果と EMBER++ 比較（2026-12-15、`v0.1.0`）
+
+- **Thingi10K 実データ検証（`b=21, d=6, t=8, verify_delta=1`）**:
+  - **CP1（全 500 対・1,500 演算）**: **500/500 成功・失敗 0・停止 0・500/500 ビット完全一致**、総所要時間 **37.2 分**（最適化前 140.3 分から **3.77× 短縮**）。
+  - **CP2b / CP3**: 基準 295/295 成功ログに対し、最新版で各層化 15 対（頂点細分修復ケース含む）が **15/15 成功・15/15 ビット完全一致**。
+  - **CP4 本番計測（層化 50 対・検算 OFF・Union・Colab 4 物理コア / 8 vCPU）**: 中核 `boolean` **p50 = 436.9 ms**、出口 `to_mesh` **p50 = 153.3 ms**、検算 ON/OFF 比 `1.00–1.10×`。
+- **Krisite `v0.1.0` vs EMBER++ `v0.1.0` 同一 VM 比較（CPU `t=8`、Union、体積相対誤差 ≤ `2.0e-14`）**:
+  - `Torus20K`（20K 面）: Krisite `bool` **216.8 ms**（多様体合計 **355.6 ms**） vs EMBER++ `compute` 799.7 ms（合計 816.7 ms）→ スープ **3.69×** / 合計 **2.30×**。
+  - `Torus100K`（100K 面）: Krisite `bool` **750.6 ms**（多様体合計 **1,307.8 ms**） vs EMBER++ `compute` 4,781.2 ms（合計 4,843.8 ms）→ スープ **6.37×** / 合計 **3.70×**。
+  - `Chain3 (A∪B)\C`（24K 面 3 項連鎖）: Krisite `bool` **541.0 ms**（多様体合計 **751.3 ms**） vs EMBER++ 2,031.1 ms（合計 2,090.8 ms）→ スープ **3.75×** / 合計 **2.78×**。
+  - 全 8 ケースで Krisite 出力は **辺・頂点多様体かつ向き整合（MANIFOLD）**（EMBER++ `v0.1.0` は扇三角形化スープ出力・別途 CUDA GPU バックエンド対応）。詳細は [`docs/BENCH.md`](docs/BENCH.md)。
+
+#### 過去の Phase 5 経過記録（2026-09-15）
 
 **正しさを先に、性能を後に**という順序です。
 **CP2・CP3 の層化標本の実行と、追加の 5 対の GMP 診断を終え、保存数値の整合を照合しました。**
