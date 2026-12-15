@@ -1064,6 +1064,31 @@ inline arith::fixed_int<limbs::kOrient2dH> orient2d_h_value(const IPoint& a, con
 /// 軸 `along` に沿って投影した 2D の向き。-1 / 0 / +1。
 inline int orient2d_h(const IPoint& a, const IPoint& b, const HPointD& p, Axis along) noexcept {
     KRISITE_CHECK(!arith::is_zero(p.w), "orient2d_h: HPoint の w == 0");
+#if !defined(KRISITE_COUNT_PREDICATES)
+    {
+        const Axis u = (along == Axis::X) ? Axis::Y : (along == Axis::Y) ? Axis::Z : Axis::X;
+        const Axis v = (along == Axis::X) ? Axis::Z : (along == Axis::Y) ? Axis::X : Axis::Y;
+        const std::int64_t au = static_cast<std::int64_t>(detail::icomp(a, u));
+        const std::int64_t av = static_cast<std::int64_t>(detail::icomp(a, v));
+        const std::int64_t du = static_cast<std::int64_t>(detail::icomp(b, u)) - au;
+        const std::int64_t dv = static_cast<std::int64_t>(detail::icomp(b, v)) - av;
+        // 3 項展開: du * pv - dv * pu + (dv * au - du * av) * pw（cw は b<=30 で int64 厳密）
+        const std::int64_t cw = dv * au - du * av;
+        const double pu = detail::to_double_approx(detail::hcomp(p, u));
+        const double pv = detail::to_double_approx(detail::hcomp(p, v));
+        const double pw = detail::to_double_approx(p.w);
+        const double t0 = static_cast<double>(du) * pv;
+        const double t1 = -static_cast<double>(dv) * pu;
+        const double t2 = static_cast<double>(cw) * pw;
+        const double sum = (t0 + t1) + t2;
+        const double mag = (std::fabs(t0) + std::fabs(t1)) + std::fabs(t2);
+        constexpr double kO2hEps = 64.0 * 1.1102230246251565e-16;
+        if (std::isfinite(mag) && std::fabs(sum) > kO2hEps * mag) {
+            const int sw = (pw > 0.0) ? 1 : -1;
+            return (sum > 0.0) ? sw : -sw;
+        }
+    }
+#endif
     return arith::sign(orient2d_h_value(a, b, p, along)) * arith::sign(p.w);
 }
 

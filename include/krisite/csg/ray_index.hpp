@@ -93,6 +93,15 @@ inline constexpr std::size_t kRayIndexMaxLevelsDecl = 12;
 
 class RayIndex {
 public:
+    /// 候補三角形番号と射影・進行軸の整数箱を連続配置した項目（ランダムメモリアクセスを回避）。
+    struct RayItem {
+        std::uint32_t tri;
+        std::int32_t amax;
+        std::int32_t ulo;
+        std::int32_t uhi;
+        std::int32_t vlo;
+        std::int32_t vhi;
+    };
     /// 三角形を入れる段は「覆うセルがこれ以下になる最小の段」です。
     ///
     /// **各軸 2 セル以下 = 2×2。** どの段でも 1 枚あたり 4 項目以下なので、
@@ -220,25 +229,45 @@ public:
             L.fill.assign(L.offsets.begin(), L.offsets.end() - 1);
         }
         for (std::size_t j = 0; j < n_tri_; ++j) {
+            const mesh::Tri& t = m.triangles[j];
+            const geom::IPoint& pa = m.vertices[t[0]];
+            const geom::IPoint& pb = m.vertices[t[1]];
+            const geom::IPoint& pc = m.vertices[t[2]];
+            std::int32_t amax = detail::comp(pa, along_);
+            const std::int32_t ab1 = detail::comp(pb, along_);
+            const std::int32_t ac1 = detail::comp(pc, along_);
+            if (ab1 > amax) amax = ab1;
+            if (ac1 > amax) amax = ac1;
+            std::int32_t ulo = detail::comp(pa, u_), uhi = ulo;
+            const std::int32_t bu = detail::comp(pb, u_), cu = detail::comp(pc, u_);
+            if (bu < ulo) ulo = bu;
+            if (bu > uhi) uhi = bu;
+            if (cu < ulo) ulo = cu;
+            if (cu > uhi) uhi = cu;
+            std::int32_t vlo = detail::comp(pa, v_), vhi = vlo;
+            const std::int32_t bv = detail::comp(pb, v_), cv = detail::comp(pc, v_);
+            if (bv < vlo) vlo = bv;
+            if (bv > vhi) vhi = bv;
+            if (cv < vlo) vlo = cv;
+            if (cv > vhi) vhi = cv;
+            const RayItem item{static_cast<std::uint32_t>(j), amax, ulo, uhi, vlo, vhi};
+
             if (lv[j] == kFineAll) {
                 Level& L0 = levels_[0];
                 for (std::uint32_t kv = lvv[j]; kv <= hv[j]; ++kv) {
                     for (std::uint32_t ku = lu[j]; ku <= hu[j]; ++ku) {
-                        L0.items[L0.fill[cell_at(0, ku, kv)]++] = static_cast<std::uint32_t>(j);
+                        L0.items[L0.fill[cell_at(0, ku, kv)]++] = item;
                     }
                 }
                 continue;
             }
             const std::uint32_t l = lv[j];
-            const std::uint32_t a = lu[j] >> l, b = hu[j] >> l, c = lvv[j] >> l, d = hv[j] >> l;
             Level& L = levels_[l];
-            const auto put = [&](std::uint32_t ku, std::uint32_t kv) {
-                L.items[L.fill[cell_at(l, ku, kv)]++] = static_cast<std::uint32_t>(j);
-            };
-            put(a, c);
-            if (b != a) put(b, c);
-            if (d != c) put(a, d);
-            if (b != a && d != c) put(b, d);
+            const std::uint32_t a = lu[j] >> l, b = hu[j] >> l, c = lvv[j] >> l, d = hv[j] >> l;
+            L.items[L.fill[cell_at(l, a, c)]++] = item;
+            if (b != a) L.items[L.fill[cell_at(l, b, c)]++] = item;
+            if (d != c) L.items[L.fill[cell_at(l, a, d)]++] = item;
+            if (b != a && d != c) L.items[L.fill[cell_at(l, b, d)]++] = item;
         }
         for (Level& L : levels_) L.fill.clear();
     }
@@ -309,9 +338,12 @@ public:
     ///
     /// 段は互いに素なので、段ごとの区間を k 路マージするだけで昇順になります。
     template <class Point>
-    void candidates(const Point& p, const std::uint32_t** first, const std::uint32_t** last) const {
-        const std::uint32_t ku0 = locate(p, u_, u0_, du0_);
-        const std::uint32_t kv0 = locate(p, v_, v0_, dv0_);
+    void candidates(const Point& p, const RayItem** first, const RayItem** last,
+                    bool have_fc = false, const std::int64_t* p_fl = nullptr) const {
+        const std::uint32_t ku0 =
+            have_fc ? cell0(p_fl[static_cast<int>(u_)], u0_, du0_) : locate(p, u_, u0_, du0_);
+        const std::uint32_t kv0 =
+            have_fc ? cell0(p_fl[static_cast<int>(v_)], v0_, dv0_) : locate(p, v_, v0_, dv0_);
         for (std::uint32_t l = 0; l < levels_.size(); ++l) {
             const Level& L = levels_[l];
             const std::size_t c = cell_at(l, ku0 >> l, kv0 >> l);
@@ -325,7 +357,8 @@ private:
     std::size_t fine_cap_ = 0;
     struct Level {
         std::uint32_t res = 1;
-        std::vector<std::uint32_t> offsets, items, fill;
+        std::vector<std::uint32_t> offsets, fill;
+        std::vector<RayItem> items;
     };
 
     static std::int64_t span_step(std::int64_t span, std::uint32_t r) noexcept {

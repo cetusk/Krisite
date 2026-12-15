@@ -705,22 +705,43 @@ inline SoupMesh to_mesh(const PolySoup& s, const ToMeshOptions& opt = {},
             std::sort(g_order.begin() + static_cast<std::ptrdiff_t>(cuts[c]),
                       g_order.begin() + static_cast<std::ptrdiff_t>(cuts[c + 1]), cmp_grp);
         });
+        std::vector<std::uint32_t> g_tmp(g_order.size());
         for (std::size_t step = 1; step < chunks; step <<= 1) {
-            for (std::size_t c = 0; c + step < chunks; c += step * 2) {
+            const std::size_t stride = step * 2;
+            const std::size_t npairs = (chunks + stride - 1) / stride;
+            auto merge_pair = [&](std::size_t p, unsigned) {
+                const std::size_t c = p * stride;
                 const std::size_t lo = cuts[c];
+                if (c + step >= chunks) {
+                    const std::size_t hi = cuts[chunks];
+                    std::copy(g_order.begin() + static_cast<std::ptrdiff_t>(lo),
+                              g_order.begin() + static_cast<std::ptrdiff_t>(hi),
+                              g_tmp.begin() + static_cast<std::ptrdiff_t>(lo));
+                    return;
+                }
                 const std::size_t mid = cuts[c + step];
-                const std::size_t hi = cuts[std::min(c + step * 2, chunks)];
-                std::inplace_merge(g_order.begin() + static_cast<std::ptrdiff_t>(lo),
-                                   g_order.begin() + static_cast<std::ptrdiff_t>(mid),
-                                   g_order.begin() + static_cast<std::ptrdiff_t>(hi), cmp_grp);
+                const std::size_t hi = cuts[std::min(c + stride, chunks)];
+                std::merge(g_order.begin() + static_cast<std::ptrdiff_t>(lo),
+                           g_order.begin() + static_cast<std::ptrdiff_t>(mid),
+                           g_order.begin() + static_cast<std::ptrdiff_t>(mid),
+                           g_order.begin() + static_cast<std::ptrdiff_t>(hi),
+                           g_tmp.begin() + static_cast<std::ptrdiff_t>(lo), cmp_grp);
+            };
+            if (npairs > 1) {
+                pool.run(npairs, merge_pair, 1);
+            } else {
+                merge_pair(0, 0u);
             }
+            g_order.swap(g_tmp);
         }
     } else {
         std::sort(g_order.begin(), g_order.end(), cmp_grp);
     }
 
     std::vector<std::uint32_t> grp_to_vid(groups.size());
+    std::vector<geom::detail::ApproxPt> out_approx;
     out.vertices.reserve(groups.size());
+    out_approx.reserve(groups.size());
     out.vertex_key.reserve(groups.size());
     out.vertex_merged.reserve(groups.size());
     for (std::uint32_t vid = 0; vid < static_cast<std::uint32_t>(g_order.size()); ++vid) {
@@ -728,6 +749,7 @@ inline SoupMesh to_mesh(const PolySoup& s, const ToMeshOptions& opt = {},
         grp_to_vid[g_order[vid]] = vid;
         if (mg.best_id != mg.first_id) ++st.canonical_swaps;
         out.vertices.push_back(points[mg.best_id]);
+        out_approx.push_back(approx[mg.best_id]);
         out.vertex_key.push_back(point_key[mg.best_id]);
         out.vertex_merged.push_back(mg.count);
         if (mg.count > 1) st.merged_by_value += (mg.count - 1);
@@ -759,7 +781,7 @@ inline SoupMesh to_mesh(const PolySoup& s, const ToMeshOptions& opt = {},
         }
         used_cell_index = cell_index.build(s.table, out.vertices, box, sup, cdep, &pool,
                                            &st.cell_index_locate_tests, &st.cell_index_group_tests,
-                                           opt.sort_candidates);
+                                           opt.sort_candidates, out_approx.data());
     }
     if (!used_cell_index) {
         std::vector<PlaneId> sup;
@@ -799,7 +821,7 @@ inline SoupMesh to_mesh(const PolySoup& s, const ToMeshOptions& opt = {},
             const auto t0 = opt.time_stages ? Clock::now() : Clock::time_point{};
             const TPolygon tp = insert_t_vertices_with(
                 s.table, out.vertices, *cand, edge, poly, &t, nullptr, opt.scan_per_edge,
-                opt.count_box_reject, used_cell_index && cell_index.sorted());
+                opt.count_box_reject, used_cell_index && cell_index.sorted(), out_approx.data());
             const auto t1 = opt.time_stages ? Clock::now() : Clock::time_point{};
             fan_triangulate(tp, poly_tris[pi], &t, opt.general_triangulation);
             if (opt.time_stages) {

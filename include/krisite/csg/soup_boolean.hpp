@@ -2263,23 +2263,123 @@ inline PolySoup boolean(const PolySoup& X, const PolySoup& Y, BoolOp op, const B
         st.stitch_boundary_classes = bd.size();
         st.ms_st_points = std::chrono::duration<double, std::milli>(Clock::now() - t_p0).count();
         const auto t_p1 = Clock::now();
-        std::sort(bd.begin(), bd.end(),
-                  [](const BdRef& a, const BdRef& b) { return geom::lex_less(*a.p, *b.p); });
+        std::size_t merged_across = 0;
+        bool hashed_ok = false;
+#if !defined(KRISITE_COUNT_PREDICATES)
+        if (bd.size() >= 256) {
+            const std::size_t n_bd = bd.size();
+            std::vector<std::uint64_t> bd_hash(n_bd);
+            std::vector<char> bd_hashed(n_bd);
+            const auto hash_work = [&](std::size_t i, unsigned) {
+                std::uint64_t h = 0;
+                bd_hashed[i] = geom::detail::hpoint_projective_hash(*bd[i].p, &h) ? 1 : 0;
+                bd_hash[i] = h;
+            };
+            if (nthreads > 1) {
+                pool.run(n_bd, hash_work);
+            } else {
+                for (std::size_t i = 0; i < n_bd; ++i) hash_work(i, 0u);
+            }
+            bool any_unhashed = false;
+            for (std::size_t i = 0; i < n_bd; ++i) {
+                if (!bd_hashed[i]) {
+                    any_unhashed = true;
+                    break;
+                }
+            }
+            if (!any_unhashed) {
+                hashed_ok = true;
+                std::size_t n_shards = 1;
+                if (nthreads > 1 && n_bd >= 2048) {
+                    while (n_shards < 256 && n_shards * 2 <= static_cast<std::size_t>(nthreads) * 2)
+                        n_shards <<= 1;
+                }
+                const std::size_t shard_mask = n_shards - 1;
+                std::vector<std::vector<std::uint32_t>> shard_ids(n_shards);
+                for (std::size_t s = 0; s < n_shards; ++s) {
+                    shard_ids[s].reserve(n_bd / n_shards + 16);
+                }
+                for (std::uint32_t i = 0; i < static_cast<std::uint32_t>(n_bd); ++i) {
+                    shard_ids[static_cast<std::size_t>(bd_hash[i] >> 56) & shard_mask].push_back(i);
+                }
+                std::vector<std::size_t> shard_merged(n_shards, 0);
+                const auto dedup_bd_shard = [&](std::size_t sidx, unsigned) {
+                    const auto& ids = shard_ids[sidx];
+                    if (ids.empty()) return;
+                    struct Slot {
+                        std::uint64_t hash = 0;
+                        std::uint32_t g = 0xFFFFFFFFu;
+                    };
+                    struct Grp {
+                        std::uint32_t rep;
+                        std::uint64_t min_lab;
+                    };
+                    std::size_t cap = 16;
+                    while (cap < ids.size() * 2) cap <<= 1;
+                    std::vector<Slot> tab(cap);
+                    const std::size_t mask = cap - 1;
+                    std::vector<Grp> grps;
+                    grps.reserve(ids.size());
+                    std::vector<std::uint32_t> local_grp(ids.size());
+                    for (std::size_t idx = 0; idx < ids.size(); ++idx) {
+                        const std::uint32_t bi = ids[idx];
+                        const std::uint64_t h = bd_hash[bi];
+                        std::size_t pos = static_cast<std::size_t>(h) & mask;
+                        std::uint32_t found = 0xFFFFFFFFu;
+                        while (true) {
+                            const Slot& sl = tab[pos];
+                            if (sl.g == 0xFFFFFFFFu) break;
+                            if (sl.hash == h && geom::h_equal(*bd[grps[sl.g].rep].p, *bd[bi].p)) {
+                                found = sl.g;
+                                break;
+                            }
+                            pos = (pos + 1) & mask;
+                        }
+                        if (found == 0xFFFFFFFFu) {
+                            const auto gid = static_cast<std::uint32_t>(grps.size());
+                            grps.push_back(Grp{bi, bd[bi].lab});
+                            tab[pos] = Slot{h, gid};
+                            local_grp[idx] = gid;
+                        } else {
+                            if (bd[bi].lab < grps[found].min_lab) grps[found].min_lab = bd[bi].lab;
+                            local_grp[idx] = found;
+                        }
+                    }
+                    for (std::size_t idx = 0; idx < ids.size(); ++idx) {
+                        const std::uint64_t lab = bd[ids[idx]].lab;
+                        cls_lab[lab >> 32][lab & 0xffffffffu] = grps[local_grp[idx]].min_lab;
+                    }
+                    shard_merged[sidx] = ids.size() - grps.size();
+                };
+                if (n_shards > 1) {
+                    pool.run(n_shards, dedup_bd_shard, 1);
+                } else {
+                    dedup_bd_shard(0, 0u);
+                }
+                for (std::size_t s = 0; s < n_shards; ++s) merged_across += shard_merged[s];
+            }
+        }
+#endif
+        if (!hashed_ok) {
+            std::sort(bd.begin(), bd.end(),
+                      [](const BdRef& a, const BdRef& b) { return geom::lex_less(*a.p, *b.p); });
+        }
         st.ms_st_sort = std::chrono::duration<double, std::milli>(Clock::now() - t_p1).count();
         const auto t_p2 = Clock::now();
-        std::size_t merged_across = 0;
-        for (std::size_t i = 0; i < bd.size();) {
-            std::size_t j = i;
-            std::uint64_t mn = bd[i].lab;
-            while (j < bd.size() && geom::h_equal(*bd[i].p, *bd[j].p)) {
-                mn = std::min(mn, bd[j].lab);
-                ++j;
+        if (!hashed_ok) {
+            for (std::size_t i = 0; i < bd.size();) {
+                std::size_t j = i;
+                std::uint64_t mn = bd[i].lab;
+                while (j < bd.size() && geom::h_equal(*bd[i].p, *bd[j].p)) {
+                    mn = std::min(mn, bd[j].lab);
+                    ++j;
+                }
+                for (std::size_t k = i; k < j; ++k) {
+                    cls_lab[bd[k].lab >> 32][bd[k].lab & 0xffffffffu] = mn;
+                }
+                merged_across += (j - i - 1);
+                i = j;
             }
-            for (std::size_t k = i; k < j; ++k) {
-                cls_lab[bd[k].lab >> 32][bd[k].lab & 0xffffffffu] = mn;
-            }
-            merged_across += (j - i - 1);
-            i = j;
         }
         st.merged_by_value += merged_across;
         st.merged_points = n_cls - merged_across;
@@ -2313,30 +2413,122 @@ inline PolySoup boolean(const PolySoup& X, const PolySoup& Y, BoolOp op, const B
     //
     // **`RegionKey2` に統一して持ちます。** 従来の鍵は、
     // **頂点 ID の列を `cutbits` の位置に詰めて**表します（型を 2 つ持たないため）。
-    KRISITE_ALLOC_TAG(8);  // 重複の仕分け（regions の map。鍵に vector）
+    KRISITE_ALLOC_TAG(8);  // 重複の仕分け
     std::map<detail::RegionKey2, std::vector<std::size_t>> regions;
-    for (std::size_t fi = 0; fi < frags.size(); ++fi) {
-#if defined(KRISITE_FRAGMENT_CUTBITS)
-        if (use_cuts) {
-            if (vertex_count(frags[fi]) < 3) continue;
-            regions[detail::RegionKey2{detail::cell_key(frag_cell[fi]), frags[fi].support,
-                                       frags[fi].cutbits, frags[fi].ncuts}]
-                .push_back(fi);
+    std::vector<std::size_t> region_pick;
+    std::vector<std::size_t> region_cnt;
+    const bool fast_regions = (!use_cuts && !opt.verify_region_key);
+    if (fast_regions) {
+        const std::size_t nf = frags.size();
+        std::vector<std::uint32_t> frag_ulen(nf, 0);
+        const auto norm_lab = [&](std::size_t fi, unsigned) {
+            const std::uint32_t b = lab_off[fi];
+            const std::uint32_t e = lab_off[fi + 1];
+            if (e - b < 3) return;
+            auto it_b = lab_items.begin() + static_cast<std::ptrdiff_t>(b);
+            auto it_e = lab_items.begin() + static_cast<std::ptrdiff_t>(e);
+            std::sort(it_b, it_e);
+            auto it_u = std::unique(it_b, it_e);
+            frag_ulen[fi] = static_cast<std::uint32_t>(it_u - it_b);
+        };
+        if (nthreads > 1 && nf >= 512) {
+            pool.run(nf, norm_lab);
         } else {
+            for (std::size_t fi = 0; fi < nf; ++fi) norm_lab(fi, 0u);
+        }
+        std::vector<std::uint32_t> reg_fi;
+        reg_fi.reserve(nf);
+        for (std::uint32_t fi = 0; fi < static_cast<std::uint32_t>(nf); ++fi) {
+            if (frag_ulen[fi] > 0) reg_fi.push_back(fi);
+        }
+        const auto same_key = [&](std::uint32_t a, std::uint32_t b) noexcept -> bool {
+            if (frags[a].support != frags[b].support) return false;
+            const std::uint32_t la = frag_ulen[a];
+            if (la != frag_ulen[b]) return false;
+            const std::uint64_t* pa = lab_items.data() + lab_off[a];
+            const std::uint64_t* pb = lab_items.data() + lab_off[b];
+            for (std::uint32_t i = 0; i < la; ++i) {
+                if (pa[i] != pb[i]) return false;
+            }
+            return true;
+        };
+        const auto cmp_reg = [&](std::uint32_t a, std::uint32_t b) noexcept -> bool {
+            if (frags[a].support != frags[b].support) return frags[a].support < frags[b].support;
+            const std::uint32_t la = frag_ulen[a];
+            const std::uint32_t lb = frag_ulen[b];
+            const std::uint32_t lm = (la < lb) ? la : lb;
+            const std::uint64_t* pa = lab_items.data() + lab_off[a];
+            const std::uint64_t* pb = lab_items.data() + lab_off[b];
+            for (std::uint32_t i = 0; i < lm; ++i) {
+                if (pa[i] != pb[i]) return pa[i] < pb[i];
+            }
+            if (la != lb) return la < lb;
+            if (frag_src[a] != frag_src[b]) return frag_src[a] < frag_src[b];
+            if (frag_tag[a] != frag_tag[b]) return frag_tag[a] < frag_tag[b];
+            return a < b;
+        };
+        const std::size_t nplanes = out.table.size();
+        if (nthreads > 1 && reg_fi.size() >= 2048 && nplanes > 0) {
+            const std::size_t nb =
+                std::min<std::size_t>(static_cast<std::size_t>(nthreads) * 4, nplanes);
+            auto bkt_of = [nb, nplanes](PlaneId sup) noexcept -> std::size_t {
+                const std::size_t b = static_cast<std::size_t>(
+                    (static_cast<std::uint64_t>(sup) * nb) / static_cast<std::uint64_t>(nplanes));
+                return (b < nb) ? b : (nb - 1);
+            };
+            std::vector<std::size_t> b_cnt(nb, 0);
+            for (std::uint32_t fi : reg_fi) ++b_cnt[bkt_of(frags[fi].support)];
+            std::vector<std::size_t> b_off(nb + 1, 0);
+            for (std::size_t b = 0; b < nb; ++b) b_off[b + 1] = b_off[b] + b_cnt[b];
+            std::vector<std::size_t> b_pos(b_off.begin(),
+                                           b_off.begin() + static_cast<std::ptrdiff_t>(nb));
+            std::vector<std::uint32_t> sorted_fi(reg_fi.size());
+            for (std::uint32_t fi : reg_fi) sorted_fi[b_pos[bkt_of(frags[fi].support)]++] = fi;
+            pool.run(
+                nb,
+                [&](std::size_t b, unsigned) {
+                    std::sort(sorted_fi.begin() + static_cast<std::ptrdiff_t>(b_off[b]),
+                              sorted_fi.begin() + static_cast<std::ptrdiff_t>(b_off[b + 1]),
+                              cmp_reg);
+                },
+                1);
+            reg_fi.swap(sorted_fi);
+        } else {
+            std::sort(reg_fi.begin(), reg_fi.end(), cmp_reg);
+        }
+        region_pick.reserve(reg_fi.size());
+        region_cnt.reserve(reg_fi.size());
+        for (std::size_t i = 0; i < reg_fi.size();) {
+            std::size_t j = i + 1;
+            while (j < reg_fi.size() && same_key(reg_fi[i], reg_fi[j])) ++j;
+            region_pick.push_back(reg_fi[i]);
+            region_cnt.push_back(j - i);
+            i = j;
+        }
+    } else {
+        for (std::size_t fi = 0; fi < frags.size(); ++fi) {
+#if defined(KRISITE_FRAGMENT_CUTBITS)
+            if (use_cuts) {
+                if (vertex_count(frags[fi]) < 3) continue;
+                regions[detail::RegionKey2{detail::cell_key(frag_cell[fi]), frags[fi].support,
+                                           frags[fi].cutbits, frags[fi].ncuts}]
+                    .push_back(fi);
+            } else {
 #else
-        {
-#endif
-            const std::size_t nv = lab_off[fi + 1] - lab_off[fi];
-            if (nv < 3) continue;
-            std::vector<std::uint64_t> packed(lab_items.begin() + lab_off[fi],
-                                              lab_items.begin() + lab_off[fi + 1]);
-            std::sort(packed.begin(), packed.end());
-            packed.erase(std::unique(packed.begin(), packed.end()), packed.end());
-            const auto np = static_cast<std::uint32_t>(packed.size());
             {
-                KRISITE_ALLOC_TAG(16);  // 仕分け: map の節点と値の vector
-                regions[detail::RegionKey2{0, frags[fi].support, std::move(packed), np}].push_back(
-                    fi);
+#endif
+                const std::size_t nv = lab_off[fi + 1] - lab_off[fi];
+                if (nv < 3) continue;
+                std::vector<std::uint64_t> packed(lab_items.begin() + lab_off[fi],
+                                                  lab_items.begin() + lab_off[fi + 1]);
+                std::sort(packed.begin(), packed.end());
+                packed.erase(std::unique(packed.begin(), packed.end()), packed.end());
+                const auto np = static_cast<std::uint32_t>(packed.size());
+                {
+                    KRISITE_ALLOC_TAG(16);  // 仕分け: map の節点と値の vector
+                    regions[detail::RegionKey2{0, frags[fi].support, std::move(packed), np}]
+                        .push_back(fi);
+                }
             }
         }
     }
@@ -2540,10 +2732,24 @@ inline PolySoup boolean(const PolySoup& X, const PolySoup& Y, BoolOp op, const B
 
     // **順序非依存の検査**（§14 の CP3 の判定）。分類が可変な共有状態に依存していれば、
     // 逆順にすると結果が変わります。依存していなければ幾何の多重集合は同じです。
-    std::vector<const std::pair<const detail::RegionKey2, std::vector<std::size_t>>*> region_order;
-    region_order.reserve(regions.size());
-    for (const auto& kv : regions) region_order.push_back(&kv);
-    if (opt.reverse_regions) std::reverse(region_order.begin(), region_order.end());
+    if (!fast_regions) {
+        region_pick.reserve(regions.size());
+        region_cnt.reserve(regions.size());
+        for (const auto& kv : regions) {
+            const std::size_t p = *std::min_element(
+                kv.second.begin(), kv.second.end(), [&](std::size_t a, std::size_t b) {
+                    return std::make_tuple(frag_src[a], frag_tag[a], a) <
+                           std::make_tuple(frag_src[b], frag_tag[b], b);
+                });
+            region_pick.push_back(p);
+            region_cnt.push_back(kv.second.size());
+        }
+    }
+    if (opt.reverse_regions) {
+        std::reverse(region_pick.begin(), region_pick.end());
+        std::reverse(region_cnt.begin(), region_cnt.end());
+    }
+    const auto& region_order = region_pick;
 
     // **分類も並列です**（`SPEC-phase4.md` §2）。領域は互いに独立で、
     // source メッシュへの読み取り専用アクセスしかありません。
@@ -2593,7 +2799,7 @@ inline PolySoup boolean(const PolySoup& X, const PolySoup& Y, BoolOp op, const B
     pool.run(region_order.size(), [&](std::size_t ri, unsigned tid) {
         KRISITE_ALLOC_TAG(9);  // 分類の準備（代表の選択、巻き数の器）
         ClTimer clt{opt.measure_classify, tl_cl[tid], Clock::now(), 0};
-        const auto* kvp = region_order[ri];
+
 #if defined(KRISITE_MUTATION_SHARE_STATS)
         BoolStats& st = tl_stats2[0];
 #else
@@ -2636,14 +2842,9 @@ inline PolySoup boolean(const PolySoup& X, const PolySoup& Y, BoolOp op, const B
             }
         } pred_guard{st, pc_side0, pc_i30, pc_w0};
 #endif
-        const auto& kv = *kvp;
         // 同じ領域に複数の断片が載っていても、出力するのは 1 枚です（§5.4.1）。
         // **巻き数は source のメッシュから決まる**ので、どの断片を代表に取っても同じです。
-        const std::size_t pick = *std::min_element(
-            kv.second.begin(), kv.second.end(), [&](std::size_t a, std::size_t b) {
-                return std::make_tuple(frag_src[a], frag_tag[a], a) <
-                       std::make_tuple(frag_src[b], frag_tag[b], b);
-            });
+        const std::size_t pick = region_pick[ri];
         const Fragment& f = frags[pick];
         const geom::PlaneD& refpl = out.table.at(f.support);
 
@@ -2730,7 +2931,7 @@ inline PolySoup boolean(const PolySoup& X, const PolySoup& Y, BoolOp op, const B
 #if defined(KRISITE_DEBUG_SOUP)
         {
             std::fprintf(stderr, "region src=%u tag=%u n=%zu wF=[", frag_src[pick], frag_tag[pick],
-                         kv.second.size());
+                         region_cnt[ri]);
             for (std::size_t i2 = 0; i2 < n_src; ++i2) std::fprintf(stderr, "%d ", w_front[i2]);
             std::fprintf(stderr, "] wB=[");
             for (std::size_t i2 = 0; i2 < n_src; ++i2) std::fprintf(stderr, "%d ", w_back[i2]);
