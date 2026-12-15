@@ -167,7 +167,7 @@ Linux(GCC/Clang) / macOS(Apple Silicon) / Windows(MSVC) × `b = 21, 26` のマ�
 | [`docs/DECISION-core-contract.md`](docs/DECISION-core-contract.md) | 中核の契約（$n$ 項・WNV・中核と後処理の分離）を決めた経緯 |
 | [`docs/LOG-phase3-design.md`](docs/LOG-phase3-design.md) | Phase 3 の仕様を決めるまでの議論ログ |
 | [`docs/LOG-phase5-checkpoints.md`](docs/LOG-phase5-checkpoints.md) | Phase 5 のチェックポイントの記録 |
-| [`docs/BENCH.md`](docs/BENCH.md) | **ベンチマークと実測値**（Thingi10K・EMBER++ 比較を含む。数値はここが正） |
+| [`docs/BENCH.md`](docs/BENCH.md) | **ベンチマークと実測値**（Thingi10K・[EMBER++](https://github.com/cetusk/ember-cpp) 比較を含む。数値はここが正） |
 | [`CHANGELOG.md`](CHANGELOG.md) | リリースノート（`v0.1.0`） |
 | [`THIRD_PARTY_LICENSES.md`](THIRD_PARTY_LICENSES.md) | 第三者コンポーネントの扱いと、それを機構で保証する仕組み |
 | [`docs/STYLE.md`](docs/STYLE.md) | コーディング規約 |
@@ -199,17 +199,42 @@ Manifold（Apache-2.0）は**テストの正解器としてのみ**使い、既�
 | 7 (`v0.3.0`) | 出力メッシュ品質・エコシステム（共平面再併合・Snap rounding・C API / Python・`DenseLeaf` 最適化） | 計画中 |
 | 8 (`v0.4.0`) | 幾何核の応用派生（GWN：実数値の一般化巻き数） | 計画中 |
 
-### Phase 5 完了結果と EMBER++ 比較（2026-12-15、`v0.1.0`）
+### Phase 5 完了結果（2026-12-15、`v0.1.0`）
 
 - **Thingi10K 実データ検証（`b=21, d=6, t=8, verify_delta=1`）**:
   - **CP1（全 500 対・1,500 演算）**: **500/500 成功・失敗 0・停止 0・500/500 ビット完全一致**、総所要時間 **37.2 分**（最適化前 140.3 分から **3.77× 短縮**）。
   - **CP2b / CP3**: 基準 295/295 成功ログに対し、最新版で各層化 15 対（頂点細分修復ケース含む）が **15/15 成功・15/15 ビット完全一致**。
   - **CP4 本番計測（層化 50 対・検算 OFF・Union・Colab 4 物理コア / 8 vCPU）**: 中核 `boolean` **p50 = 436.9 ms**、出口 `to_mesh` **p50 = 153.3 ms**、検算 ON/OFF 比 `1.00–1.10×`。
-- **Krisite `v0.1.0` vs EMBER++ `v0.1.0` 同一 VM 比較（CPU `t=8`、Union、体積相対誤差 ≤ `2.0e-14`）**:
-  - `Torus20K`（20K 面）: Krisite `bool` **216.8 ms**（多様体合計 **355.6 ms**） vs EMBER++ `compute` 799.7 ms（合計 816.7 ms）→ スープ **3.69×** / 合計 **2.30×**。
-  - `Torus100K`（100K 面）: Krisite `bool` **750.6 ms**（多様体合計 **1,307.8 ms**） vs EMBER++ `compute` 4,781.2 ms（合計 4,843.8 ms）→ スープ **6.37×** / 合計 **3.70×**。
-  - `Chain3 (A∪B)\C`（24K 面 3 項連鎖）: Krisite `bool` **541.0 ms**（多様体合計 **751.3 ms**） vs EMBER++ 2,031.1 ms（合計 2,090.8 ms）→ スープ **3.75×** / 合計 **2.78×**。
-  - 全 8 ケースで Krisite 出力は **辺・頂点多様体かつ向き整合（MANIFOLD）**（EMBER++ `v0.1.0` は扇三角形化スープ出力・別途 CUDA GPU バックエンド対応）。詳細は [`docs/BENCH.md`](docs/BENCH.md)。
+
+### Krisite vs [EMBER++](https://github.com/cetusk/ember-cpp) 比較
+
+[EMBER++](https://github.com/cetusk/ember-cpp) は Krisite の先行研究・ベンチマーク基準として開発した別リポジトリです。両者の設計・出力範囲および同一 VM 上の CPU 比較結果は以下のとおりです（全表・`t=1` 条件は [`docs/BENCH.md`](docs/BENCH.md)）。
+
+#### 設計・出力範囲の比較
+
+| 項目 | Krisite (`v0.1.0`) | [EMBER++](https://github.com/cetusk/ember-cpp) (`v0.1.0`) |
+|---|---|---|
+| 位置づけ | 主開発対象（厳密 3D 幾何核） | 先行研究・ベンチマーク基準実装（別プロジェクト） |
+| 形態・依存 | C++20 ヘッダオンリー、外部依存 0（MIT） | C++20 ライブラリ + C API（MIT） |
+| 演算核 | 固定幅厳密整数・平面ベース・$n$ 項 WNV 閉包 | 固定幅厳密整数・平面ベース・八分木局所配置 |
+| 並列決定性 | `t=1 == t=N` ビット完全一致（TSan 0 競合） | CPU 並列対応 |
+| 出力メッシュ | T 頂点解決・接触分裂・頂点細分修復済みの **厳密多様体インデックス付きメッシュ** | **扇三角形化スープ**（`double` 座標・非多様体修復なし） |
+| GPU 対応 | なし（純 CPU） | オプションの CUDA GPU バックエンドあり |
+
+#### 同一 VM ベンチマーク比較（CPU `t=8`、同一整数入力、Union、3 回中央値）
+
+※ Colab CPU High-RAM（8 vCPU / 4 物理コア、`g++ 13.3.0 -O3 -DNDEBUG -ffp-contract=off -pthread`）。**スープ比**（Krisite `bool` vs EMBER++ `compute`）が同一範囲の比較、**合計比**は Krisite（多様体抽出込み）vs EMBER++（扇三角形化スープ）の比較です。
+
+| ケース | 入力面数 | Krisite `bool`（スープ） | Krisite 合計（多様体） | EMBER++ `compute`（スープ） | EMBER++ 合計（スープ） | スープ比 (E/K) | 合計比 (E/K) | 体積相対誤差 | Krisite 位相 |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---|
+| `Box2_12+12` | 24 | **0.7 ms** | **1.0 ms** | 5.4 ms | 5.5 ms | **7.71×** | **5.50×** | `0.0e+00` | MANIFOLD |
+| `Sphere8K_4K+4K` | 7,920 | **82.9 ms** | **135.4 ms** | 224.6 ms | 231.0 ms | **2.71×** | **1.71×** | `2.1e-15` | MANIFOLD |
+| `Torus20K_10K+10K` | 20,000 | **216.8 ms** | **355.6 ms** | 799.7 ms | 816.7 ms | **3.69×** | **2.30×** | `2.0e-15` | MANIFOLD |
+| `Torus50K_d6_NSI` | 51,200 | **972.5 ms** | **1,395.2 ms** | 2,114.0 ms | 2,159.0 ms | **2.17×** | **1.55×** | `2.0e-14` | MANIFOLD |
+| `Torus50K_adapt` | 51,200 | **445.8 ms** | **752.4 ms** | 2,165.5 ms | 2,190.5 ms | **4.86×** | **2.91×** | `1.6e-14` | MANIFOLD |
+| `Torus100K_adapt` | 100,000 | **750.6 ms** | **1,307.8 ms** | 4,781.2 ms | 4,843.8 ms | **6.37×** | **3.70×** | `4.8e-15` | MANIFOLD |
+| `DenseLeaf_6.4K` (NSI=0) | 12,800 | **249.1 ms** | 461.7 ms | 383.3 ms | 392.6 ms | **1.54×** | 0.85× | `9.5e-15` | MANIFOLD |
+| `Chain3_(A∪B)\C` | 23,960 | **541.0 ms** | **751.3 ms** | 2,031.1 ms | 2,090.8 ms | **3.75×** | **2.78×** | `5.5e-15` | MANIFOLD |
 
 > **周辺領域の分離方針**: 点群・メッシュ I/O（PLY / PCD / LASzip 等）、点群コーデック（`.kris` / G-PCC）、サーフェス再構成（Manifold DC 等）は Krisite 本体（0 依存 MIT 厳密幾何核）とは別プロジェクトとして切り出す方針です。詳細は [`docs/ROADMAP.md`](docs/ROADMAP.md)。
 

@@ -174,7 +174,7 @@ benchmarks. The operational policy lives in [`docs/ROADMAP.md`](docs/ROADMAP.md)
 | [`docs/DECISION-core-contract.md`](docs/DECISION-core-contract.md) | How the core contract ($n$-ary, WNV, core/post-processing split) was decided |
 | [`docs/LOG-phase3-design.md`](docs/LOG-phase3-design.md) | The deliberation log behind the Phase 3 spec |
 | [`docs/LOG-phase5-checkpoints.md`](docs/LOG-phase5-checkpoints.md) | The Phase 5 checkpoint records |
-| [`docs/BENCH.md`](docs/BENCH.md) | **Benchmarks and measurements** (Thingi10K & EMBER++ comparison; numbers are authoritative here) |
+| [`docs/BENCH.md`](docs/BENCH.md) | **Benchmarks and measurements** (Thingi10K & [EMBER++](https://github.com/cetusk/ember-cpp) comparison; numbers are authoritative here) |
 | [`CHANGELOG.md`](CHANGELOG.md) | Release notes (`v0.1.0`) |
 | [`THIRD_PARTY_LICENSES.md`](THIRD_PARTY_LICENSES.md) | Third-party components and the machinery that enforces their constraints |
 | [`docs/STYLE.md`](docs/STYLE.md) | Coding conventions |
@@ -207,17 +207,42 @@ consulted, quoted, or ported.**
 | 7 (`v0.3.0`) | Output quality & ecosystem (coplanar re-merging, snap rounding, C API / Python bindings, `DenseLeaf` exit tuning) | Planned |
 | 8 (`v0.4.0`) | Geometric core extensions (GWN: real-valued generalized winding number) | Planned |
 
-### Phase 5 completion & EMBER++ comparison (2026-12-15, `v0.1.0`)
+### Phase 5 completion results (2026-12-15, `v0.1.0`)
 
 - **Thingi10K real-data validation (`b=21, d=6, t=8, verify_delta=1`)**:
   - **CP1 (all 500 pairs, 1,500 ops)**: **500/500 passed, 0 failures, 0 stops, 500/500 bit-exact hash match**, total **37.2 min** (**3.77×** faster than pre-optimization 140.3 min).
   - **CP2b / CP3**: Against the 295/295 passing baselines, 15/15 stratified pairs each (including vertex-level pinch-repaired cases) verified **100% pass and bit-exact**.
   - **CP4 production benchmark (50 stratified CP1 pairs, verification OFF, Union, Colab 4 physical cores / 8 vCPU)**: `boolean` **p50 = 436.9 ms**, `to_mesh` **p50 = 153.3 ms**, verify ON/OFF ratio `1.00–1.10×`.
-- **Krisite `v0.1.0` vs EMBER++ `v0.1.0` head-to-head (same VM, CPU `t=8`, Union, volume rel. error ≤ `2.0e-14`)**:
-  - `Torus20K` (20K tris): Krisite `bool` **216.8 ms** (full manifold **355.6 ms**) vs EMBER++ `compute` 799.7 ms (total 816.7 ms) → **3.69×** soup / **2.30×** total.
-  - `Torus100K` (100K tris): Krisite `bool` **750.6 ms** (full manifold **1,307.8 ms**) vs EMBER++ `compute` 4,781.2 ms (total 4,843.8 ms) → **6.37×** soup / **3.70×** total.
-  - `Chain3 (A∪B)\C` (24K tris chained): Krisite `bool` **541.0 ms** (full manifold **751.3 ms**) vs EMBER++ 2,031.1 ms (total 2,090.8 ms) → **3.75×** soup / **2.78×** total.
-  - All 8/8 Krisite outputs verified **edge- & vertex-manifold and consistently oriented** (EMBER++ `v0.1.0` outputs fan-triangulated soup and additionally offers an optional CUDA GPU backend). Full tables in [`docs/BENCH.md`](docs/BENCH.md).
+
+### Krisite vs [EMBER++](https://github.com/cetusk/ember-cpp)
+
+[EMBER++](https://github.com/cetusk/ember-cpp) is a separate precursor repository developed as a benchmark baseline for Krisite. Below is a side-by-side overview of scope and same-VM CPU measurements (full tables including `t=1` in [`docs/BENCH.md`](docs/BENCH.md)).
+
+#### Design & output scope
+
+| Aspect | Krisite (`v0.1.0`) | [EMBER++](https://github.com/cetusk/ember-cpp) (`v0.1.0`) |
+|---|---|---|
+| Role | Primary active project (exact 3D geometry kernel) | Precursor / benchmark baseline (separate repository) |
+| Packaging | Header-only C++20, zero external deps (MIT) | C++20 library + C API (MIT) |
+| Core engine | Fixed-width exact integer plane-based, closed $n$-ary WNV | Fixed-width exact integer plane-based octree arrangements |
+| Determinism | Bit-exact `t=1 == t=N` (TSan 0 races) | Multi-threaded CPU |
+| Output mesh | **Manifold indexed triangle mesh** (T-junction resolution, contact splitting, vertex pinch repair) | **Fan-triangulated polygon soup** (`double` coords, no manifold repair) |
+| GPU support | None (pure CPU) | Optional CUDA GPU backend |
+
+#### Same-VM head-to-head benchmark (CPU `t=8`, identical integer inputs, Union, median of 3 runs)
+
+Colab CPU High-RAM (8 vCPU / 4 physical cores, `g++ 13.3.0 -O3 -DNDEBUG -ffp-contract=off -pthread`). **Soup ratio** compares equivalent stages (Krisite `bool` vs EMBER++ `compute`); **Total ratio** compares Krisite full manifold extraction against EMBER++ fan-triangulated soup.
+
+| Case | Input tris | Krisite `bool` (soup) | Krisite total (manifold) | EMBER++ `compute` (soup) | EMBER++ total (soup) | Soup (E/K) | Total (E/K) | Vol. rel. err | Krisite topology |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---|
+| `Box2_12+12` | 24 | **0.7 ms** | **1.0 ms** | 5.4 ms | 5.5 ms | **7.71×** | **5.50×** | `0.0e+00` | MANIFOLD |
+| `Sphere8K_4K+4K` | 7,920 | **82.9 ms** | **135.4 ms** | 224.6 ms | 231.0 ms | **2.71×** | **1.71×** | `2.1e-15` | MANIFOLD |
+| `Torus20K_10K+10K` | 20,000 | **216.8 ms** | **355.6 ms** | 799.7 ms | 816.7 ms | **3.69×** | **2.30×** | `2.0e-15` | MANIFOLD |
+| `Torus50K_d6_NSI` | 51,200 | **972.5 ms** | **1,395.2 ms** | 2,114.0 ms | 2,159.0 ms | **2.17×** | **1.55×** | `2.0e-14` | MANIFOLD |
+| `Torus50K_adapt` | 51,200 | **445.8 ms** | **752.4 ms** | 2,165.5 ms | 2,190.5 ms | **4.86×** | **2.91×** | `1.6e-14` | MANIFOLD |
+| `Torus100K_adapt` | 100,000 | **750.6 ms** | **1,307.8 ms** | 4,781.2 ms | 4,843.8 ms | **6.37×** | **3.70×** | `4.8e-15` | MANIFOLD |
+| `DenseLeaf_6.4K` (NSI=0) | 12,800 | **249.1 ms** | 461.7 ms | 383.3 ms | 392.6 ms | **1.54×** | 0.85× | `9.5e-15` | MANIFOLD |
+| `Chain3_(A∪B)\C` | 23,960 | **541.0 ms** | **751.3 ms** | 2,031.1 ms | 2,090.8 ms | **3.75×** | **2.78×** | `5.5e-15` | MANIFOLD |
 
 > **Ecosystem separation**: Point-cloud/mesh I/O (PLY/PCD/LASzip), point-cloud codecs (`.kris`/G-PCC), and surface reconstruction (Manifold DC) are separated into companion projects so Krisite core remains a zero-dependency MIT exact geometry kernel. See [`docs/ROADMAP.md`](docs/ROADMAP.md).
 
