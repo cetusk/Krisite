@@ -102,6 +102,10 @@ def _configure_signatures(lib: ctypes.CDLL) -> None:
         c_void_p, ctypes.c_double, ctypes.c_double, ctypes.c_double
     ]
     lib.krisite_mesh_winding_number.restype = ctypes.c_int
+    lib.krisite_mesh_gwn.argtypes = [
+        c_void_p, ctypes.c_double, ctypes.c_double, ctypes.c_double, ctypes.c_double
+    ]
+    lib.krisite_mesh_gwn.restype = ctypes.c_double
 
     lib.krisite_boolean.argtypes = [c_void_p, c_void_p, ctypes.c_int, ctypes.POINTER(BoolOptions)]
     lib.krisite_boolean.restype = c_void_p
@@ -217,6 +221,10 @@ class Mesh:
     def winding_number(self, pt: Iterable[float]) -> int:
         x, y, z = (float(c) for c in pt)
         return int(_lib().krisite_mesh_winding_number(self._handle, x, y, z))
+
+    def gwn(self, pt: Iterable[float], beta: float = 2.0) -> float:
+        x, y, z = (float(c) for c in pt)
+        return float(_lib().krisite_mesh_gwn(self._handle, x, y, z, float(beta)))
 
     def _bool(
         self,

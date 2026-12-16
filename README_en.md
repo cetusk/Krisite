@@ -19,7 +19,7 @@ point-cloud compression, meshing, and exact boolean operations.
 **Side-of-plane, orientation and intersection decisions are made in fixed-width exact
 integer arithmetic** — no floating point, no tolerances.
 
-**Phase 5 (Thingi10K validation, holistic optimization, and performance targets) is complete**, and **`v0.1.0`** is released.
+**Phases 0–8 (exact boolean core, optional CUDA GPU backend, exact queries, post-processing, C11 ABI / Python bindings, and real-valued GWN) are complete** (`v0.1.0`–`v0.3.0` released; `v0.4.0` ready).
 [`docs/ROADMAP.md`](docs/ROADMAP.md) is the single source of truth for project status (Japanese).
 
 ## What exists today
@@ -30,6 +30,8 @@ integer arithmetic** — no floating point, no tolerances.
 | `geom/` | Plane-based geometric predicates. **Widths live in the type**, so exceeding a bound is a compile error | [`SPEC-phase0.md`](docs/SPEC-phase0.md) |
 | `mesh/` `octree/` `csg/` | Exact booleans ($\cup$ / $\cap$ / $\setminus$, **$n$-ary**), topology checks, adaptive subdivision, local BSP, **contact splitting** (including radial ordering about an edge), winding-vector classification, **degeneracy-free triangulation**, convex splitting at the entry | [`SPEC-phase1.md`](docs/SPEC-phase1.md) – [`SPEC-phase3.md`](docs/SPEC-phase3.md) |
 | `par/` | Persistent thread pool. **Output is bit-identical regardless of thread count** | [`SPEC-phase4.md`](docs/SPEC-phase4.md) |
+| `gwn/` | Real-valued Generalized Winding Numbers (`MeshGwn` / `PointCloudGwn`) via 2nd-order multipole BVH for open/cracked meshes and oriented point clouds | [`ROADMAP.md`](docs/ROADMAP.md) |
+| `krisite_c.h` / `python/` | Zero-dependency pure C11 ABI shared library (`libkrisite_c`) and Python `ctypes` bindings | [`ROADMAP.md`](docs/ROADMAP.md) |
 
 ## Usage
 
@@ -206,9 +208,9 @@ consulted, quoted, or ported.**
 | 3 | Core redesign ($n$-ary, WNV, local BSP, convex split; single-threaded) | Complete (2026-08-29) |
 | 4 | Parallelism (core + exit; **determinism required**) | Complete (2026-08-29) |
 | **5** | **Thingi10K validation, holistic optimization, performance targets** | **Complete (2026-12-15, `v0.1.0`)** |
-| 6 (`v0.2.0`) | Library polish (settle default `$b$`, official quantize/dequantize, public API refresh, `slice`/point queries/`split_shells`, `examples/`) | Planned |
-| 7 (`v0.3.0`) | Output quality & ecosystem (coplanar re-merging, snap rounding, C API / Python bindings, `DenseLeaf` exit tuning) | Planned |
-| 8 (`v0.4.0`) | Geometric core extensions (GWN: real-valued generalized winding number) | Planned |
+| **6 (`v0.2.0`)** | Library polish (`b=26` default, `quantize.hpp`, public API refresh, `slice`/point queries/`split_shells`, `examples/`) | **Complete (2026-12-16, `v0.2.0`)** |
+| **7 (`v0.3.0`)** | Output quality & ecosystem (coplanar re-merging, snap rounding, C API / Python bindings, `DenseLeaf` exit tuning) | **Complete (2026-12-16, `v0.3.0`)** |
+| **8 (`v0.4.0`)** | Geometric core extensions (GWN: real-valued generalized winding number for meshes & oriented point clouds) | **Complete (2026-12-16, `v0.4.0` ready)** |
 
 ### Phase 5 completion results (2026-12-15, `v0.1.0`)
 

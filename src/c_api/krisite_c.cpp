@@ -18,6 +18,7 @@ struct krisite_mesh {
     krisite::geom::GridTransform xform;
     krisite::mesh::TriMesh grid_mesh;
     bool has_grid = false;
+    std::unique_ptr<krisite::gwn::MeshGwn> gwn_acc;
 
     void ensure_grid() {
         if (has_grid) return;
@@ -121,7 +122,7 @@ krisite::geom::PlaneD plane_from_world_point_normal(const krisite::geom::GridTra
 extern "C" {
 
 KRISITE_C_API const char* krisite_version(void) {
-    return "0.3.0";
+    return "0.4.0";
 }
 
 KRISITE_C_API int krisite_coord_bits(void) {
@@ -284,6 +285,26 @@ KRISITE_C_API int krisite_mesh_winding_number(const krisite_mesh_t* mesh, double
     } catch (...) {
         set_error("krisite_mesh_winding_number: unknown exception");
         return 0;
+    }
+}
+
+KRISITE_C_API double krisite_mesh_gwn(const krisite_mesh_t* mesh, double x, double y, double z,
+                                      double beta) {
+    clear_error();
+    try {
+        if (mesh == nullptr || mesh->triangles.empty()) return 0.0;
+        auto* mut = const_cast<krisite_mesh_t*>(mesh);
+        if (!mut->gwn_acc) {
+            mut->gwn_acc =
+                std::make_unique<krisite::gwn::MeshGwn>(mut->world_vertices, mut->triangles);
+        }
+        return mut->gwn_acc->eval({x, y, z}, beta);
+    } catch (const std::exception& e) {
+        set_error(e.what());
+        return 0.0;
+    } catch (...) {
+        set_error("krisite_mesh_gwn: unknown exception");
+        return 0.0;
     }
 }
 
