@@ -1,3 +1,5 @@
+> **形式証明 & LaTeX 理論ドキュメント**: [`docs/THEORY-nextgen-exact.md`](THEORY-nextgen-exact.md)（数式詳説） / [`docs/theory/krisite_nextgen_theory.tex`](theory/krisite_nextgen_theory.tex)（LaTeX 論文ソース） / [`formal/lean/KrisiteNextGenProofs.lean`](../formal/lean/KrisiteNextGenProofs.lean)（Lean 4.37.0 機械検証済・0 `sorry`・0 独自公理）
+
 # Krisite 次世代厳密アルゴリズム設計書（Step 1〜3）
 
 本書は、Krisite `v0.4.1` が達成した **100% ビット完全一致決定性（`EX=1`）・閉 2-多様体出力（`MF=1`）・ゼロ外部依存** を一切損なわずに、既存八分木クリップ方式の構造的な上限を突破するための数学的理論と段階的アーキテクチャを定義する。

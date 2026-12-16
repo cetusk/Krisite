@@ -140,6 +140,16 @@ struct CdtResult {
     std::vector<std::uint32_t> tri_rep_tag;
 };
 
+inline bool planes_meet_at_point(const geom::PlaneD& p1, const geom::PlaneD& p2,
+                                 const geom::PlaneD& p3) noexcept {
+    const decltype(p1.a) m[3][3] = {
+        {p1.a, p1.b, p1.c},
+        {p2.a, p2.b, p2.c},
+        {p3.a, p3.b, p3.c},
+    };
+    return !arith::is_zero(arith::det3(m));
+}
+
 inline bool hpoint_on_closed_seg_1d(const geom::HPointD& p, const geom::HPointD& a,
                                     const geom::HPointD& b, geom::Axis ax) noexcept {
     const int ca = geom::cmp_h(p, a, ax);
@@ -265,11 +275,12 @@ inline CdtResult build_cdt_2d_on_plane(const geom::PlaneD& pl_sup, const PlaneTa
             bool parallel_or_collinear = (segs[i].cut_plane == segs[j].cut_plane);
             if (!parallel_or_collinear && segs[i].cut_plane != kNoPlane &&
                 segs[j].cut_plane != kNoPlane) {
-                geom::HPointD x = geom::intersect3(pl_sup, table.at(segs[i].cut_plane),
-                                                   table.at(segs[j].cut_plane));
-                if (arith::sign(x.w) == 0) {
+                const geom::PlaneD& pa = table.at(segs[i].cut_plane);
+                const geom::PlaneD& pb = table.at(segs[j].cut_plane);
+                if (!planes_meet_at_point(pl_sup, pa, pb)) {
                     parallel_or_collinear = true;
                 } else {
+                    geom::HPointD x = geom::intersect3(pl_sup, pa, pb);
                     x = normalize_hpoint_pos_w(x);
                     if (hpoint_on_closed_seg_1d(x, V[segs[i].a].h, V[segs[i].b].h,
                                                 segs[i].cmp_ax) &&
