@@ -26,6 +26,8 @@ class TestKrisitePython(unittest.TestCase):
                 self.assertEqual(diff.shell_count(), 1)
                 self.assertTrue(diff.contains((0.5, 1.0, 1.0)))
                 self.assertFalse(diff.contains((1.5, 1.0, 1.0)))
+                self.assertAlmostEqual(diff.gwn((0.5, 1.0, 1.0)), 1.0, places=3)
+                self.assertAlmostEqual(diff.gwn((1.5, 1.0, 1.0)), 0.0, places=3)
                 verts, tris = diff.to_lists()
                 self.assertEqual(len(verts), diff.vertex_count)
                 self.assertEqual(len(tris), diff.triangle_count)

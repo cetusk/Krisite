@@ -45,6 +45,8 @@ int main(void) {
     }
     if (!krisite_mesh_contains_point(u, 1.5, 1.0, 1.0, 1)) return 5;
     if (krisite_mesh_contains_point(u, 5.0, 1.0, 1.0, 1)) return 6;
+    if (fabs(krisite_mesh_gwn(u, 1.5, 1.0, 1.0, 2.0) - 1.0) > 1e-3) return 7;
+    if (fabs(krisite_mesh_gwn(u, 5.0, 1.0, 1.0, 2.0)) > 1e-3) return 8;
 
     krisite_mesh_destroy(cut);
     krisite_mesh_destroy(u);

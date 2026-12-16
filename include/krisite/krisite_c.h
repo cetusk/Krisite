@@ -73,6 +73,9 @@ KRISITE_C_API int krisite_mesh_contains_point(const krisite_mesh_t* mesh, double
                                               double z, int include_boundary);
 KRISITE_C_API int krisite_mesh_winding_number(const krisite_mesh_t* mesh, double x, double y,
                                               double z);
+/* Real-valued Generalized Winding Number (works on open/cracked meshes). */
+KRISITE_C_API double krisite_mesh_gwn(const krisite_mesh_t* mesh, double x, double y, double z,
+                                      double beta);
 
 /* Exact Boolean operation on two meshes. Returns NULL on error (see krisite_last_error()). */
 KRISITE_C_API krisite_mesh_t* krisite_boolean(const krisite_mesh_t* a, const krisite_mesh_t* b,
