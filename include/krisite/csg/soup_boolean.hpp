@@ -41,6 +41,7 @@
 
 #include "krisite/csg/boolean.hpp"  // BoolOp / BoolOptions / BoolStats
 #include "krisite/csg/interior.hpp"
+#include "krisite/csg/patch_propagate.hpp"
 #include "krisite/csg/polysoup.hpp"
 #include "krisite/csg/raycast.hpp"
 #include "krisite/geom/counters.hpp"
@@ -581,6 +582,11 @@ inline PolySoup boolean(const PolySoup& X, const PolySoup& Y, BoolOp op,
     out.nnc.insert(out.nnc.end(), Y.nnc.begin(), Y.nnc.end());
     out.vm = X.vm;
     out.vm.insert(out.vm.end(), Y.vm.begin(), Y.vm.end());
+    out.tag_exact.assign(out.sources.size(), 0);
+    for (std::size_t i = 0; i < X.sources.size() && i < X.tag_exact.size(); ++i)
+        out.tag_exact[i] = X.tag_exact[i];
+    for (std::size_t i = 0; i < Y.sources.size() && i < Y.tag_exact.size(); ++i)
+        out.tag_exact[X.sources.size() + i] = Y.tag_exact[i];
     out.nsi.resize(out.sources.size(), 0);
     out.nnc.resize(out.sources.size(), 0);
     out.vm.resize(out.sources.size(), 0);
@@ -4117,12 +4123,56 @@ inline PolySoup boolean(const PolySoup& X, const PolySoup& Y, BoolOp op,
     std::mutex emit_mutex;
 #endif
 
+    // ---- Step 1: 厳密位相巻き数伝播（定理 1 自己シェル＋定理 2 AABB 非交差パッチ）----
+    // `opt.early_out` が有効かつ述語計数ビルドでないとき、90%+ の領域の厳密巻き数を
+    // レイキャスト前に確定し、残りの衝突近傍領域のみ CPU / CUDA 分類へ渡す（100% ビット完全一致）。
+    detail::PatchPropResult patch_prop;
+#if !defined(KRISITE_COUNT_PREDICATES)
+    const bool use_gpu_cls_direct = opt.use_gpu && gpu::available() && region_order.size() >= 512;
+    if (!use_gpu_cls_direct && region_order.size() >= 64) {
+        auto eval_rep_fn = [&](std::uint32_t rep_ri, std::size_t src_i2, std::int32_t* out_wf,
+                               std::int32_t* out_wb) {
+            const std::size_t rep_pick = region_pick[rep_ri];
+            const Fragment& rf = frags[rep_pick];
+            const geom::PlaneD& rpl = out.table.at(rf.support);
+            PointCache* const rcache = opt.cache_points ? &tl_cache2[0] : nullptr;
+            const PointCache* ro_cache = opt.cache_points ? &tl_cache[frag_tid[rep_pick]] : nullptr;
+            const geom::HPointD rep_pt =
+                interior_point(out.table, rf, rcache, &tl_stats2[0].interior, ro_cache);
+            Wnd rv{};
+            winding_split(
+                out.sources[src_i2], rep_pt, rpl, &rv.w_other, &rv.c_front, &rv.c_back,
+                ray_support(src_i2, &tl_stats2[0].ray_tri_tests, &tl_stats2[0].ray_tri_hits,
+                            &tl_stats2[0].ray_tri_kept, &tl_stats2[0].ray_tri_aabb,
+                            &tl_stats2[0].ray_tri_fwd, &tl_stats2[0].ray_tri_fwd_only,
+                            &tl_stats2[0].ray_cheap_tests, tl_stats2[0].ray_cand_level));
+            ++tl_stats2[0].raycasts;
+            ++tl_stats2[0].regions;
+            *out_wf = rv.w_other + rv.c_front;
+            *out_wb = rv.w_other + rv.c_back;
+        };
+        patch_prop = detail::build_patch_propagation(
+            out.sources, out.nsi, out.tag_exact, src_aabb, ray_planes, out.table, frags, frag_src,
+            frag_tag, frag_forced, frag_forced_known, region_pick, pool, nthreads, eval_rep_fn);
+    }
+#endif
+
     // ---- CUDA GPU 分類バッチ（opt.use_gpu && gpu::available()）--------------
+    // Step 1 有効時は未解決領域（unresolved_ris）のみをコンパクトに GPU へ投入する。
     std::vector<std::int32_t> gpu_wf, gpu_wb;
     std::vector<std::uint8_t> gpu_fb;
+    std::vector<std::uint32_t> ri_to_gpu;
     bool gpu_cls_ok = false;
-    if (opt.use_gpu && gpu::available() && region_order.size() >= 512) {
-        const std::size_t n_reg = region_order.size();
+    const std::size_t gpu_n_reg =
+        patch_prop.active ? patch_prop.unresolved_ris.size() : region_order.size();
+    if (opt.use_gpu && gpu::available() && gpu_n_reg >= 512) {
+        const std::size_t n_reg = gpu_n_reg;
+        if (patch_prop.active) {
+            ri_to_gpu.assign(region_order.size(), 0xFFFFFFFFu);
+            for (std::uint32_t gi = 0; gi < static_cast<std::uint32_t>(n_reg); ++gi) {
+                ri_to_gpu[patch_prop.unresolved_ris[gi]] = gi;
+            }
+        }
         std::vector<gpu::GpuSourceDesc> g_srcs(n_src);
         std::vector<geom::IPoint> g_verts;
         std::vector<mesh::Tri> g_tris;
@@ -4194,17 +4244,25 @@ inline PolySoup boolean(const PolySoup& X, const PolySoup& Y, BoolOp op,
         g_edges.reserve(n_reg * 4);
         std::vector<std::int32_t> g_forced(n_reg * n_src, 0);
         std::vector<std::uint8_t> g_fknown(n_reg * n_src, 0);
-        for (std::size_t ri = 0; ri < n_reg; ++ri) {
-            const std::size_t pick = region_pick[ri];
+        for (std::size_t gi = 0; gi < n_reg; ++gi) {
+            const std::size_t orig_ri =
+                patch_prop.active ? static_cast<std::size_t>(patch_prop.unresolved_ris[gi]) : gi;
+            const std::size_t pick = region_pick[orig_ri];
             const Fragment& f = frags[pick];
-            auto& rd = g_regs[ri];
+            auto& rd = g_regs[gi];
             rd.support = f.support;
             rd.edge_begin = static_cast<std::uint32_t>(g_edges.size());
             for (PlaneId ep : f.edge) g_edges.push_back(ep);
             rd.edge_end = static_cast<std::uint32_t>(g_edges.size());
             for (std::size_t s = 0; s < n_src; ++s) {
-                g_forced[ri * n_src + s] = frag_forced[pick][s];
-                g_fknown[ri * n_src + s] = static_cast<std::uint8_t>(frag_forced_known[pick][s]);
+                if (patch_prop.active && patch_prop.known[orig_ri * n_src + s] != 0) {
+                    g_forced[gi * n_src + s] = patch_prop.wf[orig_ri * n_src + s];
+                    g_fknown[gi * n_src + s] = 1;
+                } else {
+                    g_forced[gi * n_src + s] = frag_forced[pick][s];
+                    g_fknown[gi * n_src + s] =
+                        static_cast<std::uint8_t>(frag_forced_known[pick][s]);
+                }
             }
         }
         gpu_wf.resize(n_reg * n_src);
@@ -4300,22 +4358,50 @@ inline PolySoup boolean(const PolySoup& X, const PolySoup& Y, BoolOp op,
             w_front = wf_own.data();
             w_back = wb_own.data();
         }
-        if (gpu_cls_ok && gpu_fb[ri] == 0) {
+        const std::size_t pp_base = ri * n_src;
+        bool all_pp_known = false;
+        if (patch_prop.active) {
+            all_pp_known = true;
+            for (std::size_t i2 = 0; i2 < n_src; ++i2) {
+                if (patch_prop.known[pp_base + i2] == 0) {
+                    all_pp_known = false;
+                    break;
+                }
+            }
+        }
+        const std::uint32_t gpu_idx =
+            (!gpu_cls_ok) ? 0xFFFFFFFFu
+                          : (patch_prop.active ? ri_to_gpu[ri] : static_cast<std::uint32_t>(ri));
+        if (all_pp_known) {
             clt.mark(1);
             clt.mark(2);
-            const std::size_t base_r = ri * n_src;
             for (std::size_t i2 = 0; i2 < n_src; ++i2) {
-                w_front[i2] = gpu_wf[base_r + i2];
-                w_back[i2] = gpu_wb[base_r + i2];
-                if (frag_forced_known[pick][i2] == 0) {
-                    ++st.raycasts;
-                    ++st.regions;
+                w_front[i2] = patch_prop.wf[pp_base + i2];
+                w_back[i2] = patch_prop.wb[pp_base + i2];
+            }
+        } else if (gpu_idx != 0xFFFFFFFFu && gpu_fb[gpu_idx] == 0) {
+            clt.mark(1);
+            clt.mark(2);
+            const std::size_t base_r = static_cast<std::size_t>(gpu_idx) * n_src;
+            for (std::size_t i2 = 0; i2 < n_src; ++i2) {
+                if (patch_prop.active && patch_prop.known[pp_base + i2] != 0) {
+                    w_front[i2] = patch_prop.wf[pp_base + i2];
+                    w_back[i2] = patch_prop.wb[pp_base + i2];
+                } else {
+                    w_front[i2] = gpu_wf[base_r + i2];
+                    w_back[i2] = gpu_wb[base_r + i2];
+                    if (frag_forced_known[pick][i2] == 0) {
+                        ++st.raycasts;
+                        ++st.regions;
+                    }
                 }
             }
         } else {
             bool need_point = false;
             for (std::size_t i2 = 0; i2 < n_src; ++i2) {
-                if (frag_forced_known[pick][i2] == 0) need_point = true;
+                const bool k_known = (patch_prop.active && patch_prop.known[pp_base + i2] != 0) ||
+                                     (frag_forced_known[pick][i2] != 0);
+                if (!k_known) need_point = true;
             }
             geom::HPointD rep{};
             clt.mark(1);
@@ -4331,6 +4417,11 @@ inline PolySoup boolean(const PolySoup& X, const PolySoup& Y, BoolOp op,
             KRISITE_ALLOC_TAG(11);  // 分類のレイキャスト
 
             for (std::size_t i2 = 0; i2 < n_src; ++i2) {
+                if (patch_prop.active && patch_prop.known[pp_base + i2] != 0) {
+                    w_front[i2] = patch_prop.wf[pp_base + i2];
+                    w_back[i2] = patch_prop.wb[pp_base + i2];
+                    continue;
+                }
                 if (frag_forced_known[pick][i2] != 0) {
                     w_front[i2] = frag_forced[pick][i2];
                     w_back[i2] = frag_forced[pick][i2];
