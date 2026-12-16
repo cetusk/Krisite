@@ -666,12 +666,6 @@ inline TPolygon insert_t_vertices_with(
     // **二分探索より線形走査のほうが安い**からです（`DESIGN` §13）。
     std::size_t c_begin = 0, c_end = cand_in.size();
     if (sorted_cand && !cand_in.empty()) {
-        std::size_t lo_i = 0, hi_i = 0;
-        for (std::size_t j = 1; j < n; ++j) {
-            if (stats) stats->box_cmp_tests += 2;
-            if (geom::cmp_h(verts[poly[j]], verts[poly[lo_i]], geom::Axis::X) < 0) lo_i = j;
-            if (geom::cmp_h(verts[poly[j]], verts[poly[hi_i]], geom::Axis::X) > 0) hi_i = j;
-        }
         // **閉区間 [lo, hi]。** 端と同じ X を持つ候補も残します
         const auto cmp_x_lt = [&](std::uint32_t a, std::uint32_t b) {
             if (stats) ++stats->box_cmp_tests;
@@ -689,6 +683,11 @@ inline TPolygon insert_t_vertices_with(
 #endif
             return geom::cmp_h(verts[a], verts[b], geom::Axis::X) < 0;
         };
+        std::size_t lo_i = 0, hi_i = 0;
+        for (std::size_t j = 1; j < n; ++j) {
+            if (cmp_x_lt(poly[j], poly[lo_i])) lo_i = j;
+            if (cmp_x_lt(poly[hi_i], poly[j])) hi_i = j;
+        }
         const auto lower = std::lower_bound(cand_in.begin(), cand_in.end(), poly[lo_i], cmp_x_lt);
         const auto upper = std::upper_bound(cand_in.begin(), cand_in.end(), poly[hi_i], cmp_x_lt);
         c_begin = static_cast<std::size_t>(lower - cand_in.begin());
@@ -700,8 +699,34 @@ inline TPolygon insert_t_vertices_with(
         if (stats) ++stats->cand_scans;
 #if !defined(KRISITE_COUNT_PREDICATES)
         if (v_approx != nullptr && c_begin < c_end) {
+            constexpr double kBoxEps = 128.0 * 1.1102230246251565e-16;
+            // 多角形全体の保守的な 3 軸浮動小数点 AABB（DenseLeaf の同一 X 帯の非交差候補を O(1)
+            // で棄却）
+            bool poly_box_ok = true;
+            double pmin[3] = {0.0, 0.0, 0.0}, pmax[3] = {0.0, 0.0, 0.0};
+            for (std::size_t j = 0; j < n; ++j) {
+                const geom::detail::ApproxPt& vp = v_approx[poly[j]];
+                if (!vp.finite) {
+                    poly_box_ok = false;
+                    break;
+                }
+                for (int ax = 0; ax < 3; ++ax) {
+                    if (j == 0 || vp.c[ax] < pmin[ax]) pmin[ax] = vp.c[ax];
+                    if (j == 0 || vp.c[ax] > pmax[ax]) pmax[ax] = vp.c[ax];
+                }
+            }
+            if (poly_box_ok) {
+                for (int ax = 0; ax < 3; ++ax) {
+                    const double pad = kBoxEps * (std::fabs(pmin[ax]) + std::fabs(pmax[ax]) + 1.0);
+                    pmin[ax] -= pad;
+                    pmax[ax] += pad;
+                }
+            }
+
             struct EdgePlaneD {
                 double a, b, c, d;
+                double emin[3], emax[3];
+                bool ebox_ok;
                 const geom::PlaneD* pl;
             };
             EdgePlaneD stack_eps[16];
@@ -713,22 +738,49 @@ inline TPolygon insert_t_vertices_with(
             }
             for (std::size_t j = 0; j < n; ++j) {
                 const geom::PlaneD& pl = table.at(edge[j]);
-                eps[j] = EdgePlaneD{geom::detail::to_double_approx(pl.a),
-                                    geom::detail::to_double_approx(pl.b),
-                                    geom::detail::to_double_approx(pl.c),
-                                    geom::detail::to_double_approx(pl.d), &pl};
+                const geom::detail::ApproxPt& pa = v_approx[poly[j]];
+                const geom::detail::ApproxPt& pb = v_approx[poly[(j + 1) % n]];
+                EdgePlaneD ep{};
+                ep.a = geom::detail::to_double_approx(pl.a);
+                ep.b = geom::detail::to_double_approx(pl.b);
+                ep.c = geom::detail::to_double_approx(pl.c);
+                ep.d = geom::detail::to_double_approx(pl.d);
+                ep.pl = &pl;
+                ep.ebox_ok = pa.finite && pb.finite;
+                if (ep.ebox_ok) {
+                    for (int ax = 0; ax < 3; ++ax) {
+                        const double lo = (pa.c[ax] < pb.c[ax]) ? pa.c[ax] : pb.c[ax];
+                        const double hi = (pa.c[ax] > pb.c[ax]) ? pa.c[ax] : pb.c[ax];
+                        const double pad = kBoxEps * (std::fabs(lo) + std::fabs(hi) + 1.0);
+                        ep.emin[ax] = lo - pad;
+                        ep.emax[ax] = hi + pad;
+                    }
+                }
+                eps[j] = ep;
             }
             constexpr double kSideEps = 128.0 * 1.1102230246251565e-16;
             for (std::size_t ci = c_begin; ci < c_end; ++ci) {
                 const std::uint32_t v = cand_in[ci];
                 const geom::detail::ApproxPt& ap = v_approx[v];
+                if (poly_box_ok && ap.finite) {
+                    if (ap.c[1] < pmin[1] || ap.c[1] > pmax[1] || ap.c[2] < pmin[2] ||
+                        ap.c[2] > pmax[2]) {
+                        continue;
+                    }
+                }
                 for (std::size_t j = 0; j < n; ++j) {
                     const std::uint32_t a = poly[j];
                     const std::uint32_t b = poly[(j + 1) % n];
                     if (v == a || v == b) continue;
+                    const EdgePlaneD& ep = eps[j];
+                    if (ap.finite && ep.ebox_ok) {
+                        if (ap.c[0] < ep.emin[0] || ap.c[0] > ep.emax[0] || ap.c[1] < ep.emin[1] ||
+                            ap.c[1] > ep.emax[1] || ap.c[2] < ep.emin[2] || ap.c[2] > ep.emax[2]) {
+                            continue;
+                        }
+                    }
                     if (stats) ++stats->side_tests;
                     if (ap.finite) {
-                        const EdgePlaneD& ep = eps[j];
                         const double p0 = ep.a * ap.c[0];
                         const double p1 = ep.b * ap.c[1];
                         const double p2 = ep.c * ap.c[2];
@@ -737,7 +789,7 @@ inline TPolygon insert_t_vertices_with(
                             (std::fabs(p0) + std::fabs(p1)) + (std::fabs(p2) + std::fabs(ep.d));
                         if (std::isfinite(mag) && std::fabs(sum) > kSideEps * mag) continue;
                     }
-                    if (geom::side(*eps[j].pl, verts[v]) != 0) continue;
+                    if (geom::side(*ep.pl, verts[v]) != 0) continue;
                     if (stats) ++stats->between_tests;
                     if (detail::strictly_between(verts[a], verts[b], verts[v])) {
                         on_edge[j].push_back(v);

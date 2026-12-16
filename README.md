@@ -142,6 +142,7 @@ ctest --test-dir build --output-on-failure
 | `KRISITE_DEFAULT_THREADS` | 1 | `BoolOptions::threads` の既定 |
 | `KRISITE_BUILD_BENCH` | OFF | ベンチマークのビルド |
 | `KRISITE_BUILD_EXAMPLES` | OFF | 利用例（`examples/basic_boolean.cpp`）のビルド |
+| `KRISITE_BUILD_C_API` | OFF | C ABI 共有ライブラリ（`krisite_c.h` / `libkrisite_c`・Python `ctypes` 用）のビルド |
 | `KRISITE_ENABLE_CUDA` | **OFF** | オプションの CUDA GPU バックエンド（`nvcc` 必須、`--fmad=false`、CPU とビット完全一致） |
 | `KRISITE_INSTALL` | トップレベル時 ON | ヘッダオンリーパッケージのインストールターゲットを生成 |
 

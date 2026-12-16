@@ -149,6 +149,7 @@ ctest --test-dir build --output-on-failure
 | `KRISITE_DEFAULT_THREADS` | 1 | Default for `BoolOptions::threads` |
 | `KRISITE_BUILD_BENCH` | OFF | Build the benchmarks |
 | `KRISITE_BUILD_EXAMPLES` | OFF | Build usage examples (`examples/basic_boolean.cpp`) |
+| `KRISITE_BUILD_C_API` | OFF | Build C ABI shared library (`krisite_c.h` / `libkrisite_c`, for Python `ctypes` etc.) |
 | `KRISITE_ENABLE_CUDA` | **OFF** | Optional CUDA GPU backend (requires `nvcc`, `--fmad=false`, bit-exact with CPU) |
 | `KRISITE_INSTALL` | ON when top-level | Generate header-only package install/export targets |
 

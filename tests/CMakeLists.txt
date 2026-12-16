@@ -107,6 +107,7 @@ krisite_add_test(convex        csg/test_convex.cpp)
 # **並列化**（SPEC-phase4 §7）。決定性が主検出器。
 krisite_add_test(parallel      csg/test_parallel.cpp)
 krisite_add_test(query         csg/test_query.cpp)
+krisite_add_test(postprocess   csg/test_postprocess.cpp)
 # **この検査は CPU を要求します**（`SPEC-phase4.md` §7.3）。
 #
 # 8 スレッドのプールが**実際に並列に走ったか**を統計で確かめる検査があり、
