@@ -86,30 +86,55 @@ KRISITE_HD inline PlaneD plane_from_triangle(const IPoint& p1, const IPoint& p2,
     KRISITE_CHECK(in_range(p1) && in_range(p2) && in_range(p3),
                   "plane_from_triangle: 座標が §2 の範囲外");
 
-    const auto ux = coord_diff(p2.x, p1.x);
-    const auto uy = coord_diff(p2.y, p1.y);
-    const auto uz = coord_diff(p2.z, p1.z);
-    const auto vx = coord_diff(p3.x, p1.x);
-    const auto vy = coord_diff(p3.y, p1.y);
-    const auto vz = coord_diff(p3.z, p1.z);
+    if constexpr (kCoordBits <= 30 && limbs::kNormal == 1 && limbs::kOffset == 2) {
+        // 座標差は |u|,|v| < 2^b なので外積 |u_y v_z - u_z v_y| < 2^(2b+1) <= 2^61 で int64 厳密
+        const i64 ux = static_cast<i64>(p2.x) - static_cast<i64>(p1.x);
+        const i64 uy = static_cast<i64>(p2.y) - static_cast<i64>(p1.y);
+        const i64 uz = static_cast<i64>(p2.z) - static_cast<i64>(p1.z);
+        const i64 vx = static_cast<i64>(p3.x) - static_cast<i64>(p1.x);
+        const i64 vy = static_cast<i64>(p3.y) - static_cast<i64>(p1.y);
+        const i64 vz = static_cast<i64>(p3.z) - static_cast<i64>(p1.z);
+        const i64 nx = uy * vz - uz * vy;
+        const i64 ny = uz * vx - ux * vz;
+        const i64 nz = ux * vy - uy * vx;
+        PlaneD pl{};
+        pl.a = from_i64<1>(nx);
+        pl.b = from_i64<1>(ny);
+        pl.c = from_i64<1>(nz);
+        const auto px = from_i64<1>(static_cast<i64>(p1.x));
+        const auto py = from_i64<1>(static_cast<i64>(p1.y));
+        const auto pz = from_i64<1>(static_cast<i64>(p1.z));
+        auto acc = mul(pl.a, px);
+        acc = add(acc, mul(pl.b, py));
+        acc = add(acc, mul(pl.c, pz));
+        pl.d = neg(acc);
+        return pl;
+    } else {
+        const auto ux = coord_diff(p2.x, p1.x);
+        const auto uy = coord_diff(p2.y, p1.y);
+        const auto uz = coord_diff(p2.z, p1.z);
+        const auto vx = coord_diff(p3.x, p1.x);
+        const auto vy = coord_diff(p3.y, p1.y);
+        const auto vz = coord_diff(p3.z, p1.z);
 
-    // N = u x v。ビット幅 2b+3 → §3.1
-    const auto n =
-        arith::cross(arith::vec3<limbs::kDiff>{ux, uy, uz}, arith::vec3<limbs::kDiff>{vx, vy, vz});
-    PlaneD pl{};
-    pl.a = resize<limbs::kNormal>(n.x);
-    pl.b = resize<limbs::kNormal>(n.y);
-    pl.c = resize<limbs::kNormal>(n.z);
+        // N = u x v。ビット幅 2b+3 → §3.1
+        const auto n = arith::cross(arith::vec3<limbs::kDiff>{ux, uy, uz},
+                                    arith::vec3<limbs::kDiff>{vx, vy, vz});
+        PlaneD pl{};
+        pl.a = resize<limbs::kNormal>(n.x);
+        pl.b = resize<limbs::kNormal>(n.y);
+        pl.c = resize<limbs::kNormal>(n.z);
 
-    // d = -N・p1。ビット幅 3b+5 → §3.1
-    const auto px = from_i64<limbs::kCoord>(p1.x);
-    const auto py = from_i64<limbs::kCoord>(p1.y);
-    const auto pz = from_i64<limbs::kCoord>(p1.z);
-    auto acc = resize<limbs::kOffset>(mul(pl.a, px));
-    acc = add(acc, resize<limbs::kOffset>(mul(pl.b, py)));
-    acc = add(acc, resize<limbs::kOffset>(mul(pl.c, pz)));
-    pl.d = neg(acc);  // |N・p1| < 2^(3b+4) なので符号反転はオーバーフローしない
-    return pl;
+        // d = -N・p1。ビット幅 3b+5 → §3.1
+        const auto px = from_i64<limbs::kCoord>(p1.x);
+        const auto py = from_i64<limbs::kCoord>(p1.y);
+        const auto pz = from_i64<limbs::kCoord>(p1.z);
+        auto acc = resize<limbs::kOffset>(mul(pl.a, px));
+        acc = add(acc, resize<limbs::kOffset>(mul(pl.b, py)));
+        acc = add(acc, resize<limbs::kOffset>(mul(pl.c, pz)));
+        pl.d = neg(acc);  // |N・p1| < 2^(3b+4) なので符号反転はオーバーフローしない
+        return pl;
+    }
 }
 
 /// 軸平行平面 `axis = coord`（SPEC-phase1.md §3.2）。
@@ -289,34 +314,54 @@ template <class P3>
 KRISITE_HD inline HPointD intersect3(const PlaneD& p1, const PlaneD& p2, const P3& p3) noexcept {
     KRISITE_COUNT(intersect3_calls);
     using namespace arith;
-    // 列によって幅が違うので、行列式は最大幅にそろえて計算する（正しさ優先。SPEC §0）。
-    constexpr std::size_t L = max_limbs(
-        max_limbs(limbs::kNormal, limbs::kOffset),
-        max_limbs(std::decay_t<decltype(p3.a)>::kLimbs, std::decay_t<decltype(p3.d)>::kLimbs));
+    // 余因子展開（Cramer の 4 行列式とビット完全同値）:
+    //   c0 = N2 x N3,  c1 = N3 x N1,  c2 = N1 x N2
+    //   w  = N1 . c0
+    //   X  = (-d1)*c0 + (-d2)*c1 + (-d3)*c2
+    // 法線幅（LN=1 リム）とオフセット幅（LD=2 リム）を分離することで、
+    // 216 回の 64bit 乗算を 60 回へ削減しつつ 1 ビットも変えずに厳密評価する。
+    constexpr std::size_t LN = max_limbs(limbs::kNormal, std::decay_t<decltype(p3.a)>::kLimbs);
+    constexpr std::size_t LD = max_limbs(limbs::kOffset, std::decay_t<decltype(p3.d)>::kLimbs);
+    // 外積成分の上界: (2b+3)+(2b+4)+1 = 4b+8 ビット（b=26 で 112 <= 127 → 2 リム）
+    constexpr std::size_t LC =
+        (4 * kCoordBits + 9 + 63) / 64 < 2 * LN + 1 ? (4 * kCoordBits + 9 + 63) / 64 : 2 * LN + 1;
 
-    const fixed_int<L> a[3] = {widen<L>(p1.a), widen<L>(p2.a), widen<L>(p3.a)};
-    const fixed_int<L> b[3] = {widen<L>(p1.b), widen<L>(p2.b), widen<L>(p3.b)};
-    const fixed_int<L> c[3] = {widen<L>(p1.c), widen<L>(p2.c), widen<L>(p3.c)};
-    // 置換列は右辺 -d
-    const fixed_int<L> d[3] = {neg(widen<L>(p1.d)), neg(widen<L>(p2.d)), neg(widen<L>(p3.d))};
+    const vec3<LN> n1{widen<LN>(p1.a), widen<LN>(p1.b), widen<LN>(p1.c)};
+    const vec3<LN> n2{widen<LN>(p2.a), widen<LN>(p2.b), widen<LN>(p2.c)};
+    const vec3<LN> n3{widen<LN>(p3.a), widen<LN>(p3.b), widen<LN>(p3.c)};
+
+    auto cross_compact = [](const vec3<LN>& u, const vec3<LN>& v) noexcept -> vec3<LC> {
+        const auto c = cross(u, v);
+        return {resize<LC>(c.x), resize<LC>(c.y), resize<LC>(c.z)};
+    };
+    const vec3<LC> c0 = cross_compact(n2, n3);
+    const vec3<LC> c1 = cross_compact(n3, n1);
+    const vec3<LC> c2 = cross_compact(n1, n2);
 
     HPointD h{};
     {
-        const fixed_int<L> m[3][3] = {{a[0], b[0], c[0]}, {a[1], b[1], c[1]}, {a[2], b[2], c[2]}};
-        h.w = resize<limbs::kHomoW>(det3(m));
+        constexpr std::size_t LW = (LN + LC + 1 > limbs::kHomoW) ? (LN + LC + 1) : limbs::kHomoW;
+        auto w_acc = widen<LW>(mul(n1.x, c0.x));
+        w_acc = add(w_acc, widen<LW>(mul(n1.y, c0.y)));
+        w_acc = add(w_acc, widen<LW>(mul(n1.z, c0.z)));
+        h.w = resize<limbs::kHomoW>(w_acc);
     }
-    {
-        const fixed_int<L> m[3][3] = {{d[0], b[0], c[0]}, {d[1], b[1], c[1]}, {d[2], b[2], c[2]}};
-        h.x = resize<limbs::kHomoXyz>(det3(m));
-    }
-    {
-        const fixed_int<L> m[3][3] = {{a[0], d[0], c[0]}, {a[1], d[1], c[1]}, {a[2], d[2], c[2]}};
-        h.y = resize<limbs::kHomoXyz>(det3(m));
-    }
-    {
-        const fixed_int<L> m[3][3] = {{a[0], b[0], d[0]}, {a[1], b[1], d[1]}, {a[2], b[2], d[2]}};
-        h.z = resize<limbs::kHomoXyz>(det3(m));
-    }
+
+    const fixed_int<LD> nd1 = neg(widen<LD>(p1.d));
+    const fixed_int<LD> nd2 = neg(widen<LD>(p2.d));
+    const fixed_int<LD> nd3 = neg(widen<LD>(p3.d));
+    constexpr std::size_t LX = (LD + LC + 1 > limbs::kHomoXyz) ? (LD + LC + 1) : limbs::kHomoXyz;
+    auto comb = [&](const fixed_int<LC>& v0, const fixed_int<LC>& v1,
+                    const fixed_int<LC>& v2) noexcept {
+        auto acc = widen<LX>(mul(nd1, v0));
+        acc = add(acc, widen<LX>(mul(nd2, v1)));
+        acc = add(acc, widen<LX>(mul(nd3, v2)));
+        return resize<limbs::kHomoXyz>(acc);
+    };
+    h.x = comb(c0.x, c1.x, c2.x);
+    h.y = comb(c0.y, c1.y, c2.y);
+    h.z = comb(c0.z, c1.z, c2.z);
+
     KRISITE_CHECK(!is_zero(h.w), "intersect3: w == 0（3 平面が一点で交わっていない）");
     return h;
 }

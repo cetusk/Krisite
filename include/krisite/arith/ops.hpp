@@ -22,23 +22,35 @@ KRISITE_HD constexpr std::size_t kmax(std::size_t a, std::size_t b) noexcept {
 /// 2 の補数のまま加算（オーバーフロー検査なし、mod 2^(64N)）。
 template <std::size_t N>
 KRISITE_HD inline fixed_int<N> add_raw(const fixed_int<N>& a, const fixed_int<N>& b) noexcept {
-    fixed_int<N> r{};
-    unsigned char c = 0;
-    for (std::size_t i = 0; i < N; ++i) {
-        c = intr::addcarry64(c, a.limb[i], b.limb[i], &r.limb[i]);
+    if constexpr (N == 1) {
+        fixed_int<1> r{};
+        r.limb[0] = a.limb[0] + b.limb[0];
+        return r;
+    } else {
+        fixed_int<N> r{};
+        unsigned char c = 0;
+        for (std::size_t i = 0; i < N; ++i) {
+            c = intr::addcarry64(c, a.limb[i], b.limb[i], &r.limb[i]);
+        }
+        return r;
     }
-    return r;
 }
 
 /// 2 の補数のまま減算（オーバーフロー検査なし、mod 2^(64N)）。
 template <std::size_t N>
 KRISITE_HD inline fixed_int<N> sub_raw(const fixed_int<N>& a, const fixed_int<N>& b) noexcept {
-    fixed_int<N> r{};
-    unsigned char c = 0;
-    for (std::size_t i = 0; i < N; ++i) {
-        c = intr::subborrow64(c, a.limb[i], b.limb[i], &r.limb[i]);
+    if constexpr (N == 1) {
+        fixed_int<1> r{};
+        r.limb[0] = a.limb[0] - b.limb[0];
+        return r;
+    } else {
+        fixed_int<N> r{};
+        unsigned char c = 0;
+        for (std::size_t i = 0; i < N; ++i) {
+            c = intr::subborrow64(c, a.limb[i], b.limb[i], &r.limb[i]);
+        }
+        return r;
     }
-    return r;
 }
 
 /// r -= x << (64 * off)（mod 2^(64R)）。off + K <= R を仮定。
@@ -134,29 +146,95 @@ KRISITE_HD inline fixed_int<detail::kmax(N, M) + 1> sub_mixed(const fixed_int<N>
 template <std::size_t N, std::size_t M>
 KRISITE_HD inline fixed_int<N + M> mul(const fixed_int<N>& a, const fixed_int<M>& b) noexcept {
     constexpr std::size_t R = N + M;
-    fixed_int<R> r = zero<R>();
+    if constexpr (N == 1 && M == 1) {
+        fixed_int<2> r{};
+#if defined(__CUDA_ARCH__)
+        const long long sa = static_cast<long long>(a.limb[0]);
+        const long long sb = static_cast<long long>(b.limb[0]);
+        r.limb[0] = a.limb[0] * b.limb[0];
+        r.limb[1] = static_cast<u64>(__mul64hi(sa, sb));
+#elif KRISITE_HAS_INT128
+        const __int128 p =
+            static_cast<__int128>(static_cast<i64>(a.limb[0])) * static_cast<i64>(b.limb[0]);
+        r.limb[0] = static_cast<u64>(p);
+        r.limb[1] = static_cast<u64>(static_cast<unsigned __int128>(p) >> 64);
+#else
+        u64 lo = 0, hi = 0;
+        intr::mul64(a.limb[0], b.limb[0], &lo, &hi);
+        if (is_negative(a)) hi -= b.limb[0];
+        if (is_negative(b)) hi -= a.limb[0];
+        r.limb[0] = lo;
+        r.limb[1] = hi;
+#endif
+        return r;
+    } else if constexpr (N == 1 && M == 2) {
+        fixed_int<3> r{};
+        u64 lo0 = 0, hi0 = 0, lo1 = 0, hi1 = 0;
+        intr::mul64(a.limb[0], b.limb[0], &lo0, &hi0);
+        intr::mul64(a.limb[0], b.limb[1], &lo1, &hi1);
+        r.limb[0] = lo0;
+        const unsigned char c1 = intr::addcarry64(0, hi0, lo1, &r.limb[1]);
+        r.limb[2] = hi1 + static_cast<u64>(c1);
+        if (is_negative(a)) {
+            unsigned char bor = intr::subborrow64(0, r.limb[1], b.limb[0], &r.limb[1]);
+            intr::subborrow64(bor, r.limb[2], b.limb[1], &r.limb[2]);
+        }
+        if (is_negative(b)) r.limb[2] -= a.limb[0];
+        return r;
+    } else if constexpr (N == 2 && M == 1) {
+        return mul(b, a);
+    } else if constexpr (N == 2 && M == 2) {
+        fixed_int<4> r{};
+        u64 lo = 0, hi = 0;
+        // row 0: a[0] * b[0..1]
+        intr::mul64(a.limb[0], b.limb[0], &r.limb[0], &hi);
+        intr::mul64(a.limb[0], b.limb[1], &lo, &r.limb[2]);
+        const unsigned char c0 = intr::addcarry64(0, hi, lo, &r.limb[1]);
+        r.limb[2] += static_cast<u64>(c0);
+        // row 1: a[1] * b[0..1]
+        intr::mul64(a.limb[1], b.limb[0], &lo, &hi);
+        unsigned char c1 = intr::addcarry64(0, r.limb[1], lo, &r.limb[1]);
+        u64 t2 = 0;
+        unsigned char c2 = intr::addcarry64(c1, r.limb[2], hi, &t2);
+        r.limb[3] = static_cast<u64>(c2);
+        intr::mul64(a.limb[1], b.limb[1], &lo, &hi);
+        c1 = intr::addcarry64(0, t2, lo, &r.limb[2]);
+        r.limb[3] += hi + static_cast<u64>(c1);
+        // 符号補正
+        if (is_negative(a)) {
+            unsigned char bor = intr::subborrow64(0, r.limb[2], b.limb[0], &r.limb[2]);
+            intr::subborrow64(bor, r.limb[3], b.limb[1], &r.limb[3]);
+        }
+        if (is_negative(b)) {
+            unsigned char bor = intr::subborrow64(0, r.limb[2], a.limb[0], &r.limb[2]);
+            intr::subborrow64(bor, r.limb[3], a.limb[1], &r.limb[3]);
+        }
+        return r;
+    } else {
+        fixed_int<R> r = zero<R>();
 
-    // 符号なし筆算
-    for (std::size_t i = 0; i < N; ++i) {
-        u64 carry = 0;
-        for (std::size_t j = 0; j < M; ++j) {
-            u64 lo = 0, hi = 0;
-            intr::mul64(a.limb[i], b.limb[j], &lo, &hi);
-            const unsigned char c1 = intr::addcarry64(0, r.limb[i + j], lo, &r.limb[i + j]);
-            const unsigned char c2 = intr::addcarry64(0, r.limb[i + j], carry, &r.limb[i + j]);
-            // 128bit の総和が 2^128-1 を超えないため hi + c1 + c2 は 64bit に収まる
-            carry = hi + static_cast<u64>(c1) + static_cast<u64>(c2);
+        // 符号なし筆算
+        for (std::size_t i = 0; i < N; ++i) {
+            u64 carry = 0;
+            for (std::size_t j = 0; j < M; ++j) {
+                u64 lo = 0, hi = 0;
+                intr::mul64(a.limb[i], b.limb[j], &lo, &hi);
+                const unsigned char c1 = intr::addcarry64(0, r.limb[i + j], lo, &r.limb[i + j]);
+                const unsigned char c2 = intr::addcarry64(0, r.limb[i + j], carry, &r.limb[i + j]);
+                // 128bit の総和が 2^128-1 を超えないため hi + c1 + c2 は 64bit に収まる
+                carry = hi + static_cast<u64>(c1) + static_cast<u64>(c2);
+            }
+            u64 k = carry;
+            for (std::size_t p = i + M; p < R && k != 0; ++p) {
+                k = static_cast<u64>(intr::addcarry64(0, r.limb[p], k, &r.limb[p]));
+            }
         }
-        u64 k = carry;
-        for (std::size_t p = i + M; p < R && k != 0; ++p) {
-            k = static_cast<u64>(intr::addcarry64(0, r.limb[p], k, &r.limb[p]));
-        }
+
+        // 符号補正
+        if (is_negative(a)) detail::sub_shifted(r, b, N);
+        if (is_negative(b)) detail::sub_shifted(r, a, M);
+        return r;
     }
-
-    // 符号補正
-    if (is_negative(a)) detail::sub_shifted(r, b, N);
-    if (is_negative(b)) detail::sub_shifted(r, a, M);
-    return r;
 }
 
 // ---- 比較 -------------------------------------------------------------------

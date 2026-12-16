@@ -3475,3 +3475,52 @@ CP1 500 対から均等抽出した層化 50 対（2K〜196K 三角形/対、Uni
 | `eval(beta=3.0)`（高精度 2 次多重極） | — | — | **`4.15e-04`**（`b=2` 比 12.7× 低減） | **398/398** |
 
 - 欠損メッシュ（10% 面欠損球）および法線付き点群（Fibonacci 球面 2,048 点、明示面積 + BVH $k$-NN 自動円盤面積推定）でも全 871 検証 PASS（ASan+UBSan 0 エラー、`b=21` / `b=26` 両対応）。
+
+---
+
+## 全体最適化（CPU + CUDA GPU）実測（`perf/cpu-gpu-opt`, 2026-12-16）
+
+**測定環境**:
+- Google Colab GPU（**NVIDIA Tesla T4 `sm_75` / 15,360 MiB VRAM**、CUDA 13.0 `nvcc 13.0.88 --fmad=false --expt-relaxed-constexpr`、2 vCPU、`g++ 13.3.0 -O3 -DNDEBUG -ffp-contract=off -pthread`、既定精度 **`b=26`**、3 回中央値）
+- **Before**: `main`（`7879b04`, `v0.4.0`） vs **After**: `perf/cpu-gpu-opt`（同一 VM・同一入力・**全 7 ワークロードで Before CPU == After CPU == After GPU ハッシュ完全一致 `EX=1`・`MF=1`**）
+
+### 主な最適化施策（100% ビット完全一致・ゼロ外部依存維持）
+
+1. **算術・厳密述語コア（CPU / CUDA 共通）** (`arith/ops.hpp`, `geom/plane.hpp`, `geom/predicates.hpp`):
+   - `add_raw<1>` / `sub_raw<1>` / `mul<1,1>`・`mul<1,2>`・`mul<2,1>`・`mul<2,2>` の高速特殊化（可搬 `-DKRISITE_NO_INTRINSICS -DKRISITE_NO_INT128` フォールバック維持）
+   - `plane_from_triangle` の `b<=30` 厳密 `int64` 外積高速経路、`intersect3` の法線 (`LN=1`) / オフセット (`LD=2`) 分離展開（`216 → 60` 回 `mul64`、ビット同値）
+   - `orient3d` の厳密 `int64` 2×2 小行列式＋FP64 フィルタ、`orient2d` の `b<=30` 厳密 `int64` 高速経路、`cmp_h` の `w1 == -w2` ゼロ乗算高速経路、`PlaneApprox`＋厳密誤差上界付き `intersect3_approx`
+2. **CPU / GPU 共通パイプライン最適化** (`csg/raycast.hpp`, `csg/soup_boolean.hpp`, `csg/tjunction.hpp`, `csg/to_mesh.hpp`, `mesh/split.hpp`):
+   - `raycast`: レイごとに `pd[4]` を事前計算し 2D 投影早期棄却を `side(pl, p)` より前に移動（重複 `side` / `orient2d_h` 削減）
+   - `soup_boolean`: `CutVert` の遅延厳密 `HPointD` 化（`intersect3_approx`）、C4 共平面揃えの初期保守 AABB 事前棄却（`plane_misses_cut_bb`）、`cuts_for` の支持平面 AABB 合併 `sup_aabb`＋X 区間二分探索索引（$O(G^2) 	o O(G \log G + K)$、切断順序厳密保存）
+   - `tjunction`: `CellPlaneVertexIndex::build` のフラットハッシュ表・`depth_mask`・FP64 保守セル特定・群 AABB (`gbox`) X ソート二分探索（`idx` 4.4×〜6.5× 高速化）
+   - `split` / `to_mesh`: 非過剰頂点の L1 局所隣接探索・次数 2 かつ逆向き確認済み多様体の高速検証パス、`to_mesh` のスレッド局所バッファ再利用と `tri_normal` 並列化
+3. **CUDA GPU バックエンド最適化** (`src/gpu/cuda_points.cu`, `cuda_classify.cu`, `cuda_arrange.cu`):
+   - `cuda_points`: 128 スレッド共有メモリ **Montgomery バッチ逆元**（ブロックあたり `proj_mod_inv` 1 回、123 万点厳密交点＋ハッシュを 5 ms）
+   - `cuda_classify`: 2D 先行・単一 `side` 化、および `d_try_interior_point` の厳密誤差付き `intersect3_approx` 化（カーネル 2.4×〜2.6× 高速化、フォールバック 0.00%）
+   - `cuda_arrange`: 厳密誤差付き FP64 Cramer 頂点近似＋**2 パス動的断片並列 GPU multicut**（`pos → neg` DFS 順序厳密保存、全ケース GPU フォールバック **0.00%**、`DenseLeaf` 大規模 C4 群の GPU 直接投入対応）
+
+### 1. 述語マイクロベンチマーク（`pred_bench`, `b=26`, 同一 VM）
+
+| 演算 | Before (`7879b04`) | After (`perf/cpu-gpu-opt`) | 倍率 |
+|---|---:|---:|---:|
+| `orient3d(IPoint x4)` | 107.36 ns/op | **10.40 ns/op** | **10.32×** |
+| `orient2d(IPoint x3, Z)` | 11.90 ns/op | **3.02 ns/op** | **3.94×** |
+| `intersect3(Plane x3)` | 667.29 ns/op | **194.34 ns/op** | **3.43×** |
+| `plane_from_triangle` | 18.28 ns/op | **6.48 ns/op** | **2.82×** |
+| `side(plane, IPoint)` | 16.84 ns/op | **11.86 ns/op** | **1.42×** |
+| `side(plane, HPoint)` | 139.29 ns/op | 138.95 ns/op | 1.00× |
+
+### 2. 7 ワークロード Before vs After（`b=26`, Tesla T4 + 2 vCPU, 3 回中央値）
+
+| ケース | 入力面数 | CPU Before (`bool` / 合計) | CPU After (`bool` / 合計) | CPU 倍率 (`bool` / 合計) | GPU Before (`bool` / 合計) | GPU After (`bool` / 合計) | GPU 倍率 (`bool` / 合計) | GPU After / CPU Before | 一致 / 位相 |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---|
+| `Box2_12+12` | 24 | 1.0 / 1.4 ms | **0.7 / 1.0 ms** | **1.43× / 1.40×** | 1.0 / 1.3 ms | **0.6 / 0.9 ms** | **1.67× / 1.44×** | **1.56×** | `EX=1` / `MF=1` |
+| `Sphere8K_4K+4K` | 7,920 | 295.4 / 399.8 ms | **199.8 / 264.1 ms** | **1.48× / 1.51×** | 135.2 / 216.4 ms | **103.3 / 162.2 ms** | **1.31× / 1.33×** | **2.46×** | `EX=1` / `MF=1` |
+| `Torus20K_adapt` | 20,000 | 1,917.7 / 2,333.0 ms | **806.1 / 1,055.3 ms** | **2.38× / 2.21×** | 577.5 / 937.3 ms | **534.7 / 753.3 ms** | **1.08× / 1.24×** | **3.10×** | `EX=1` / `MF=1` |
+| `Torus50K_adapt` | 51,200 | 3,034.3 / 3,968.8 ms | **1,764.7 / 2,304.7 ms** | **1.72× / 1.72×** | 1,237.9 / 2,019.8 ms | **813.1 / 1,287.9 ms** | **1.52× / 1.57×** | **3.08×** | `EX=1` / `MF=1` |
+| `Torus100K_adapt` | 102,400 | 7,932.0 / 9,915.5 ms | **3,511.7 / 4,921.4 ms** | **2.26× / 2.01×** | 2,629.0 / 4,391.4 ms | **1,592.4 / 2,731.9 ms** | **1.65× / 1.61×** | **3.63×** | `EX=1` / `MF=1` |
+| `DenseLeaf_Single6K` | 6,720 | 4,331.9 / 5,814.1 ms | **1,237.2 / 2,036.8 ms** | **3.50× / 2.85×** | 5,106.8 / 6,268.3 ms | **912.2 / 1,701.0 ms** | **5.60× / 3.69×** | **3.42×** | `EX=1` / `MF=1` |
+| `Chain3_(A∪B)\C` | 23,960 | 2,817.7 / 3,265.4 ms | **1,644.3 / 1,907.9 ms** | **1.71× / 1.71×** | 1,106.8 / 1,501.6 ms | **787.0 / 1,024.1 ms** | **1.41× / 1.47×** | **3.19×** | `EX=1` / `MF=1` |
+
+- **検証**: `clang-format==22.1.8` 0 違反、`b=26` 全 46/46 `ctest` PASS、`b=21` CUDA ON（`gpu_exact` 6/6・`cp5n` 9,490 検証）PASS、可搬経路（`-DKRISITE_NO_INTRINSICS=1 -DKRISITE_NO_INT128=1 -Wall -Wextra -Werror`）0 警告 PASS、ASan+UBSan 0 エラー、`scripts/smoke_packaging.sh` PASS。

@@ -8,6 +8,7 @@
 #include <array>
 #include <cstddef>
 #include <cstdint>
+#include <vector>
 
 #include "krisite/geom/plane.hpp"
 #include "krisite/geom/point.hpp"
@@ -132,6 +133,9 @@ struct GpuArrangeOutput {
     std::uint32_t max_edges = 0;
     std::uint32_t used_frags = 0;
     std::uint32_t used_edges = 0;
+    // 任意: 非 null のとき GPU 2 パス動的 multicut が必要サイズへ自動拡張して格納する
+    std::vector<GpuArrangeFragOut>* frags_vec = nullptr;
+    std::vector<std::uint32_t>* edges_vec = nullptr;
 };
 
 #if defined(KRISITE_ENABLE_CUDA) && KRISITE_ENABLE_CUDA

@@ -784,7 +784,19 @@ inline std::vector<Tri> split_contacts(
     auto t_diag = clk::now();
     // 次数 3 以上の辺の診断（§5.5 の予測に使う）
     std::vector<char> endpoint_of_excess(vertex_count, 0);
+    bool all_edges_deg2 = true;
     for (const auto& kv : edge_tris) {
+        if (kv.second.size() != 2) {
+            all_edges_deg2 = false;
+        } else if (all_edges_deg2) {
+            const VertexId u = kv.first.first, v = kv.first.second;
+            auto is_fwd = [&](std::size_t ti) noexcept -> bool {
+                const Tri& t = tris[ti];
+                return (t[0] == u && t[1] == v) || (t[1] == u && t[2] == v) ||
+                       (t[2] == u && t[0] == v);
+            };
+            if (is_fwd(kv.second[0]) == is_fwd(kv.second[1])) all_edges_deg2 = false;
+        }
         if (kv.second.size() <= 2) continue;
         ++st.excess_edges;
         st.predicted_delta_e += kv.second.size() / 2 - 1;
@@ -804,64 +816,69 @@ inline std::vector<Tri> split_contacts(
     // **owner で分けてはいけません**（§5.1.2）。$A \setminus B$ のように結果が自分自身に
     // 接触する配置では、各シートが A の面 1 枚と B の面 1 枚から成り、組がシートを
     // またぎます。**正しい基準は面の連結成分です。**
-    detail::SmallDsu comp(tris.size());
-    for (const auto& kv : edge_tris) {
-        if (kv.second.size() == 2) comp.unite(kv.second[0], kv.second[1]);
-    }
     // 過剰な辺 → 「同じ組に属する三角形の対」
     std::map<std::pair<VertexId, VertexId>, std::vector<std::vector<std::size_t>>> edge_groups;
     /// **対応付けができなかった辺。** ここでは分裂させません（§5.1.2.2）
     std::set<std::pair<VertexId, VertexId>> unsplit;
-    for (const auto& kv : edge_tris) {
-        if (kv.second.size() <= 2) continue;
-        std::map<std::size_t, std::vector<std::size_t>> by_key;
-        for (std::size_t t : kv.second) {
-            const std::size_t key =
-                (owner != nullptr) ? static_cast<std::size_t>((*owner)[t]) : comp.find(t);
-            by_key[key].push_back(t);
-        }
-        bool ok = by_key.size() == kv.second.size() / 2;
-        for (const auto& gk : by_key) {
-            if (gk.second.size() != 2) ok = false;
-        }
-        if (!ok && geom != nullptr && sopt.radial_sort && geom->valid(tris.size())) {
-            // **★ 連結成分では分けられない配置**（§5.1.2.1）。
-            // **辺まわりの角度で分け直します**（`IMPL-phase5.md` §93）。
-            //
-            // **実データが要求してきた機構です** — CP1 で 1 対、CP2 で 12 対が
-            // ここに到達しています。**Phase 2 では「到達するか分からない」配置でした。**
-            ++st.radial_attempted;
-            std::vector<std::vector<std::size_t>> groups;
-            if (detail::radial_pair(tris, *geom, kv.first.first, kv.first.second,
-                                    std::vector<std::size_t>(kv.second.begin(), kv.second.end()),
-                                    &groups, &st)) {
-                edge_groups[kv.first] = std::move(groups);
-                continue;
+    if (st.excess_edges > 0) {
+        detail::SmallDsu comp(owner != nullptr ? 0 : tris.size());
+        if (owner == nullptr) {
+            for (const auto& kv : edge_tris) {
+                if (kv.second.size() == 2) comp.unite(kv.second[0], kv.second[1]);
             }
         }
-        if (!ok) {
-            // **§5.1.2.2: 分裂させずに次数 4 のまま残します**（案 A）。
-            //
-            // 2 枚のシートが別の場所で繋がっていると 4 枚が同一成分に入り、
-            // 連結成分では分けられません（§5.1.2.1）。
-            //
-            // **ここで辺を扱いから外してはいけません。** 外すと扇がまったく併合されず、
-            // **次数 4 の辺が次数 1 の辺 4 本に裂けます**（実測: 欠損辺 32 本、
-            // $\partial S \ne 0$）。**分裂を諦めたほうが、諦め方を誤るより良い。**
-            //
-            // 残せば非多様体ではありますが**閉じたまま**で、§9.3.1 の除外条件
-            // （次数が偶数、最大 4、向きの整合）を満たす契約適合の出力です。
-            //
-            // **適用はこの辺だけに限ります**（§9.3.1 の「広げすぎない」規律）。
-            ++st.unresolved;
-            ++st.unsplit_edges;
-            unsplit.insert(kv.first);
-            // **予測から取り下げます。** この辺は分裂しないので $\Delta E$ に寄与しません。
-            // 取り下げないと §5.5 の検算が「予測と実測が違う」と言い続けます
-            st.predicted_delta_e -= kv.second.size() / 2 - 1;
-            continue;
+        for (const auto& kv : edge_tris) {
+            if (kv.second.size() <= 2) continue;
+            std::map<std::size_t, std::vector<std::size_t>> by_key;
+            for (std::size_t t : kv.second) {
+                const std::size_t key =
+                    (owner != nullptr) ? static_cast<std::size_t>((*owner)[t]) : comp.find(t);
+                by_key[key].push_back(t);
+            }
+            bool ok = by_key.size() == kv.second.size() / 2;
+            for (const auto& gk : by_key) {
+                if (gk.second.size() != 2) ok = false;
+            }
+            if (!ok && geom != nullptr && sopt.radial_sort && geom->valid(tris.size())) {
+                // **★ 連結成分では分けられない配置**（§5.1.2.1）。
+                // **辺まわりの角度で分け直します**（`IMPL-phase5.md` §93）。
+                //
+                // **実データが要求してきた機構です** — CP1 で 1 対、CP2 で 12 対が
+                // ここに到達しています。**Phase 2 では「到達するか分からない」配置でした。**
+                ++st.radial_attempted;
+                std::vector<std::vector<std::size_t>> groups;
+                if (detail::radial_pair(
+                        tris, *geom, kv.first.first, kv.first.second,
+                        std::vector<std::size_t>(kv.second.begin(), kv.second.end()), &groups,
+                        &st)) {
+                    edge_groups[kv.first] = std::move(groups);
+                    continue;
+                }
+            }
+            if (!ok) {
+                // **§5.1.2.2: 分裂させずに次数 4 のまま残します**（案 A）。
+                //
+                // 2 枚のシートが別の場所で繋がっていると 4 枚が同一成分に入り、
+                // 連結成分では分けられません（§5.1.2.1）。
+                //
+                // **ここで辺を扱いから外してはいけません。** 外すと扇がまったく併合されず、
+                // **次数 4 の辺が次数 1 の辺 4 本に裂けます**（実測: 欠損辺 32 本、
+                // $\partial S \ne 0$）。**分裂を諦めたほうが、諦め方を誤るより良い。**
+                //
+                // 残せば非多様体ではありますが**閉じたまま**で、§9.3.1 の除外条件
+                // （次数が偶数、最大 4、向きの整合）を満たす契約適合の出力です。
+                //
+                // **適用はこの辺だけに限ります**（§9.3.1 の「広げすぎない」規律）。
+                ++st.unresolved;
+                ++st.unsplit_edges;
+                unsplit.insert(kv.first);
+                // **予測から取り下げます。** この辺は分裂しないので $\Delta E$ に寄与しません。
+                // 取り下げないと §5.5 の検算が「予測と実測が違う」と言い続けます
+                st.predicted_delta_e -= kv.second.size() / 2 - 1;
+                continue;
+            }
+            for (const auto& gk : by_key) edge_groups[kv.first].push_back(gk.second);
         }
-        for (const auto& gk : by_key) edge_groups[kv.first].push_back(gk.second);
     }
 
     // ---- 頂点ごとに扇を数え、複製の割り当てを決める ----
@@ -890,8 +907,9 @@ inline std::vector<Tri> split_contacts(
     // 数万になると、確保だけで並列化の利得が消えます（実測: 並列化しても 1.19 倍。
     // `IMPL-phase4.md` §2.3）。**器を使い回せば確保は 1 スレッドあたり数回**です。
     struct Scratch {
-        std::vector<std::size_t> parent;  ///< DSU
-        std::vector<std::size_t> root;    ///< 初出順の根
+        std::vector<std::size_t> parent;                    ///< DSU
+        std::vector<std::size_t> root;                      ///< 初出順の根
+        std::vector<std::pair<VertexId, std::size_t>> adj;  ///< 非過剰頂点の高速局所辺照合用
     };
     const unsigned nthreads = (pool != nullptr) ? pool->size() : 1u;
     std::vector<Scratch> tl(nthreads);
@@ -932,41 +950,67 @@ inline std::vector<Tri> split_contacts(
             if (a != b) sc.parent[a] = b;
         };
 
-        for (std::size_t t : inc) {
-            for (int k = 0; k < 3; ++k) {
-                const VertexId a = tris[t][k], b = tris[t][(k + 1) % 3];
-                if (a != v && b != v) continue;  // v に接する辺だけ
-                const auto key = detail::undirected(a, b);
-                // **`operator[]` を使わないこと。** 無ければ挿入するので、
-                // 並列に読むと表を壊します（`const` な `find` で引きます）
-                const auto eit = edge_tris.find(key);
-                if (eit == edge_tris.end()) continue;
-                const auto& sh = eit->second;
-                if (sh.size() == 2) {
-                    // 多様体な辺は扇を繋ぐ
-                    const std::size_t i0 = index_of(sh[0]), i1 = index_of(sh[1]);
-                    if (i0 < n && i1 < n) unite(i0, i1);
-                } else if (unsplit.count(key) != 0) {
-                    // **対応付け不能な辺は分裂させない**（§5.1.2.2）。
-                    // 接する三角形を**全部つなぐ**ので、扇は分かれず次数 4 が残ります。
-                    // **何もしない（`continue`）と裂けます。**
-                    const std::size_t i0 = index_of(sh[0]);
-                    if (i0 < n) {
-                        for (std::size_t j = 1; j < sh.size(); ++j) {
-                            const std::size_t ij = index_of(sh[j]);
-                            if (ij < n) unite(i0, ij);
+        if (!endpoint_of_excess[v]) {
+            // 過剰辺に接続しない頂点（99.9%）では全辺が次数 <= 2 のため、
+            // 同じ対向頂点 w を共有する 2 三角形を L1 局所照合で直接結合できる（二分探索 0 回）。
+            sc.adj.clear();
+            sc.adj.reserve(n * 2);
+            for (std::size_t i = 0; i < n; ++i) {
+                const Tri& tr = tris[inc[i]];
+                if (tr[0] != v) sc.adj.emplace_back(tr[0], i);
+                if (tr[1] != v) sc.adj.emplace_back(tr[1], i);
+                if (tr[2] != v) sc.adj.emplace_back(tr[2], i);
+            }
+            if (sc.adj.size() <= 32) {
+                for (std::size_t i = 0; i < sc.adj.size(); ++i) {
+                    const VertexId w = sc.adj[i].first;
+                    const std::size_t ti = sc.adj[i].second;
+                    for (std::size_t j = i + 1; j < sc.adj.size(); ++j) {
+                        if (sc.adj[j].first == w) {
+                            unite(ti, sc.adj[j].second);
+                            break;
                         }
                     }
-                } else {
-                    // **過剰な辺は「同じ組」の中だけ繋ぐ**（§5.1.2）
-                    const auto it = edge_groups.find(key);
-                    if (it == edge_groups.end()) continue;  // 分けられなかった辺
-                    for (const auto& grp : it->second) {
-                        const std::size_t i0 = index_of(grp[0]);
-                        if (i0 >= n) continue;
-                        for (std::size_t j = 1; j < grp.size(); ++j) {
-                            const std::size_t ij = index_of(grp[j]);
-                            if (ij < n) unite(i0, ij);
+                }
+            } else {
+                std::sort(sc.adj.begin(), sc.adj.end(),
+                          [](const auto& x, const auto& y) { return x.first < y.first; });
+                for (std::size_t i = 0; i + 1 < sc.adj.size(); ++i) {
+                    if (sc.adj[i].first == sc.adj[i + 1].first) {
+                        unite(sc.adj[i].second, sc.adj[i + 1].second);
+                    }
+                }
+            }
+        } else {
+            for (std::size_t t : inc) {
+                for (int k = 0; k < 3; ++k) {
+                    const VertexId a = tris[t][k], b = tris[t][(k + 1) % 3];
+                    if (a != v && b != v) continue;  // v に接する辺だけ
+                    const auto key = detail::undirected(a, b);
+                    const auto eit = edge_tris.find(key);
+                    if (eit == edge_tris.end()) continue;
+                    const auto& sh = eit->second;
+                    if (sh.size() == 2) {
+                        const std::size_t i0 = index_of(sh[0]), i1 = index_of(sh[1]);
+                        if (i0 < n && i1 < n) unite(i0, i1);
+                    } else if (unsplit.count(key) != 0) {
+                        const std::size_t i0 = index_of(sh[0]);
+                        if (i0 < n) {
+                            for (std::size_t j = 1; j < sh.size(); ++j) {
+                                const std::size_t ij = index_of(sh[j]);
+                                if (ij < n) unite(i0, ij);
+                            }
+                        }
+                    } else {
+                        const auto it = edge_groups.find(key);
+                        if (it == edge_groups.end()) continue;
+                        for (const auto& grp : it->second) {
+                            const std::size_t i0 = index_of(grp[0]);
+                            if (i0 >= n) continue;
+                            for (std::size_t j = 1; j < grp.size(); ++j) {
+                                const std::size_t ij = index_of(grp[j]);
+                                if (ij < n) unite(i0, ij);
+                            }
                         }
                     }
                 }
@@ -1123,7 +1167,24 @@ inline std::vector<Tri> split_contacts(
         bool ok_manifold = true;
         bool have_delta = false;
         std::size_t dv = 0, de = 0;
-        if (!sopt.verify_naive) {
+        if (!sopt.verify_naive && all_edges_deg2 && st.excess_edges == 0 &&
+            st.split_vertices == 0 && next_id == vertex_count) {
+            // 全辺の次数が 2 かつ全頂点が単一扇かつ頂点変更なし → 退化三角形が無い限り多様体確定
+            bool any_degen = false;
+            for (const Tri& tr : out) {
+                if (tr[0] == tr[1] || tr[1] == tr[2] || tr[2] == tr[0]) {
+                    any_degen = true;
+                    break;
+                }
+            }
+            if (!any_degen) {
+                ok_manifold = true;
+                dv = 0;
+                de = 0;
+                have_delta = true;
+            }
+        }
+        if (!have_delta && !sopt.verify_naive) {
             const detail::SplitTopo tp = detail::split_topology(tris, out, edge_tris, next_id);
             if (tp.degenerate) {
                 // **同値性の前提が破れました**（出力に退化三角形がある）。

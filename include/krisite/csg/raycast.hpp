@@ -14,6 +14,8 @@
 #ifndef KRISITE_CSG_RAYCAST_HPP
 #define KRISITE_CSG_RAYCAST_HPP
 
+#include <type_traits>
+
 #include "krisite/csg/ray_index.hpp"
 #include "krisite/geom/plane.hpp"
 #include "krisite/geom/predicates.hpp"
@@ -242,6 +244,39 @@ inline void winding_split(const mesh::TriMesh& m, const Point& p, const geom::Pl
     const int ui = static_cast<int>(uu);
     const int vi = static_cast<int>(vv);
 
+    double pd[4] = {0.0, 0.0, 0.0, 1.0};
+    if constexpr (std::is_same_v<Point, geom::HPointD>) {
+        pd[0] = geom::detail::to_double_approx(p.x);
+        pd[1] = geom::detail::to_double_approx(p.y);
+        pd[2] = geom::detail::to_double_approx(p.z);
+        pd[3] = geom::detail::to_double_approx(p.w);
+    } else {
+        pd[0] = static_cast<double>(p.x);
+        pd[1] = static_cast<double>(p.y);
+        pd[2] = static_cast<double>(p.z);
+        pd[3] = 1.0;
+    }
+    const double pw_d = pd[3];
+    auto raw_o2d = [&](const geom::IPoint& a, const geom::IPoint& b, geom::Axis ax) noexcept {
+        if constexpr (std::is_same_v<Point, geom::HPointD>) {
+            const int u_ax = static_cast<int>(detail::proj_u(ax));
+            const int v_ax = static_cast<int>(detail::proj_v(ax));
+            return geom::orient2d_h_approx(a, b, p, pd[u_ax], pd[v_ax], pw_d, ax);
+        } else {
+            const geom::Axis u_ax = detail::proj_u(ax), v_ax = detail::proj_v(ax);
+            return geom::orient2d(detail::comp(a, u_ax), detail::comp(a, v_ax),
+                                  detail::comp(b, u_ax), detail::comp(b, v_ax),
+                                  detail::comp(p, u_ax), detail::comp(p, v_ax));
+        }
+    };
+    auto fast_side = [&](const geom::PlaneD& pl) noexcept {
+        if constexpr (std::is_same_v<Point, geom::HPointD>) {
+            return geom::side_approx(pl, p, pd[0], pd[1], pd[2], pd[3]);
+        } else {
+            return geom::side(pl, p);
+        }
+    };
+
     auto visit = [&](std::size_t j) {
         const mesh::Tri& t = m.triangles[j];
         const geom::IPoint& a = m.vertices[t[0]];
@@ -352,26 +387,45 @@ inline void winding_split(const mesh::TriMesh& m, const Point& p, const geom::Pl
                 }
             }
         }
+        const int nx = detail::normal_comp_sign(pl, along);
         bool on_face = false, strict = false;
-        if (geom::side(pl, p) == 0) {
-            const geom::Axis ax = (arith::sign(pl.a) != 0)   ? geom::Axis::X
-                                  : (arith::sign(pl.b) != 0) ? geom::Axis::Y
-                                                             : geom::Axis::Z;
-            const int o1 = geom::orient2d_h(a, b, p, ax);
-            const int o2 = geom::orient2d_h(b, c, p, ax);
-            const int o3 = geom::orient2d_h(c, a, p, ax);
-            const bool neg = (o1 < 0) || (o2 < 0) || (o3 < 0);
-            const bool pos = (o1 > 0) || (o2 > 0) || (o3 > 0);
-            on_face = !(neg && pos);
-            strict = (o1 != 0) && (o2 != 0) && (o3 != 0);
-        }
-        if (!on_face) {
-            // **平面を使い回します。** ここで作り直すと 1 三角形あたり 2 回になります
-            if (detail::crosses_with(pl, a, b, c, p, along)) {
-                *w_other += detail::normal_comp_sign(pl, along);
-                if (sup.hits != nullptr) ++*sup.hits;
+        if (nx != 0) {
+            const int r1 = raw_o2d(a, b, along);
+            const int r2 = raw_o2d(b, c, along);
+            if ((r1 > 0 && r2 < 0) || (r1 < 0 && r2 > 0)) return;
+            const int r3 = raw_o2d(c, a, along);
+            const bool has_neg = (r1 < 0) || (r2 < 0) || (r3 < 0);
+            const bool has_pos = (r1 > 0) || (r2 > 0) || (r3 > 0);
+            if (has_neg && has_pos) return;
+
+            const int sp = fast_side(pl);
+            if (sp == 0) {
+                on_face = true;
+                strict = (r1 != 0) && (r2 != 0) && (r3 != 0);
+            } else {
+                const int o1 = detail::perturbed_orient(r1, a, b, along);
+                const int o2 = detail::perturbed_orient(r2, b, c, along);
+                const int o3 = detail::perturbed_orient(r3, c, a, along);
+                if (o1 != 0 && o1 == o2 && o2 == o3 && sp != nx) {
+                    *w_other += nx;
+                    if (sup.hits != nullptr) ++*sup.hits;
+                }
+                return;
             }
-            return;
+        } else {
+            if (fast_side(pl) == 0) {
+                const geom::Axis ax = (arith::sign(pl.a) != 0)   ? geom::Axis::X
+                                      : (arith::sign(pl.b) != 0) ? geom::Axis::Y
+                                                                 : geom::Axis::Z;
+                const int o1 = raw_o2d(a, b, ax);
+                const int o2 = raw_o2d(b, c, ax);
+                const int o3 = raw_o2d(c, a, ax);
+                const bool neg = (o1 < 0) || (o2 < 0) || (o3 < 0);
+                const bool pos = (o1 > 0) || (o2 > 0) || (o3 > 0);
+                on_face = !(neg && pos);
+                strict = (o1 != 0) && (o2 != 0) && (o3 != 0);
+            }
+            if (!on_face) return;
         }
         if (sup.hits != nullptr) ++*sup.hits;  // 載っている面も「寄与した」に数えます
         // **載っている面（シート）。** レイはここから出るので、跨ぐかどうかは

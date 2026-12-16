@@ -47,21 +47,6 @@ __device__ inline int d_perturbed_orient(int raw, const geom::IPoint& a, const g
     return 0;
 }
 
-__device__ inline bool d_crosses_with(const geom::PlaneD& pl, const geom::IPoint& a,
-                                      const geom::IPoint& b, const geom::IPoint& c,
-                                      const geom::HPointD& p, geom::Axis along) noexcept {
-    if (geom::is_degenerate(pl)) return false;
-    const int nx = d_normal_comp_sign(pl, along);
-    if (nx == 0) return false;
-    const int o1 = d_perturbed_orient(geom::orient2d_h(a, b, p, along), a, b, along);
-    const int o2 = d_perturbed_orient(geom::orient2d_h(b, c, p, along), b, c, along);
-    const int o3 = d_perturbed_orient(geom::orient2d_h(c, a, p, along), c, a, along);
-    if (o1 == 0 || o2 == 0 || o3 == 0) return false;
-    if (o1 != o2 || o2 != o3) return false;
-    const int sp = geom::side(pl, p);
-    return (sp != 0) && (sp != nx);
-}
-
 __device__ inline std::uint32_t d_cell0(std::int64_t x, std::int64_t origin, std::int64_t step,
                                         std::uint32_t res0) noexcept {
     if (x <= origin) return 0;
@@ -163,20 +148,47 @@ __device__ inline bool d_try_interior_point(const geom::PlaneD* __restrict__ tab
     int inward[kMaxGpuEdges];
     for (int k = 0; k < n; ++k) inward[k] = 0;
 
+    const geom::detail::PlaneApprox sp_ap = geom::detail::make_plane_approx(sp);
+    geom::detail::PlaneApprox ep_ap[kMaxGpuEdges];
+    for (int i = 0; i < n; ++i) {
+        ep_ap[i] = geom::detail::make_plane_approx(table[edges[i]]);
+    }
     double cx = 0.0, cy = 0.0, cz = 0.0;
     for (int i = 0; i < n; ++i) {
-        const std::uint32_t ea = edges[(i + n - 1) % n];
-        const std::uint32_t eb = edges[i];
-        const geom::HPointD v = geom::intersect3(sp, table[ea], table[eb]);
-        if (arith::is_zero(v.w)) return false;
-        const double w = d_approx(v.w);
-        cx += d_approx(v.x) / w;
-        cy += d_approx(v.y) / w;
-        cz += d_approx(v.z) / w;
-        // 頂点 i は辺 (i-2+n)%n に載らない対角頂点
+        const int ia = (i + n - 1) % n;
         const int ek = (i + n - 2) % n;
-        if (inward[ek] == 0) {
-            inward[ek] = geom::side(table[edges[ek]], v);
+        const geom::detail::ApproxVertErr av =
+            geom::detail::intersect3_approx(sp_ap, ep_ap[ia], ep_ap[i]);
+        if (av.ok) {
+            cx += av.x;
+            cy += av.y;
+            cz += av.z;
+            if (inward[ek] == 0) {
+                const geom::detail::PlaneApprox& ep = ep_ap[ek];
+                const double val = (ep.a * av.x + ep.b * av.y) + (ep.c * av.z + ep.d);
+                const double mag =
+                    (fabs(ep.a * av.x) + fabs(ep.b * av.y)) + (fabs(ep.c * av.z) + fabs(ep.d));
+                const double err =
+                    64.0 * 1.1102230246251565e-16 * mag +
+                    1.0001 * (fabs(ep.a) * av.ex + fabs(ep.b) * av.ey + fabs(ep.c) * av.ez);
+                if (isfinite(err) && fabs(val) > err) {
+                    inward[ek] = (val > 0.0) ? 1 : -1;
+                } else {
+                    const geom::HPointD v = geom::intersect3(sp, table[edges[ia]], table[edges[i]]);
+                    if (arith::is_zero(v.w)) return false;
+                    inward[ek] = geom::side(table[edges[ek]], v);
+                }
+            }
+        } else {
+            const geom::HPointD v = geom::intersect3(sp, table[edges[ia]], table[edges[i]]);
+            if (arith::is_zero(v.w)) return false;
+            const double w = d_approx(v.w);
+            cx += d_approx(v.x) / w;
+            cy += d_approx(v.y) / w;
+            cz += d_approx(v.z) / w;
+            if (inward[ek] == 0) {
+                inward[ek] = geom::side(table[edges[ek]], v);
+            }
         }
     }
     // 稀に ek に対し頂点 (ek+2)%n が載る場合、残りの頂点で埋める
@@ -307,35 +319,68 @@ __device__ inline void d_winding_split(const GpuSourceDesc& src,
     const bool have_fc = geom::axis_floor_ceil(p, geom::Axis::X, p_fl[0], p_ce[0]) &&
                          geom::axis_floor_ceil(p, geom::Axis::Y, p_fl[1], p_ce[1]) &&
                          geom::axis_floor_ceil(p, geom::Axis::Z, p_fl[2], p_ce[2]);
+    const double pd[4] = {geom::detail::to_double_approx(p.x), geom::detail::to_double_approx(p.y),
+                          geom::detail::to_double_approx(p.z), geom::detail::to_double_approx(p.w)};
 
     auto visit = [&](std::uint32_t j) noexcept {
         const mesh::Tri t = tris[j];
         const geom::IPoint a = verts[t[0]];
         const geom::IPoint b = verts[t[1]];
         const geom::IPoint c = verts[t[2]];
+
+        // 2D 投影（along 軸）を先に評価し、厳密外側なら tplanes[j] のロードと side を丸ごと回避
+        const int r1 = geom::orient2d_h_approx(a, b, p, pd[ui], pd[vi], pd[3], along);
+        const int r2 = geom::orient2d_h_approx(b, c, p, pd[ui], pd[vi], pd[3], along);
+        const bool maybe_miss12 = ((r1 > 0 && r2 < 0) || (r1 < 0 && r2 > 0));
+        int r3 = 0;
+        bool outside_along = maybe_miss12;
+        if (!outside_along) {
+            r3 = geom::orient2d_h_approx(c, a, p, pd[ui], pd[vi], pd[3], along);
+            const bool has_neg = (r1 < 0) || (r2 < 0) || (r3 < 0);
+            const bool has_pos = (r1 > 0) || (r2 > 0) || (r3 > 0);
+            outside_along = (has_neg && has_pos);
+        }
+        if (outside_along)
+            return;  // 非平行なら確定で無関係（平行なら投影面積 0 で r1,r2,r3 が異符号になり得るか?
+                     // 平行三角形は直線に潰れるので 2D 外側なら点も載り得ない!）
+
         const geom::PlaneD pl = tplanes[j];
         if (geom::is_degenerate(pl)) return;
+        const int nx = d_normal_comp_sign(pl, along);
 
         bool on_face = false, strict = false;
-        if (geom::side(pl, p) == 0) {
-            const geom::Axis ax = (arith::sign(pl.a) != 0)   ? geom::Axis::X
-                                  : (arith::sign(pl.b) != 0) ? geom::Axis::Y
-                                                             : geom::Axis::Z;
-            const int o1 = geom::orient2d_h(a, b, p, ax);
-            const int o2 = geom::orient2d_h(b, c, p, ax);
-            const int o3 = geom::orient2d_h(c, a, p, ax);
-            const bool neg = (o1 < 0) || (o2 < 0) || (o3 < 0);
-            const bool pos = (o1 > 0) || (o2 > 0) || (o3 > 0);
-            on_face = !(neg && pos);
-            strict = (o1 != 0) && (o2 != 0) && (o3 != 0);
-        }
-        if (!on_face) {
-            if (d_crosses_with(pl, a, b, c, p, along)) {
-                w_other += d_normal_comp_sign(pl, along);
+        if (nx != 0) {
+            const int sp = geom::side_approx(pl, p, pd[0], pd[1], pd[2], pd[3]);
+            if (sp == 0) {
+                on_face = true;
+                strict = (r1 != 0) && (r2 != 0) && (r3 != 0);
+            } else {
+                const int o1 = d_perturbed_orient(r1, a, b, along);
+                const int o2 = d_perturbed_orient(r2, b, c, along);
+                const int o3 = d_perturbed_orient(r3, c, a, along);
+                if (o1 != 0 && o1 == o2 && o2 == o3 && sp != nx) {
+                    w_other += nx;
+                }
+                return;
             }
-            return;
+        } else {
+            if (geom::side_approx(pl, p, pd[0], pd[1], pd[2], pd[3]) == 0) {
+                const geom::Axis ax = (arith::sign(pl.a) != 0)   ? geom::Axis::X
+                                      : (arith::sign(pl.b) != 0) ? geom::Axis::Y
+                                                                 : geom::Axis::Z;
+                const int au = static_cast<int>(d_proj_u(ax));
+                const int av = static_cast<int>(d_proj_v(ax));
+                const int o1 = geom::orient2d_h_approx(a, b, p, pd[au], pd[av], pd[3], ax);
+                const int o2 = geom::orient2d_h_approx(b, c, p, pd[au], pd[av], pd[3], ax);
+                const int o3 = geom::orient2d_h_approx(c, a, p, pd[au], pd[av], pd[3], ax);
+                const bool neg = (o1 < 0) || (o2 < 0) || (o3 < 0);
+                const bool pos = (o1 > 0) || (o2 > 0) || (o3 > 0);
+                on_face = !(neg && pos);
+                strict = (o1 != 0) && (o2 != 0) && (o3 != 0);
+            }
+            if (!on_face) return;
         }
-        const int contrib = d_normal_comp_sign(pl, along);
+        const int contrib = nx;
         if (strict) {
             sheet_strict += contrib;
             ++n_strict;
