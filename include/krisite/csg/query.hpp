@@ -223,7 +223,7 @@ namespace query_detail {
 
 inline Fragment make_cap_quad(PlaneTable& planes, PlaneId q_id, const geom::IPoint& lo,
                               const geom::IPoint& hi) {
-    const geom::PlaneD& qpl = planes.at(q_id);
+    const geom::PlaneD qpl = planes.at(q_id);
     const double ax = std::abs(geom::fixed_to_double(qpl.a));
     const double ay = std::abs(geom::fixed_to_double(qpl.b));
     const double az = std::abs(geom::fixed_to_double(qpl.c));
@@ -410,6 +410,7 @@ inline SliceResult slice(const PolySoup& input, const geom::PlaneD& plane) {
                     cap.frag.support = q_id;
                     cap.frag.flipped = !q_flipped;
                     cap.frag.edge = cell.edge;
+                    if (cap.frag.flipped) std::reverse(cap.frag.edge.begin(), cap.frag.edge.end());
                     cap.aabb = cap_aabb;
                     cap.src = kNoPolyTag;
                     cap.tag = kNoPolyTag;
@@ -420,6 +421,7 @@ inline SliceResult slice(const PolySoup& input, const geom::PlaneD& plane) {
                     cap.frag.support = q_id;
                     cap.frag.flipped = q_flipped;
                     cap.frag.edge = cell.edge;
+                    if (cap.frag.flipped) std::reverse(cap.frag.edge.begin(), cap.frag.edge.end());
                     cap.aabb = cap_aabb;
                     cap.src = kNoPolyTag;
                     cap.tag = kNoPolyTag;

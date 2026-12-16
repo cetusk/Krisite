@@ -63,7 +63,7 @@ int main() {
 
     // 4. HPointD -> double3 高精度変換（大座標 3 斜め平面の厳密交点）
     {
-        const std::int32_t M = static_cast<std::int32_t>(kCoordMax / 4);
+        const std::int32_t M = static_cast<std::int32_t>((kCoordMax / 24) * 6);
         // 3 平面: x + 2y + 3z = 10M, 2x - y + z = 3M, x + y - 2z = -M
         // 解: x = 13/8 M, y = 21/8 M, z = 25/24 M? 確認しやすいよう既知有理点を使う:
         // P = (1000/3, 2000/3, 4000/3) を通る 3 枚の整数平面ではなく、
@@ -124,6 +124,5 @@ int main() {
         KRI_CHECK(vback.size() == qm.mesh.vertices.size());
     }
 
-    std::printf("quantize: 全通過\n");
-    return 0;
+    return kritest::finish("quantize");
 }

@@ -216,6 +216,5 @@ int main() {
         }
     }
 
-    std::printf("query: 全通過\n");
-    return 0;
+    return kritest::finish("query");
 }
