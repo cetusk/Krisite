@@ -702,7 +702,7 @@ inline TPolygon insert_t_vertices_with(
             constexpr double kBoxEps = 128.0 * 1.1102230246251565e-16;
             // 多角形全体の保守的な 3 軸浮動小数点 AABB（DenseLeaf の同一 X 帯の非交差候補を O(1)
             // で棄却）
-            bool poly_box_ok = true;
+            bool poly_box_ok = sorted_cand;
             double pmin[3] = {0.0, 0.0, 0.0}, pmax[3] = {0.0, 0.0, 0.0};
             for (std::size_t j = 0; j < n; ++j) {
                 const geom::detail::ApproxPt& vp = v_approx[poly[j]];
@@ -746,7 +746,7 @@ inline TPolygon insert_t_vertices_with(
                 ep.c = geom::detail::to_double_approx(pl.c);
                 ep.d = geom::detail::to_double_approx(pl.d);
                 ep.pl = &pl;
-                ep.ebox_ok = pa.finite && pb.finite;
+                ep.ebox_ok = sorted_cand && pa.finite && pb.finite;
                 if (ep.ebox_ok) {
                     for (int ax = 0; ax < 3; ++ax) {
                         const double lo = (pa.c[ax] < pb.c[ax]) ? pa.c[ax] : pb.c[ax];
