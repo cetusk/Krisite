@@ -2,7 +2,7 @@
 #
 # Phase 0: 固定幅厳密整数演算と平面ベース述語（docs/SPEC-phase0.md）
 cmake_minimum_required(VERSION 3.20)
-project(Krisite VERSION 0.2.0 LANGUAGES CXX
+project(Krisite VERSION 0.3.0 LANGUAGES CXX
         DESCRIPTION "Exact, plane-based geometry for point clouds and meshes")
 
 # ---- オプション（README.md「CMake オプション」の表）--------------------------
@@ -12,6 +12,7 @@ option(KRISITE_BUILD_TESTS "テストのビルド" ON)
 option(KRISITE_BUILD_TESTS_WITH_GMP "GMP 差分テスト（LGPL、テスト専用）" OFF)
 option(KRISITE_BUILD_BENCH "ベンチマークのビルド" OFF)
 option(KRISITE_BUILD_EXAMPLES "利用例のビルド" OFF)
+option(KRISITE_BUILD_C_API "C ABI 共有ライブラリ（krisite_c）のビルド" OFF)
 option(KRISITE_ENABLE_CUDA "オプションの CUDA GPU バックエンド（nvcc が必要、--fmad=false）" OFF)
 option(KRISITE_CHECKED_ARITH "全演算のオーバーフロー検査（Debug では自動で ON）" OFF)
 option(KRISITE_BUILD_MUTANTS "変異テスト（SPEC-phase1 §10.5）のビルド" OFF)
@@ -95,6 +96,23 @@ if(KRISITE_ENABLE_CUDA)
     target_link_libraries(krisite_cuda PUBLIC CUDA::cudart)
     target_link_libraries(krisite INTERFACE krisite_cuda)
     target_compile_definitions(krisite INTERFACE KRISITE_ENABLE_CUDA=1)
+endif()
+
+
+# ---- オプションの C ABI 共有ライブラリ（既定 OFF）-----------------------------
+if(KRISITE_BUILD_C_API)
+    add_library(krisite_c SHARED src/c_api/krisite_c.cpp)
+    add_library(Krisite::krisite_c ALIAS krisite_c)
+    target_link_libraries(krisite_c PRIVATE krisite)
+    target_include_directories(krisite_c PUBLIC
+        $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>
+        $<INSTALL_INTERFACE:include>)
+    target_compile_definitions(krisite_c PRIVATE KRISITE_C_API_EXPORTS)
+    set_target_properties(krisite_c PROPERTIES
+        CXX_STANDARD 20
+        CXX_STANDARD_REQUIRED ON
+        CXX_VISIBILITY_PRESET hidden
+        VISIBILITY_INLINES_HIDDEN ON)
 endif()
 
 # ---- GMP（テスト専用。ライブラリ本体には絶対にリンクしない）------------------
