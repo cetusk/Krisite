@@ -817,15 +817,16 @@ inline SoupMesh to_mesh(const PolySoup& s, const ToMeshOptions& opt = {},
     // （§4.2。スレッド数に依らず同じ三角形の列になります）。
     std::vector<std::vector<mesh::Tri>> poly_tris(s.polys.size());
     std::vector<TJunctionStats> tl_t(nthreads);
+    std::vector<std::vector<std::uint32_t>> tl_poly(nthreads);
     pool.run(s.polys.size(), [&](std::size_t pi, unsigned tid) {
         const Fragment& f = s.polys[pi].frag;
-        std::vector<std::uint32_t> poly;
+        std::vector<std::uint32_t>& poly = tl_poly[tid];
         const std::uint32_t rb = raw_off[pi];
         const std::uint32_t re = raw_off[pi + 1];
-        poly.reserve(re - rb);
-        for (std::uint32_t ri = rb; ri < re; ++ri) poly.push_back(remap[raw_items[ri]]);
+        poly.resize(re - rb);
+        for (std::uint32_t ri = rb; ri < re; ++ri) poly[ri - rb] = remap[raw_items[ri]];
         if (poly.size() < 3) return;
-        std::vector<PlaneId> edge = f.edge;
+        const std::vector<PlaneId>& edge = f.edge;
         TJunctionStats& t = tl_t[tid];
         if (opt.resolve_t) {
             static const std::vector<std::uint32_t> kEmptyCand;
@@ -859,15 +860,19 @@ inline SoupMesh to_mesh(const PolySoup& s, const ToMeshOptions& opt = {},
             fan_triangulate(tp, poly_tris[pi], &t, opt.general_triangulation);
         }
     });
+    std::size_t total_tris = 0;
+    for (std::size_t pi = 0; pi < s.polys.size(); ++pi) total_tris += poly_tris[pi].size();
+    out.triangles.reserve(total_tris);
+    out.tri_src.reserve(total_tris);
+    out.tri_tag.reserve(total_tris);
+    out.tri_poly.reserve(total_tris);
     for (std::size_t pi = 0; pi < s.polys.size(); ++pi) {
-        for (const mesh::Tri& t : poly_tris[pi]) out.triangles.push_back(t);
-        out.tri_src.insert(out.tri_src.end(), poly_tris[pi].size(),
-                           static_cast<int>(s.polys[pi].src));
-        // **由来タグ（元の多角形 ID）も引き継ぎます**（§4.3）。
-        // `tri_src` だけでは「同じ入力三角形から何枚出たか」が分かりません
-        out.tri_tag.insert(out.tri_tag.end(), poly_tris[pi].size(), s.polys[pi].tag);
-        out.tri_poly.insert(out.tri_poly.end(), poly_tris[pi].size(),
-                            static_cast<std::uint32_t>(pi));
+        const std::size_t cnt = poly_tris[pi].size();
+        if (cnt == 0) continue;
+        out.triangles.insert(out.triangles.end(), poly_tris[pi].begin(), poly_tris[pi].end());
+        out.tri_src.insert(out.tri_src.end(), cnt, static_cast<int>(s.polys[pi].src));
+        out.tri_tag.insert(out.tri_tag.end(), cnt, s.polys[pi].tag);
+        out.tri_poly.insert(out.tri_poly.end(), cnt, static_cast<std::uint32_t>(pi));
     }
     for (const TJunctionStats& t : tl_t) detail::merge_tjunction_stats(st.t, t);
 
@@ -891,16 +896,27 @@ inline SoupMesh to_mesh(const PolySoup& s, const ToMeshOptions& opt = {},
         mesh::RadialGeom rg;
         if (opt.radial_sort) {
             tri_normal.resize(out.triangles.size());
-            for (std::size_t t = 0; t < out.triangles.size(); ++t) {
-                const Poly& q = s.polys[out.tri_poly[t]];
-                geom::PlaneD pl = s.table.at(q.frag.support);
-                if (q.frag.flipped) {
-                    pl.a = arith::neg(pl.a);
-                    pl.b = arith::neg(pl.b);
-                    pl.c = arith::neg(pl.c);
-                    pl.d = arith::neg(pl.d);
+            const std::size_t nt = out.triangles.size();
+            const std::size_t nc = (nthreads > 1 && nt >= 4096) ? nthreads : 1;
+            auto fill_norm = [&](std::size_t c, unsigned) {
+                const std::size_t t0 = (nt * c) / nc;
+                const std::size_t t1 = (nt * (c + 1)) / nc;
+                for (std::size_t t = t0; t < t1; ++t) {
+                    const Poly& q = s.polys[out.tri_poly[t]];
+                    geom::PlaneD pl = s.table.at(q.frag.support);
+                    if (q.frag.flipped) {
+                        pl.a = arith::neg(pl.a);
+                        pl.b = arith::neg(pl.b);
+                        pl.c = arith::neg(pl.c);
+                        pl.d = arith::neg(pl.d);
+                    }
+                    tri_normal[t] = pl;
                 }
-                tri_normal[t] = pl;
+            };
+            if (nc > 1) {
+                pool.run(nc, fill_norm, 1);
+            } else {
+                fill_norm(0, 0u);
             }
             rg.vertices = &out.vertices;
             rg.normal = &tri_normal;

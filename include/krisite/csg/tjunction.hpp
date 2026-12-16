@@ -274,7 +274,57 @@ public:
         //
         // **添字は `box.lo` から復元します。** 箱は葉の箱に含まれ、
         // `box.lo` は $[\text{cell.lo}, \text{cell.hi})$ に居るので、床関数で一意です。
-        std::unordered_map<std::uint64_t, std::uint32_t> leaf_id;
+        // フラットオープンアドレスハッシュ表（uint64_t -> uint32_t）
+        struct U64Slot {
+            std::uint64_t key = 0;
+            std::uint32_t val = 0xFFFFFFFFu;
+        };
+        auto mix64 = [](std::uint64_t x) noexcept -> std::size_t {
+            x ^= x >> 30;
+            x *= 0xbf58476d1ce4e5b9ULL;
+            x ^= x >> 27;
+            x *= 0x94d049bb133111ebULL;
+            return static_cast<std::size_t>(x ^ (x >> 31));
+        };
+        std::vector<U64Slot> leaf_tab(64);
+        std::uint32_t n_leaves = 0;
+        std::uint32_t depth_mask = 0;
+        auto leaf_find = [&](std::uint64_t k) noexcept -> std::uint32_t {
+            const std::size_t mask = leaf_tab.size() - 1;
+            std::size_t pos = mix64(k) & mask;
+            while (true) {
+                const U64Slot& sl = leaf_tab[pos];
+                if (sl.val == 0xFFFFFFFFu) return 0xFFFFFFFFu;
+                if (sl.key == k) return sl.val;
+                pos = (pos + 1) & mask;
+            }
+        };
+        auto leaf_intern = [&](std::uint64_t k) -> std::uint32_t {
+            if ((static_cast<std::size_t>(n_leaves) + 1) * 10 >= leaf_tab.size() * 7) {
+                std::vector<U64Slot> nt(leaf_tab.size() * 2);
+                const std::size_t nmask = nt.size() - 1;
+                for (const U64Slot& sl : leaf_tab) {
+                    if (sl.val == 0xFFFFFFFFu) continue;
+                    std::size_t pos = mix64(sl.key) & nmask;
+                    while (nt[pos].val != 0xFFFFFFFFu) pos = (pos + 1) & nmask;
+                    nt[pos] = sl;
+                }
+                leaf_tab.swap(nt);
+            }
+            const std::size_t mask = leaf_tab.size() - 1;
+            std::size_t pos = mix64(k) & mask;
+            while (true) {
+                U64Slot& sl = leaf_tab[pos];
+                if (sl.val == 0xFFFFFFFFu) {
+                    sl.key = k;
+                    sl.val = n_leaves++;
+                    return sl.val;
+                }
+                if (sl.key == k) return sl.val;
+                pos = (pos + 1) & mask;
+            }
+        };
+
         std::vector<std::uint32_t> poly_leaf(box.size());
         unsigned dmax = 0;
         for (std::size_t i = 0; i < box.size(); ++i) {
@@ -298,12 +348,8 @@ public:
                 }
             }
             dmax = std::max(dmax, d);
-            const std::uint64_t k = leaf_key(d, ix, iy, iz);
-            auto it = leaf_id.find(k);
-            if (it == leaf_id.end()) {
-                it = leaf_id.emplace(k, static_cast<std::uint32_t>(leaf_id.size())).first;
-            }
-            poly_leaf[i] = it->second;
+            depth_mask |= (1u << d);
+            poly_leaf[i] = leaf_intern(leaf_key(d, ix, iy, iz));
         }
 
         // ---- 2. 頂点を葉に配る。**閉じた箱**なので、面に載る頂点は複数の葉に入る ----
@@ -313,6 +359,8 @@ public:
             std::uint32_t tests = 0;
         };
         std::vector<VertLeaves> v_leaves(verts.size());
+        const double inv_step = 1.0 / static_cast<double>((1LL << kCoordBits) >> dmax);
+        (void)inv_step;
         const auto locate_work = [&](std::size_t v_idx, unsigned) {
             const std::uint32_t v = static_cast<std::uint32_t>(v_idx);
             VertLeaves& vl = v_leaves[v];
@@ -321,6 +369,25 @@ public:
             const std::uint32_t ncells = 1u << dmax;
             const std::int64_t step = (1LL << kCoordBits) >> dmax;
             for (int ax = 0; ax < 3; ++ax) {
+#if !defined(KRISITE_COUNT_PREDICATES)
+                if (v_approx != nullptr && v_approx[v].finite) {
+                    const double c = v_approx[v].c[ax];
+                    const double qd = (c - static_cast<double>(kCoordMin)) * inv_step;
+                    if (qd >= 0.0 && qd < static_cast<double>(ncells)) {
+                        const std::uint32_t m = static_cast<std::uint32_t>(qd);
+                        const double b_lo = static_cast<double>(octree::cell_bound(dmax, m));
+                        const double b_hi = static_cast<double>(octree::cell_bound(dmax, m + 1));
+                        const double tol = 64.0 * 1.1102230246251565e-16 *
+                                           (std::fabs(c) + std::fabs(b_lo) + std::fabs(b_hi) + 1.0);
+                        if (c - tol > b_lo && c + tol < b_hi) {
+                            ++tcnt;
+                            lo3[ax] = m;
+                            hi3[ax] = m;
+                            continue;
+                        }
+                    }
+                }
+#endif
                 const geom::Axis A = (ax == 0)   ? geom::Axis::X
                                      : (ax == 1) ? geom::Axis::Y
                                                  : geom::Axis::Z;
@@ -359,11 +426,12 @@ public:
             for (std::uint32_t i = lo3[0]; i <= hi3[0]; ++i)
                 for (std::uint32_t j = lo3[1]; j <= hi3[1]; ++j)
                     for (std::uint32_t k = lo3[2]; k <= hi3[2]; ++k) {
-                        for (unsigned d = 0; d <= dmax; ++d) {
+                        for (unsigned d = dmax + 1; d-- > 0;) {
+                            if ((depth_mask & (1u << d)) == 0u) continue;
                             const unsigned sh = dmax - d;
-                            auto it = leaf_id.find(leaf_key(d, i >> sh, j >> sh, k >> sh));
-                            if (it == leaf_id.end()) continue;
-                            const std::uint32_t lid = it->second;
+                            const std::uint32_t lid =
+                                leaf_find(leaf_key(d, i >> sh, j >> sh, k >> sh));
+                            if (lid == 0xFFFFFFFFu) continue;
                             bool dup = false;
                             for (std::uint8_t u = 0; u < vl.n; ++u) {
                                 if (vl.ids[u] == lid) {
@@ -381,7 +449,7 @@ public:
         } else {
             for (std::size_t v = 0; v < verts.size(); ++v) locate_work(v, 0u);
         }
-        std::vector<std::vector<std::uint32_t>> bucket(leaf_id.size());
+        std::vector<std::vector<std::uint32_t>> bucket(n_leaves);
         for (std::uint32_t v = 0; v < static_cast<std::uint32_t>(verts.size()); ++v) {
             const VertLeaves& vl = v_leaves[v];
             if (locate_tests != nullptr) *locate_tests += vl.tests;
@@ -391,18 +459,82 @@ public:
         }
 
         // ---- 3. (葉, 支持平面) の組ごとに、載っている頂点を集める ----
-        std::unordered_map<std::uint64_t, std::uint32_t> gid;
+        std::size_t gcap = 64;
+        while (gcap < box.size() * 2) gcap <<= 1;
+        std::vector<U64Slot> gid_tab(gcap);
+        const std::size_t gmask = gcap - 1;
         std::vector<std::pair<std::uint32_t, PlaneId>> gkey;
+        std::vector<octree::Aabb> gbox;
+        gkey.reserve(box.size());
+        gbox.reserve(box.size());
         for (std::size_t i = 0; i < box.size(); ++i) {
             const std::uint64_t k = (static_cast<std::uint64_t>(poly_leaf[i]) << 32) |
                                     static_cast<std::uint32_t>(support[i]);
-            auto it = gid.find(k);
-            if (it == gid.end()) {
-                it = gid.emplace(k, static_cast<std::uint32_t>(gkey.size())).first;
-                gkey.emplace_back(poly_leaf[i], support[i]);
+            std::size_t pos = mix64(k) & gmask;
+            std::uint32_t g = 0;
+            while (true) {
+                U64Slot& sl = gid_tab[pos];
+                if (sl.val == 0xFFFFFFFFu) {
+                    g = static_cast<std::uint32_t>(gkey.size());
+                    sl.key = k;
+                    sl.val = g;
+                    gkey.emplace_back(poly_leaf[i], support[i]);
+                    gbox.push_back(box[i]);
+                    break;
+                }
+                if (sl.key == k) {
+                    g = sl.val;
+                    octree::Aabb& gb = gbox[g];
+                    for (int ax = 0; ax < 3; ++ax) {
+                        if (box[i].lo[ax] < gb.lo[ax]) gb.lo[ax] = box[i].lo[ax];
+                        if (box[i].hi[ax] > gb.hi[ax]) gb.hi[ax] = box[i].hi[ax];
+                    }
+                    break;
+                }
+                pos = (pos + 1) & gmask;
             }
-            slot_[i] = it->second;
+            slot_[i] = g;
         }
+
+        // 葉ごとの頂点バケットを X 近似座標で整列（gbox[g] の 3 軸 AABB と二分探索で 90%+ 棄却）
+        struct BktVert {
+            double x, y, z;
+            std::uint32_t v;
+        };
+        const bool use_bkt_x =
+#if defined(KRISITE_COUNT_PREDICATES)
+            false;
+#else
+            (v_approx != nullptr);
+#endif
+        std::vector<std::vector<BktVert>> bkt_sorted;
+        std::vector<std::vector<std::uint32_t>> bkt_nonfinite;
+        if (use_bkt_x) {
+            bkt_sorted.resize(n_leaves);
+            bkt_nonfinite.resize(n_leaves);
+            const auto sort_leaf_bkt = [&](std::size_t l, unsigned) {
+                const auto& bv = bucket[l];
+                auto& bs = bkt_sorted[l];
+                auto& bn = bkt_nonfinite[l];
+                bs.reserve(bv.size());
+                for (std::uint32_t v : bv) {
+                    const geom::detail::ApproxPt& ap = v_approx[v];
+                    if (ap.finite) {
+                        bs.push_back(BktVert{ap.c[0], ap.c[1], ap.c[2], v});
+                    } else {
+                        bn.push_back(v);
+                    }
+                }
+                std::sort(bs.begin(), bs.end(),
+                          [](const BktVert& a, const BktVert& b) { return a.x < b.x; });
+            };
+            if (pool != nullptr && n_leaves >= 4) {
+                pool->run(n_leaves, sort_leaf_bkt);
+            } else {
+                for (std::size_t l = 0; l < n_leaves; ++l) sort_leaf_bkt(l, 0u);
+            }
+        }
+
         group_.assign(gkey.size(), {});
         // 計測用のスロット（`group_tests` が渡されたときだけ確保）
         std::vector<std::size_t> gtests;
@@ -411,7 +543,45 @@ public:
             const geom::PlaneD& pl = table.at(gkey[g].second);
             std::vector<std::uint32_t>& out = group_[g];
 #if !defined(KRISITE_COUNT_PREDICATES)
-            if (v_approx != nullptr) {
+            if (use_bkt_x) {
+                const double da = geom::detail::to_double_approx(pl.a);
+                const double db = geom::detail::to_double_approx(pl.b);
+                const double dc = geom::detail::to_double_approx(pl.c);
+                const double dd = geom::detail::to_double_approx(pl.d);
+                constexpr double kSideEps = 128.0 * 1.1102230246251565e-16;
+                const octree::Aabb& gb = gbox[g];
+                const double lo0 = static_cast<double>(gb.lo[0]);
+                const double hi0 = static_cast<double>(gb.hi[0]);
+                const double lo1 = static_cast<double>(gb.lo[1]);
+                const double hi1 = static_cast<double>(gb.hi[1]);
+                const double lo2 = static_cast<double>(gb.lo[2]);
+                const double hi2 = static_cast<double>(gb.hi[2]);
+                const double t0 = kSideEps * std::max(std::fabs(lo0), std::fabs(hi0)) + 1.0e-6;
+                const double t1 = kSideEps * std::max(std::fabs(lo1), std::fabs(hi1)) + 1.0e-6;
+                const double t2 = kSideEps * std::max(std::fabs(lo2), std::fabs(hi2)) + 1.0e-6;
+                const double xlo = lo0 - t0, xhi = hi0 + t0;
+                const double ylo = lo1 - t1, yhi = hi1 + t1;
+                const double zlo = lo2 - t2, zhi = hi2 + t2;
+                const std::uint32_t lid = gkey[g].first;
+                const auto& bs = bkt_sorted[lid];
+                auto it =
+                    std::lower_bound(bs.begin(), bs.end(), xlo,
+                                     [](const BktVert& bv, double val) { return bv.x < val; });
+                for (; it != bs.end() && it->x <= xhi; ++it) {
+                    if (it->y < ylo || it->y > yhi || it->z < zlo || it->z > zhi) continue;
+                    const double p0 = da * it->x;
+                    const double p1 = db * it->y;
+                    const double p2 = dc * it->z;
+                    const double sum = (p0 + p1) + (p2 + dd);
+                    const double mag =
+                        (std::fabs(p0) + std::fabs(p1)) + (std::fabs(p2) + std::fabs(dd));
+                    if (std::isfinite(mag) && std::fabs(sum) > kSideEps * mag) continue;
+                    if (geom::side(pl, verts[it->v]) == 0) out.push_back(it->v);
+                }
+                for (std::uint32_t v : bkt_nonfinite[lid]) {
+                    if (geom::side(pl, verts[v]) == 0) out.push_back(v);
+                }
+            } else if (v_approx != nullptr) {
                 const double da = geom::detail::to_double_approx(pl.a);
                 const double db = geom::detail::to_double_approx(pl.b);
                 const double dc = geom::detail::to_double_approx(pl.c);
@@ -564,6 +734,7 @@ inline TPolygon insert_t_vertices_with(
     const std::vector<char>* from_cache = nullptr, bool scan_per_edge = false,
     bool count_box_reject = false, bool sorted_cand = false,
     const geom::detail::ApproxPt* v_approx = nullptr) {
+    (void)v_approx;
     KRISITE_CHECK(poly.size() == edge.size(), "insert_t_vertices: 頂点数と辺数が違う");
     const std::size_t n = poly.size();
 

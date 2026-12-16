@@ -115,23 +115,49 @@ inline constexpr double kCutFpEps = 128.0 * 1.1102230246251565e-16;
 
 struct CutVert {
     const geom::HPointD* ptr = nullptr;
+    PlaneId pa = kNoPlane, pb = kNoPlane, pc = kNoPlane;
     double x = 0.0, y = 0.0, z = 0.0;
+    double ex = 0.0, ey = 0.0, ez = 0.0;
     bool finite = false;
 };
 
-inline CutVert make_cut_vert(const PlaneTable& table, PlaneId a, PlaneId b, PlaneId c,
-                             PointCache* cache, std::deque<geom::HPointD>& local_verts) {
-    const geom::HPointD* hp = nullptr;
+inline const geom::HPointD* resolve_cut_vert(CutVert& cv, const PlaneTable& table,
+                                             PointCache* cache,
+                                             std::deque<geom::HPointD>& local_verts) {
+    if (cv.ptr != nullptr) return cv.ptr;
     if (cache != nullptr) {
-        hp = &cache->get(table, a, b, c);
+        cv.ptr = &cache->get(table, cv.pa, cv.pb, cv.pc);
     } else {
-        std::array<PlaneId, 3> k{a, b, c};
+        std::array<PlaneId, 3> k{cv.pa, cv.pb, cv.pc};
         std::sort(k.begin(), k.end());
         local_verts.push_back(geom::intersect3(table.at(k[0]), table.at(k[1]), table.at(k[2])));
-        hp = &local_verts.back();
+        cv.ptr = &local_verts.back();
     }
+    return cv.ptr;
+}
+
+inline CutVert make_cut_vert(const PlaneTable& table, PlaneId a, PlaneId b, PlaneId c,
+                             PointCache* cache, std::deque<geom::HPointD>& local_verts) {
     CutVert cv;
-    cv.ptr = hp;
+    cv.pa = a;
+    cv.pb = b;
+    cv.pc = c;
+    // まず倍精度 Cramer + 厳密パーマネント誤差上界で近似構成（99% で exact intersect3 不要）
+    const geom::detail::ApproxVertErr av = geom::detail::intersect3_approx(
+        geom::detail::make_plane_approx(table.at(a)), geom::detail::make_plane_approx(table.at(b)),
+        geom::detail::make_plane_approx(table.at(c)));
+    if (av.ok) {
+        cv.x = av.x;
+        cv.y = av.y;
+        cv.z = av.z;
+        cv.ex = av.ex;
+        cv.ey = av.ey;
+        cv.ez = av.ez;
+        cv.finite = true;
+        return cv;
+    }
+    // 条件数超過時のみ厳密 intersect3 にフォールバック
+    const geom::HPointD* hp = resolve_cut_vert(cv, table, cache, local_verts);
     const double dx = geom::detail::to_double_approx(hp->x);
     const double dy = geom::detail::to_double_approx(hp->y);
     const double dz = geom::detail::to_double_approx(hp->z);
@@ -146,6 +172,9 @@ inline CutVert make_cut_vert(const PlaneTable& table, PlaneId a, PlaneId b, Plan
             cv.x = vx;
             cv.y = vy;
             cv.z = vz;
+            cv.ex = 0.0;
+            cv.ey = 0.0;
+            cv.ez = 0.0;
             cv.finite = true;
         }
     }
@@ -190,20 +219,26 @@ struct CutPiece {
         }
         const CutVert* const vd = verts.data();
         bool ok = vd[0].finite;
-        lo[0] = hi[0] = vd[0].x;
-        lo[1] = hi[1] = vd[0].y;
-        lo[2] = hi[2] = vd[0].z;
+        lo[0] = vd[0].x - vd[0].ex;
+        hi[0] = vd[0].x + vd[0].ex;
+        lo[1] = vd[0].y - vd[0].ey;
+        hi[1] = vd[0].y + vd[0].ey;
+        lo[2] = vd[0].z - vd[0].ez;
+        hi[2] = vd[0].z + vd[0].ez;
         for (std::size_t i = 1; i < n && ok; ++i) {
             if (!vd[i].finite) {
                 ok = false;
                 break;
             }
-            if (vd[i].x < lo[0]) lo[0] = vd[i].x;
-            if (vd[i].x > hi[0]) hi[0] = vd[i].x;
-            if (vd[i].y < lo[1]) lo[1] = vd[i].y;
-            if (vd[i].y > hi[1]) hi[1] = vd[i].y;
-            if (vd[i].z < lo[2]) lo[2] = vd[i].z;
-            if (vd[i].z > hi[2]) hi[2] = vd[i].z;
+            const double lx = vd[i].x - vd[i].ex, hx = vd[i].x + vd[i].ex;
+            const double ly = vd[i].y - vd[i].ey, hy = vd[i].y + vd[i].ey;
+            const double lz = vd[i].z - vd[i].ez, hz = vd[i].z + vd[i].ez;
+            if (lx < lo[0]) lo[0] = lx;
+            if (hx > hi[0]) hi[0] = hx;
+            if (ly < lo[1]) lo[1] = ly;
+            if (hy > hi[1]) hi[1] = hy;
+            if (lz < lo[2]) lo[2] = lz;
+            if (hz > hi[2]) hi[2] = hz;
         }
         bb_valid = ok;
         if (ok) {
@@ -213,6 +248,26 @@ struct CutPiece {
         }
     }
 };
+
+/// 平面 (qa,qb,qc,qd) が保守的 AABB (lo, hi, ax_max) から厳密に片側へ外れているか。
+/// 親断片の初期箱で外れていれば、その子断片集合のどれとも交わらない（厳密に安全）。
+inline bool plane_misses_cut_bb(double qa, double qb, double qc, double qd, const double lo[3],
+                                const double hi[3], const double ax_max[3]) noexcept {
+    const double mbox = (std::fabs(qa) * ax_max[0] + std::fabs(qb) * ax_max[1]) +
+                        (std::fabs(qc) * ax_max[2] + std::fabs(qd));
+    if (!std::isfinite(mbox)) return false;
+    const double tol = kCutFpEps * mbox;
+    const double pmin0 = (qa >= 0.0) ? lo[0] : hi[0];
+    const double pmin1 = (qb >= 0.0) ? lo[1] : hi[1];
+    const double pmin2 = (qc >= 0.0) ? lo[2] : hi[2];
+    const double smin = (qa * pmin0 + qb * pmin1) + (qc * pmin2 + qd);
+    if (smin > tol) return true;
+    const double pmax0 = (qa >= 0.0) ? hi[0] : lo[0];
+    const double pmax1 = (qb >= 0.0) ? hi[1] : lo[1];
+    const double pmax2 = (qc >= 0.0) ? hi[2] : lo[2];
+    const double smax = (qa * pmax0 + qb * pmax1) + (qc * pmax2 + qd);
+    return smax < -tol;
+}
 
 inline CutPiece init_cut_piece(const PlaneTable& table, Fragment&& f, PointCache* cache,
                                std::deque<geom::HPointD>& local_verts) {
@@ -263,22 +318,25 @@ inline void split_cut_piece_into(const PlaneTable& table, CutPiece&& p, PlaneId 
     Scratch<int> s_buf;
     int* const s = s_buf.get(n);
     bool any_pos = false, any_neg = false;
+    const double aqa = std::fabs(qa), aqb = std::fabs(qb), aqc = std::fabs(qc), aqd = std::fabs(qd);
     for (std::size_t i = 0; i < n; ++i) {
-        const CutVert& cv = p.verts[i];
+        CutVert& cv = p.verts[i];
         int si;
         if (cv.finite) {
             const double a0 = qa * cv.x;
             const double a1 = qb * cv.y;
             const double a2 = qc * cv.z;
             const double sum = (a0 + a1) + (a2 + qd);
-            const double mag = (std::fabs(a0) + std::fabs(a1)) + (std::fabs(a2) + std::fabs(qd));
-            if (std::isfinite(mag) && std::fabs(sum) > kCutFpEps * mag) {
+            const double mag = (std::fabs(a0) + std::fabs(a1)) + (std::fabs(a2) + aqd);
+            const double err = (aqa * cv.ex + aqb * cv.ey) + aqc * cv.ez;
+            const double tol = kCutFpEps * mag + err;
+            if (std::isfinite(tol) && std::fabs(sum) > tol) {
                 si = (sum > 0.0) ? 1 : -1;
             } else {
-                si = geom::side(qp, *cv.ptr);
+                si = geom::side(qp, *resolve_cut_vert(cv, table, cache, local_verts));
             }
         } else {
-            si = geom::side(qp, *cv.ptr);
+            si = geom::side(qp, *resolve_cut_vert(cv, table, cache, local_verts));
         }
         s[i] = si;
         if (si > 0) any_pos = true;
@@ -845,8 +903,8 @@ inline PolySoup boolean(const PolySoup& X, const PolySoup& Y, BoolOp op,
     // **縫合を葉ごとに始めるか**（§5.10.13.3）。縫合そのものが要らない構成（切断の符号列で仕分ける）では偽
     const bool stitch_par =
         opt.stitch_parallel && (!(opt.region_key_cuts && kCutbitsBuild) || opt.verify_region_key);
-    const bool gpu_leaf_stitch =
-        stitch_par && opt.use_gpu && gpu::available() && leaves.size() >= 16;
+    const bool gpu_leaf_stitch = stitch_par && opt.use_gpu && gpu::available() &&
+                                 (leaves.size() >= 16 || polys.size() >= 512);
     // **O3 と切断の符号列の鍵は両立しません**（`SPEC-phase5.md` §5.10.14.28）。符号列の鍵は
     // 「同じ支持平面なら同じ切断集合」に依り、O3 は多角形ごとに切る平面を変えます。
     // 頂点集合の鍵は共平面の揃え（C4）で一致しますが、符号列は切り方の履歴そのものです。
@@ -913,9 +971,9 @@ inline PolySoup boolean(const PolySoup& X, const PolySoup& Y, BoolOp op,
     }
     st.empty_cells += pre_empty_cells;
 
-    const bool gpu_arrange_en = opt.use_gpu && gpu::available() && opt.local_bsp &&
-                                !opt.split_legacy && !kCutbitsBuild &&
-                                opt.leaf_cull_out == nullptr && active_order.size() >= 16;
+    const bool gpu_arrange_en =
+        opt.use_gpu && gpu::available() && opt.local_bsp && !opt.split_legacy && !kCutbitsBuild &&
+        opt.leaf_cull_out == nullptr && (active_order.size() >= 16 || polys.size() >= 512);
 
     if (gpu_arrange_en) {
         struct GpuLeafPrep {
@@ -1103,6 +1161,49 @@ inline PolySoup boolean(const PolySoup& X, const PolySoup& Y, BoolOp op,
                 PlaneId pid;
                 std::uint32_t grp_idx;
             };
+            // skip_mode >= 1 では fbox ∩ gbox == ∅ の群は直後に必ず棄却されるため、
+            // 支持平面 sup に属する全多角形の fbox 合併 sup_aabb と X 区間索引で O(G^2) を削減
+            struct GrpX {
+                std::int64_t lo0, hi0, max_hi0;
+                std::uint32_t gi;
+            };
+            std::vector<GrpX> grp_x;
+            std::unordered_map<PlaneId, octree::Aabb> sup_aabb;
+            const bool use_sup_x = (skip_mode >= 1) && (cell_tri_groups.size() >= 16);
+            if (use_sup_x) {
+                grp_x.resize(cell_tri_groups.size());
+                for (std::uint32_t gi = 0; gi < static_cast<std::uint32_t>(cell_tri_groups.size());
+                     ++gi) {
+                    const octree::Aabb& gb = cell_group_aabb[gi];
+                    grp_x[gi] = GrpX{gb.lo[0], gb.hi[0], gb.hi[0], gi};
+                }
+                std::sort(grp_x.begin(), grp_x.end(),
+                          [](const GrpX& a, const GrpX& b) { return a.lo0 < b.lo0; });
+                std::int64_t run_hi = grp_x[0].hi0;
+                for (auto& gx : grp_x) {
+                    if (gx.hi0 > run_hi) run_hi = gx.hi0;
+                    gx.max_hi0 = run_hi;
+                }
+                sup_aabb.reserve(here.size());
+                for (std::size_t idx : here) {
+                    const PlaneId spid = polys[idx].frag.support;
+                    const octree::Aabb& pa = polys[idx].aabb;
+                    octree::Aabb fb;
+                    for (int ax = 0; ax < 3; ++ax) {
+                        fb.lo[ax] = std::max(pa.lo[ax], cbox.lo[ax]);
+                        fb.hi[ax] = std::min(pa.hi[ax], cbox.hi[ax]);
+                    }
+                    auto it = sup_aabb.find(spid);
+                    if (it == sup_aabb.end()) {
+                        sup_aabb.emplace(spid, fb);
+                    } else {
+                        for (int ax = 0; ax < 3; ++ax) {
+                            if (fb.lo[ax] < it->second.lo[ax]) it->second.lo[ax] = fb.lo[ax];
+                            if (fb.hi[ax] > it->second.hi[ax]) it->second.hi[ax] = fb.hi[ax];
+                        }
+                    }
+                }
+            }
             std::unordered_map<PlaneId, std::vector<CutEntry>> cuts_memo;
             auto cuts_for = [&](PlaneId sup) -> const std::vector<CutEntry>& {
                 const auto it = cuts_memo.find(sup);
@@ -1115,10 +1216,9 @@ inline PolySoup boolean(const PolySoup& X, const PolySoup& Y, BoolOp op,
                 const double ada = std::fabs(da), adb = std::fabs(db), adc = std::fabs(dc),
                              add = std::fabs(dd);
                 std::vector<CutEntry> cs;
-                for (std::uint32_t gi = 0; gi < static_cast<std::uint32_t>(cell_tri_groups.size());
-                     ++gi) {
+                auto test_gi = [&](std::uint32_t gi) {
                     const auto& grp = cell_tri_groups[gi];
-                    if (grp.pid == sup) continue;
+                    if (grp.pid == sup) return;
                     const GroupFast& gf = cell_group_fast[gi];
                     const double mbox =
                         (ada * gf.ax_max[0] + adb * gf.ax_max[1]) + (adc * gf.ax_max[2] + add);
@@ -1152,6 +1252,29 @@ inline PolySoup boolean(const PolySoup& X, const PolySoup& Y, BoolOp op,
                         }
                     }
                     if (touch) cs.push_back(CutEntry{grp.pid, gi});
+                };
+                if (use_sup_x) {
+                    const octree::Aabb& sa = sup_aabb.at(sup);
+                    auto first = std::lower_bound(
+                        grp_x.begin(), grp_x.end(), sa.lo[0],
+                        [](const GrpX& gx, std::int64_t val) { return gx.max_hi0 < val; });
+                    for (auto git = first; git != grp_x.end() && git->lo0 <= sa.hi[0]; ++git) {
+                        if (git->hi0 < sa.lo[0]) continue;
+                        const octree::Aabb& gb = cell_group_aabb[git->gi];
+                        if (gb.lo[1] > sa.hi[1] || gb.hi[1] < sa.lo[1] || gb.lo[2] > sa.hi[2] ||
+                            gb.hi[2] < sa.lo[2]) {
+                            continue;
+                        }
+                        test_gi(git->gi);
+                    }
+                    std::sort(cs.begin(), cs.end(), [](const CutEntry& a, const CutEntry& b) {
+                        return a.grp_idx < b.grp_idx;
+                    });
+                } else {
+                    for (std::uint32_t gi = 0;
+                         gi < static_cast<std::uint32_t>(cell_tri_groups.size()); ++gi) {
+                        test_gi(gi);
+                    }
                 }
                 return cuts_memo.emplace(sup, std::move(cs)).first->second;
             };
@@ -1297,7 +1420,8 @@ inline PolySoup boolean(const PolySoup& X, const PolySoup& Y, BoolOp op,
             out.table.data(), out.table.size(), all_tasks.data(), tot_tasks,     all_ie.data(),
             tot_ie,           all_ce.data(),    tot_ce,           all_tb.data(), tot_tb};
         gpu::GpuArrangeOutput aout{
-            gpu_tout.data(), gpu_frags.data(), max_frags, gpu_edges.data(), max_edges, 0, 0};
+            gpu_tout.data(), gpu_frags.data(), max_frags, gpu_edges.data(), max_edges, 0, 0,
+            &gpu_frags,      &gpu_edges};
         const bool gpu_arr_ok = gpu::arrange_clip_cut(ain, &aout);
 
         // ---- Pass 2: GPU 結果回収（超過分は CPU 厳密フォールバック）+ 共平面揃え + lkeys ----
@@ -1448,36 +1572,52 @@ inline PolySoup boolean(const PolySoup& X, const PolySoup& Y, BoolOp op,
                 }
             }
 
-            // 共平面重複の揃え（C4、CPU 経路と完全同一）
+            // 共平面重複の揃え（C4、CPU 経路と完全同一。flat sort で std::map 確保を排除）
             {
-                std::map<PlaneId, std::vector<std::size_t>> by_sup;
-                for (std::size_t i = 0; i < local.size(); ++i)
-                    by_sup[local[i].support].push_back(i);
+                std::vector<std::pair<PlaneId, std::size_t>> sup_ord;
+                sup_ord.reserve(local.size());
+                for (std::size_t i = 0; i < local.size(); ++i) {
+                    sup_ord.emplace_back(local[i].support, i);
+                }
+                std::stable_sort(sup_ord.begin(), sup_ord.end(),
+                                 [](const auto& x, const auto& y) { return x.first < y.first; });
                 std::vector<Fragment> nl;
                 std::vector<std::uint32_t> ns, nt;
                 std::vector<octree::Aabb> nb;
                 std::vector<char> nu;
-                for (const auto& g : by_sup) {
+                nl.reserve(local.size());
+                ns.reserve(local.size());
+                nt.reserve(local.size());
+                nb.reserve(local.size());
+                nu.reserve(local.size());
+                for (std::size_t gb = 0; gb < sup_ord.size();) {
+                    std::size_t ge = gb + 1;
+                    while (ge < sup_ord.size() && sup_ord[ge].first == sup_ord[gb].first) ++ge;
+                    const std::size_t first_i = sup_ord[gb].second;
                     bool multi = false;
-                    for (std::size_t i : g.second) {
-                        if (local_src[i] != local_src[g.second.front()] ||
-                            local_tag[i] != local_tag[g.second.front()]) {
+                    for (std::size_t k = gb + 1; k < ge; ++k) {
+                        const std::size_t i = sup_ord[k].second;
+                        if (local_src[i] != local_src[first_i] ||
+                            local_tag[i] != local_tag[first_i]) {
                             multi = true;
                             break;
                         }
                     }
-                    if (g.second.size() < 2 || !multi) {
-                        for (std::size_t i : g.second) {
+                    if (ge - gb < 2 || !multi) {
+                        for (std::size_t k = gb; k < ge; ++k) {
+                            const std::size_t i = sup_ord[k].second;
                             nl.push_back(std::move(local[i]));
                             ns.push_back(local_src[i]);
                             nt.push_back(local_tag[i]);
                             nb.push_back(local_box[i]);
                             nu.push_back(local_uncut[i]);
                         }
+                        gb = ge;
                         continue;
                     }
                     std::vector<PlaneId> es;
-                    for (std::size_t i : g.second) {
+                    for (std::size_t k = gb; k < ge; ++k) {
+                        const std::size_t i = sup_ord[k].second;
                         es.insert(es.end(), local[i].edge.begin(), local[i].edge.end());
                     }
                     std::sort(es.begin(), es.end());
@@ -1495,32 +1635,170 @@ inline PolySoup boolean(const PolySoup& X, const PolySoup& Y, BoolOp op,
                                                    geom::detail::to_double_approx(qp.c),
                                                    geom::detail::to_double_approx(qp.d)});
                     }
-                    for (std::size_t i : g.second) {
-                        local_verts_buf.clear();
-                        cp_pieces_buf.clear();
-                        cp_pieces_buf.push_back(detail::init_cut_piece(
-                            out.table, std::move(local[i]), cache_l, local_verts_buf));
-                        for (const PlaneDouble& qd_entry : es_d) {
-                            const geom::PlaneD& qp = out.table.at(qd_entry.pid);
-                            cp_next_buf.clear();
-                            cp_next_buf.reserve(2 * cp_pieces_buf.size());
-                            for (detail::CutPiece& p : cp_pieces_buf) {
-                                detail::split_cut_piece_into(out.table, std::move(p), qd_entry.pid,
-                                                             qp, qd_entry.a, qd_entry.b, qd_entry.c,
-                                                             qd_entry.d, cache_l, local_verts_buf,
-                                                             cp_next_buf);
+                    const std::size_t gsz = ge - gb;
+                    // 大規模共平面群（例: DenseLeaf の単一葉 3,136 面）は GPU 2 パス multicut
+                    // へ投入
+                    bool c4_gpu_done = false;
+                    if (gsz >= 512 && es_d.size() >= 8) {
+                        std::vector<gpu::GpuArrangeTask> c4_tasks(gsz);
+                        std::vector<std::uint32_t> c4_ie;
+                        c4_ie.reserve(gsz * 4);
+                        std::vector<gpu::GpuCutEntry> c4_ce;
+                        c4_ce.reserve(gsz * 16);
+                        for (std::size_t gi = 0; gi < gsz; ++gi) {
+                            const std::size_t i = sup_ord[gb + gi].second;
+                            const Fragment& f0 = local[i];
+                            gpu::GpuArrangeTask tk{};
+                            tk.support = f0.support;
+                            tk.init_edge_begin = static_cast<std::uint32_t>(c4_ie.size());
+                            tk.init_edge_count = static_cast<std::uint8_t>(
+                                std::min<std::size_t>(f0.edge.size(), 255));
+                            for (PlaneId ep : f0.edge) c4_ie.push_back(ep);
+                            tk.cp_count = 0;
+                            tk.cp_keep_mask = 0;
+                            local_verts_buf.clear();
+                            Fragment fcopy = f0;
+                            detail::CutPiece cp0 = detail::init_cut_piece(
+                                out.table, std::move(fcopy), cache_l, local_verts_buf);
+                            tk.cut_begin = static_cast<std::uint32_t>(c4_ce.size());
+                            for (const PlaneDouble& qd_entry : es_d) {
+                                if (qd_entry.pid == f0.support) continue;
+                                if (cp0.bb_valid && detail::plane_misses_cut_bb(
+                                                        qd_entry.a, qd_entry.b, qd_entry.c,
+                                                        qd_entry.d, cp0.lo, cp0.hi, cp0.ax_max)) {
+                                    continue;
+                                }
+                                c4_ce.push_back(gpu::GpuCutEntry{qd_entry.pid, 0, 0});
                             }
-                            cp_pieces_buf.swap(cp_next_buf);
+                            tk.cut_end = static_cast<std::uint32_t>(c4_ce.size());
+                            c4_tasks[gi] = tk;
                         }
-                        const char u2 = (cp_pieces_buf.size() == 1) ? local_uncut[i] : 0;
-                        for (detail::CutPiece& p : cp_pieces_buf) {
-                            nl.push_back(std::move(p.frag));
-                            ns.push_back(local_src[i]);
-                            nt.push_back(local_tag[i]);
-                            nb.push_back(local_box[i]);
-                            nu.push_back(u2);
+                        std::vector<gpu::GpuArrangeTaskOut> c4_tout(gsz);
+                        std::vector<gpu::GpuArrangeFragOut> c4_frags;
+                        std::vector<std::uint32_t> c4_edges;
+                        gpu::GpuArrangeInput c4_in{out.table.data(), out.table.size(),
+                                                   c4_tasks.data(),  gsz,
+                                                   c4_ie.data(),     c4_ie.size(),
+                                                   c4_ce.data(),     c4_ce.size(),
+                                                   nullptr,          0};
+                        gpu::GpuArrangeOutput c4_out{c4_tout.data(), nullptr,  0, nullptr, 0, 0, 0,
+                                                     &c4_frags,      &c4_edges};
+                        static std::mutex c4_gpu_mtx;
+                        bool gpu_ok = false;
+                        {
+                            std::lock_guard<std::mutex> lk(c4_gpu_mtx);
+                            gpu_ok = gpu::arrange_clip_cut(c4_in, &c4_out);
+                        }
+                        if (gpu_ok) {
+                            c4_gpu_done = true;
+                            for (std::size_t gi = 0; gi < gsz; ++gi) {
+                                const std::size_t i = sup_ord[gb + gi].second;
+                                if (c4_tout[gi].overflow == 0) {
+                                    const auto to = c4_tout[gi];
+                                    const char u2 = (to.frag_count == 1) ? local_uncut[i] : 0;
+                                    for (std::uint16_t fi = 0; fi < to.frag_count; ++fi) {
+                                        const auto fd = c4_frags[to.frag_begin + fi];
+                                        Fragment f;
+                                        f.support = local[i].support;
+                                        f.flipped = local[i].flipped;
+                                        f.owner = local[i].owner;
+                                        f.edge.assign(
+                                            c4_edges.begin() + fd.edge_begin,
+                                            c4_edges.begin() + fd.edge_begin + fd.edge_count);
+                                        nl.push_back(std::move(f));
+                                        ns.push_back(local_src[i]);
+                                        nt.push_back(local_tag[i]);
+                                        nb.push_back(local_box[i]);
+                                        nu.push_back(u2);
+                                    }
+                                } else {
+                                    local_verts_buf.clear();
+                                    cp_pieces_buf.clear();
+                                    cp_pieces_buf.push_back(detail::init_cut_piece(
+                                        out.table, std::move(local[i]), cache_l, local_verts_buf));
+                                    const bool ibb = cp_pieces_buf[0].bb_valid;
+                                    double ilo[3], ihi[3], iax[3];
+                                    if (ibb) {
+                                        for (int ax = 0; ax < 3; ++ax) {
+                                            ilo[ax] = cp_pieces_buf[0].lo[ax];
+                                            ihi[ax] = cp_pieces_buf[0].hi[ax];
+                                            iax[ax] = cp_pieces_buf[0].ax_max[ax];
+                                        }
+                                    }
+                                    for (const PlaneDouble& qd_entry : es_d) {
+                                        if (ibb && detail::plane_misses_cut_bb(
+                                                       qd_entry.a, qd_entry.b, qd_entry.c,
+                                                       qd_entry.d, ilo, ihi, iax)) {
+                                            continue;
+                                        }
+                                        const geom::PlaneD& qp = out.table.at(qd_entry.pid);
+                                        cp_next_buf.clear();
+                                        cp_next_buf.reserve(2 * cp_pieces_buf.size());
+                                        for (detail::CutPiece& p : cp_pieces_buf) {
+                                            detail::split_cut_piece_into(
+                                                out.table, std::move(p), qd_entry.pid, qp,
+                                                qd_entry.a, qd_entry.b, qd_entry.c, qd_entry.d,
+                                                cache_l, local_verts_buf, cp_next_buf);
+                                        }
+                                        cp_pieces_buf.swap(cp_next_buf);
+                                    }
+                                    const char u2 =
+                                        (cp_pieces_buf.size() == 1) ? local_uncut[i] : 0;
+                                    for (detail::CutPiece& p : cp_pieces_buf) {
+                                        nl.push_back(std::move(p.frag));
+                                        ns.push_back(local_src[i]);
+                                        nt.push_back(local_tag[i]);
+                                        nb.push_back(local_box[i]);
+                                        nu.push_back(u2);
+                                    }
+                                }
+                            }
                         }
                     }
+                    if (!c4_gpu_done) {
+                        for (std::size_t k = gb; k < ge; ++k) {
+                            const std::size_t i = sup_ord[k].second;
+                            local_verts_buf.clear();
+                            cp_pieces_buf.clear();
+                            cp_pieces_buf.push_back(detail::init_cut_piece(
+                                out.table, std::move(local[i]), cache_l, local_verts_buf));
+                            const bool ibb = cp_pieces_buf[0].bb_valid;
+                            double ilo[3], ihi[3], iax[3];
+                            if (ibb) {
+                                for (int ax = 0; ax < 3; ++ax) {
+                                    ilo[ax] = cp_pieces_buf[0].lo[ax];
+                                    ihi[ax] = cp_pieces_buf[0].hi[ax];
+                                    iax[ax] = cp_pieces_buf[0].ax_max[ax];
+                                }
+                            }
+                            for (const PlaneDouble& qd_entry : es_d) {
+                                if (ibb &&
+                                    detail::plane_misses_cut_bb(qd_entry.a, qd_entry.b, qd_entry.c,
+                                                                qd_entry.d, ilo, ihi, iax)) {
+                                    continue;
+                                }
+                                const geom::PlaneD& qp = out.table.at(qd_entry.pid);
+                                cp_next_buf.clear();
+                                cp_next_buf.reserve(2 * cp_pieces_buf.size());
+                                for (detail::CutPiece& p : cp_pieces_buf) {
+                                    detail::split_cut_piece_into(
+                                        out.table, std::move(p), qd_entry.pid, qp, qd_entry.a,
+                                        qd_entry.b, qd_entry.c, qd_entry.d, cache_l,
+                                        local_verts_buf, cp_next_buf);
+                                }
+                                cp_pieces_buf.swap(cp_next_buf);
+                            }
+                            const char u2 = (cp_pieces_buf.size() == 1) ? local_uncut[i] : 0;
+                            for (detail::CutPiece& p : cp_pieces_buf) {
+                                nl.push_back(std::move(p.frag));
+                                ns.push_back(local_src[i]);
+                                nt.push_back(local_tag[i]);
+                                nb.push_back(local_box[i]);
+                                nu.push_back(u2);
+                            }
+                        }
+                    }
+                    gb = ge;
                 }
                 local.swap(nl);
                 local_src.swap(ns);
@@ -1941,6 +2219,51 @@ inline PolySoup boolean(const PolySoup& X, const PolySoup& Y, BoolOp op,
                 std::uint32_t grp_idx;
             };
             const std::vector<CutEntry> kNoCutEntries;
+            struct GrpX {
+                std::int64_t lo0, hi0, max_hi0;
+                std::uint32_t gi;
+            };
+            std::vector<GrpX> grp_x;
+            std::unordered_map<PlaneId, octree::Aabb> sup_aabb;
+#if !defined(KRISITE_COUNT_PREDICATES) && !defined(KRISITE_MUTATION_BSP_NEVER_CUT)
+            const bool use_sup_x = (skip_mode >= 1) && (cell_tri_groups.size() >= 16);
+#else
+            const bool use_sup_x = false;
+#endif
+            if (use_sup_x) {
+                grp_x.resize(cell_tri_groups.size());
+                for (std::uint32_t gi = 0; gi < static_cast<std::uint32_t>(cell_tri_groups.size());
+                     ++gi) {
+                    const octree::Aabb& gb = cell_group_aabb[gi];
+                    grp_x[gi] = GrpX{gb.lo[0], gb.hi[0], gb.hi[0], gi};
+                }
+                std::sort(grp_x.begin(), grp_x.end(),
+                          [](const GrpX& a, const GrpX& b) { return a.lo0 < b.lo0; });
+                std::int64_t run_hi = grp_x[0].hi0;
+                for (auto& gx : grp_x) {
+                    if (gx.hi0 > run_hi) run_hi = gx.hi0;
+                    gx.max_hi0 = run_hi;
+                }
+                sup_aabb.reserve(here.size());
+                for (std::size_t idx : here) {
+                    const PlaneId spid = polys[idx].frag.support;
+                    const octree::Aabb& pa = polys[idx].aabb;
+                    octree::Aabb fb;
+                    for (int ax = 0; ax < 3; ++ax) {
+                        fb.lo[ax] = std::max(pa.lo[ax], cbox.lo[ax]);
+                        fb.hi[ax] = std::min(pa.hi[ax], cbox.hi[ax]);
+                    }
+                    auto it = sup_aabb.find(spid);
+                    if (it == sup_aabb.end()) {
+                        sup_aabb.emplace(spid, fb);
+                    } else {
+                        for (int ax = 0; ax < 3; ++ax) {
+                            if (fb.lo[ax] < it->second.lo[ax]) it->second.lo[ax] = fb.lo[ax];
+                            if (fb.hi[ax] > it->second.hi[ax]) it->second.hi[ax] = fb.hi[ax];
+                        }
+                    }
+                }
+            }
             std::unordered_map<PlaneId, std::vector<CutEntry>> cuts_memo;
             auto cuts_for = [&](PlaneId sup) -> const std::vector<CutEntry>& {
                 const auto it = cuts_memo.find(sup);
@@ -1955,10 +2278,9 @@ inline PolySoup boolean(const PolySoup& X, const PolySoup& Y, BoolOp op,
                              add = std::fabs(dd);
 #endif
                 std::vector<CutEntry> cs;
-                for (std::uint32_t gi = 0; gi < static_cast<std::uint32_t>(cell_tri_groups.size());
-                     ++gi) {
+                auto eval_gi = [&](std::uint32_t gi) {
                     const auto& grp = cell_tri_groups[gi];
-                    if (grp.pid == sup) continue;  // 共平面は §5.4.1（全順序）の担当
+                    if (grp.pid == sup) return;  // 共平面は §5.4.1（全順序）の担当
                     ++st.bsp_cut_slots;
                     if (single_src_cell) ++st.bsp_cut_slots_single;
                     bool touch = false;
@@ -1966,46 +2288,46 @@ inline PolySoup boolean(const PolySoup& X, const PolySoup& Y, BoolOp op,
                     // 変異 16: **局所 BSP の切断条件を常に偽にする**（1 枚も切らない）。
                     // 断片の相対内部をシートが横切るので、代表点 1 点の分類が壊れます。
 #elif !defined(KRISITE_COUNT_PREDICATES)
-                const GroupFast& gf = cell_group_fast[gi];
-                const double mbox = (ada * gf.ax_max[0] + adb * gf.ax_max[1]) +
-                                    (adc * gf.ax_max[2] + add);
-                bool box_disjoint = false;
-                if (std::isfinite(mbox)) {
-                    const double tol = geom::detail::kFpFilterEps * mbox;
-                    const double pmin0 = (da >= 0.0) ? gf.lo[0] : gf.hi[0];
-                    const double pmin1 = (db >= 0.0) ? gf.lo[1] : gf.hi[1];
-                    const double pmin2 = (dc >= 0.0) ? gf.lo[2] : gf.hi[2];
-                    const double smin = (da * pmin0 + db * pmin1) + (dc * pmin2 + dd);
-                    if (smin > tol) {
-                        box_disjoint = true;
-                    } else {
-                        const double pmax0 = (da >= 0.0) ? gf.hi[0] : gf.lo[0];
-                        const double pmax1 = (db >= 0.0) ? gf.hi[1] : gf.lo[1];
-                        const double pmax2 = (dc >= 0.0) ? gf.hi[2] : gf.lo[2];
-                        const double smax = (da * pmax0 + db * pmax1) + (dc * pmax2 + dd);
-                        if (smax < -tol) box_disjoint = true;
+                    const GroupFast& gf = cell_group_fast[gi];
+                    const double mbox = (ada * gf.ax_max[0] + adb * gf.ax_max[1]) +
+                                        (adc * gf.ax_max[2] + add);
+                    bool box_disjoint = false;
+                    if (std::isfinite(mbox)) {
+                        const double tol = geom::detail::kFpFilterEps * mbox;
+                        const double pmin0 = (da >= 0.0) ? gf.lo[0] : gf.hi[0];
+                        const double pmin1 = (db >= 0.0) ? gf.lo[1] : gf.hi[1];
+                        const double pmin2 = (dc >= 0.0) ? gf.lo[2] : gf.hi[2];
+                        const double smin = (da * pmin0 + db * pmin1) + (dc * pmin2 + dd);
+                        if (smin > tol) {
+                            box_disjoint = true;
+                        } else {
+                            const double pmax0 = (da >= 0.0) ? gf.hi[0] : gf.lo[0];
+                            const double pmax1 = (db >= 0.0) ? gf.hi[1] : gf.lo[1];
+                            const double pmax2 = (dc >= 0.0) ? gf.hi[2] : gf.lo[2];
+                            const double smax = (da * pmax0 + db * pmax1) + (dc * pmax2 + dd);
+                            if (smax < -tol) box_disjoint = true;
+                        }
                     }
-                }
-                if (!box_disjoint) {
+                    if (!box_disjoint) {
+                        for (std::uint32_t k = grp.begin; k < grp.end; ++k) {
+                            const auto& ref = flat_tri_planes[k];
+                            const mesh::TriMesh& m = out.sources[ref.src];
+                            if (detail::tri_touches_plane_fast(sp, da, db, dc, dd, m,
+                                                               m.triangles[ref.tri])) {
+                                touch = true;
+                                break;
+                            }
+                        }
+                    }
+#else
                     for (std::uint32_t k = grp.begin; k < grp.end; ++k) {
                         const auto& ref = flat_tri_planes[k];
                         const mesh::TriMesh& m = out.sources[ref.src];
-                        if (detail::tri_touches_plane_fast(sp, da, db, dc, dd, m,
-                                                           m.triangles[ref.tri])) {
+                        if (detail::tri_touches_plane(sp, m, m.triangles[ref.tri])) {
                             touch = true;
                             break;
                         }
                     }
-                }
-#else
-                for (std::uint32_t k = grp.begin; k < grp.end; ++k) {
-                    const auto& ref = flat_tri_planes[k];
-                    const mesh::TriMesh& m = out.sources[ref.src];
-                    if (detail::tri_touches_plane(sp, m, m.triangles[ref.tri])) {
-                        touch = true;
-                        break;
-                    }
-                }
 #endif
                     if (touch) {
                         cs.push_back(CutEntry{grp.pid, gi});
@@ -2013,6 +2335,29 @@ inline PolySoup boolean(const PolySoup& X, const PolySoup& Y, BoolOp op,
                         if (single_src_cell) ++st.bsp_cuts_used_single;
                     } else {
                         ++st.bsp_cuts_skipped;
+                    }
+                };
+                if (use_sup_x) {
+                    const octree::Aabb& sa = sup_aabb.at(sup);
+                    auto first = std::lower_bound(
+                        grp_x.begin(), grp_x.end(), sa.lo[0],
+                        [](const GrpX& gx, std::int64_t val) { return gx.max_hi0 < val; });
+                    for (auto git = first; git != grp_x.end() && git->lo0 <= sa.hi[0]; ++git) {
+                        if (git->hi0 < sa.lo[0]) continue;
+                        const octree::Aabb& gb = cell_group_aabb[git->gi];
+                        if (gb.lo[1] > sa.hi[1] || gb.hi[1] < sa.lo[1] || gb.lo[2] > sa.hi[2] ||
+                            gb.hi[2] < sa.lo[2]) {
+                            continue;
+                        }
+                        eval_gi(git->gi);
+                    }
+                    std::sort(cs.begin(), cs.end(), [](const CutEntry& a, const CutEntry& b) {
+                        return a.grp_idx < b.grp_idx;
+                    });
+                } else {
+                    for (std::uint32_t gi = 0;
+                         gi < static_cast<std::uint32_t>(cell_tri_groups.size()); ++gi) {
+                        eval_gi(gi);
                     }
                 }
                 return cuts_memo.emplace(sup, std::move(cs)).first->second;
@@ -2039,6 +2384,7 @@ inline PolySoup boolean(const PolySoup& X, const PolySoup& Y, BoolOp op,
                 FrTimer frt{opt.measure_frag, tl_fr[tid], Clock::now(), 0};
                 Fragment frag = polys[idx].frag;
                 const octree::Aabb& paabb = polys[idx].aabb;
+                (void)paabb;
                 bool alive = true;
                 for (std::size_t ci = 0; ci < cps.size(); ++ci) {
                     const CellPlane& cp = cps[ci];
@@ -2465,7 +2811,21 @@ inline PolySoup boolean(const PolySoup& X, const PolySoup& Y, BoolOp op,
                             cp_pieces.clear();
                             cp_pieces.push_back(detail::init_cut_piece(
                                 out.table, std::move(local[i]), cache, local_verts_buf));
+                            const bool ibb = cp_pieces[0].bb_valid;
+                            double ilo[3], ihi[3], iax[3];
+                            if (ibb) {
+                                for (int ax = 0; ax < 3; ++ax) {
+                                    ilo[ax] = cp_pieces[0].lo[ax];
+                                    ihi[ax] = cp_pieces[0].hi[ax];
+                                    iax[ax] = cp_pieces[0].ax_max[ax];
+                                }
+                            }
                             for (const PlaneDouble& qd_entry : es_d) {
+                                if (ibb &&
+                                    detail::plane_misses_cut_bb(qd_entry.a, qd_entry.b, qd_entry.c,
+                                                                qd_entry.d, ilo, ihi, iax)) {
+                                    continue;
+                                }
                                 const geom::PlaneD& qp = out.table.at(qd_entry.pid);
                                 std::vector<detail::CutPiece> cp_next_own;
                                 std::vector<detail::CutPiece>& cp_next =

@@ -50,6 +50,38 @@ KRISITE_HD inline arith::fixed_int<3 * limbs::kDiff + 1> orient3d_value(const IP
 
 KRISITE_HD inline int orient3d(const IPoint& a, const IPoint& b, const IPoint& c,
                                const IPoint& d) noexcept {
+    if constexpr (kCoordBits <= 30) {
+        const std::int64_t adx = static_cast<std::int64_t>(a.x) - d.x;
+        const std::int64_t ady = static_cast<std::int64_t>(a.y) - d.y;
+        const std::int64_t adz = static_cast<std::int64_t>(a.z) - d.z;
+        const std::int64_t bdx = static_cast<std::int64_t>(b.x) - d.x;
+        const std::int64_t bdy = static_cast<std::int64_t>(b.y) - d.y;
+        const std::int64_t bdz = static_cast<std::int64_t>(b.z) - d.z;
+        const std::int64_t cdx = static_cast<std::int64_t>(c.x) - d.x;
+        const std::int64_t cdy = static_cast<std::int64_t>(c.y) - d.y;
+        const std::int64_t cdz = static_cast<std::int64_t>(c.z) - d.z;
+        // 2x2 小行列式は |m| < 2^(2b+1) <= 2^61 で int64 厳密
+        const std::int64_t m0 = bdy * cdz - bdz * cdy;
+        const std::int64_t m1 = bdx * cdz - bdz * cdx;
+        const std::int64_t m2 = bdx * cdy - bdy * cdx;
+#if !defined(KRISITE_COUNT_PREDICATES) || defined(__CUDA_ARCH__)
+        {
+            const double t0 = static_cast<double>(adx) * static_cast<double>(m0);
+            const double t1 = -static_cast<double>(ady) * static_cast<double>(m1);
+            const double t2 = static_cast<double>(adz) * static_cast<double>(m2);
+            const double sum = (t0 + t1) + t2;
+            const double mag = (std::fabs(t0) + std::fabs(t1)) + std::fabs(t2);
+            constexpr double kO3dEps = 32.0 * 1.1102230246251565e-16;
+            if (std::isfinite(mag) && std::fabs(sum) > kO3dEps * mag) {
+                return (sum > 0.0) ? 1 : -1;
+            }
+        }
+#endif
+        const auto p0 = arith::mul(arith::from_i64<1>(adx), arith::from_i64<1>(m0));
+        const auto p1 = arith::mul(arith::from_i64<1>(ady), arith::from_i64<1>(m1));
+        const auto p2 = arith::mul(arith::from_i64<1>(adz), arith::from_i64<1>(m2));
+        return arith::sign(arith::add(arith::sub_widen(p0, p1), arith::widen<3>(p2)));
+    }
     return arith::sign(orient3d_value(a, b, c, d));
 }
 
@@ -71,6 +103,14 @@ KRISITE_HD inline arith::fixed_int<2 * limbs::kDiff + 1> orient2d_value(
 
 KRISITE_HD inline int orient2d(std::int32_t ax, std::int32_t ay, std::int32_t bx, std::int32_t by,
                                std::int32_t cx, std::int32_t cy) noexcept {
+    if constexpr (kCoordBits <= 30) {
+        const std::int64_t ux = static_cast<std::int64_t>(ax) - cx;
+        const std::int64_t uy = static_cast<std::int64_t>(ay) - cy;
+        const std::int64_t vx = static_cast<std::int64_t>(bx) - cx;
+        const std::int64_t vy = static_cast<std::int64_t>(by) - cy;
+        const std::int64_t det = ux * vy - uy * vx;
+        return (det > 0) ? 1 : (det < 0 ? -1 : 0);
+    }
     return arith::sign(orient2d_value(ax, ay, bx, by, cx, cy));
 }
 
@@ -422,6 +462,32 @@ KRISITE_HD inline void record_side_dispatch(const PlaneD& pl, const HPointD& v) 
 }  // namespace detail
 #endif
 
+KRISITE_HD inline int side_approx(const PlaneD& pl, const HPointD& v, double vx, double vy,
+                                  double vz, double vw) noexcept {
+    (void)vx;
+    (void)vy;
+    (void)vz;
+    (void)vw;
+    KRISITE_COUNT(side_calls);
+    KRISITE_CHECK(!arith::is_zero(v.w), "side: HPoint の w == 0（不変条件違反）");
+#if !defined(KRISITE_COUNT_PREDICATES) || defined(__CUDA_ARCH__)
+    {
+        const double p0 = detail::to_double_approx(pl.a) * vx;
+        const double p1 = detail::to_double_approx(pl.b) * vy;
+        const double p2 = detail::to_double_approx(pl.c) * vz;
+        const double p3 = detail::to_double_approx(pl.d) * vw;
+        const double sum = (p0 + p1) + (p2 + p3);
+        const double mag = (std::fabs(p0) + std::fabs(p1)) + (std::fabs(p2) + std::fabs(p3));
+        if (std::isfinite(mag) && std::fabs(sum) > detail::kFpFilterEps * mag) {
+            const int sw = (vw > 0.0) ? 1 : -1;
+            return (sum > 0.0) ? sw : -sw;
+        }
+    }
+#endif
+    const auto val = side_value(pl, v);
+    return arith::sign(v.w) * arith::sign(val);
+}
+
 KRISITE_HD inline int side(const PlaneD& pl, const HPointD& v) noexcept {
     KRISITE_COUNT(side_calls);
     KRISITE_CHECK(!arith::is_zero(v.w), "side: HPoint の w == 0（不変条件違反）");
@@ -631,6 +697,10 @@ KRISITE_HD inline int cmp_h(const HPointD& h1, const HPointD& h2, Axis ax) noexc
         // (x1 - x2) / w1 の符号
         return cmp(x1, x2) * sw1;
     }
+    if (sw1 == -sw2 && arith::is_zero(arith::add_widen(h1.w, h2.w))) {
+        // w2 = -w1 のとき x1/w1 - x2/w2 = (x1 + x2) / w1（乗算 0 回）
+        return arith::sign(arith::add_widen(x1, x2)) * sw1;
+    }
 
     {
         // 厳密 IEEE-754 binary64 FP フィルタ（w2*x1 - w1*x2 の符号。不確定なら多倍長へ）
@@ -798,6 +868,91 @@ KRISITE_HD inline void hpoint_projective_hash_batch(const HPointD* pts, std::siz
                                                     char* out_ok) noexcept {
     hpoint_projective_hash_batch_get(
         n, [pts](std::size_t i) noexcept -> const HPointD& { return pts[i]; }, out_hash, out_ok);
+}
+
+struct PlaneApprox {
+    double a, b, c, d;
+};
+
+KRISITE_HD inline PlaneApprox make_plane_approx(const PlaneD& pl) noexcept {
+    return PlaneApprox{to_double_approx(pl.a), to_double_approx(pl.b), to_double_approx(pl.c),
+                       to_double_approx(pl.d)};
+}
+
+struct ApproxVertErr {
+    double x = 0.0, y = 0.0, z = 0.0;
+    double ex = 0.0, ey = 0.0, ez = 0.0;
+    bool ok = false;
+};
+
+/// 3 平面の厳密誤差上界付き倍精度 Cramer 交点近似（CPU / CUDA 共通）。
+///
+/// 厳密 IEEE-754（`-ffp-contract=off` / `--fmad=false`）下で、各座標誤差の上界
+/// `ex, ey, ez` をパーマネント上界から保守的に算出する。条件数超過・非有限なら `ok=false`。
+KRISITE_HD inline ApproxVertErr intersect3_approx(const PlaneApprox& p1, const PlaneApprox& p2,
+                                                  const PlaneApprox& p3) noexcept {
+    ApproxVertErr out{};
+    const double a1 = p1.a, b1 = p1.b, c1 = p1.c, d1 = p1.d;
+    const double a2 = p2.a, b2 = p2.b, c2 = p2.c, d2 = p2.d;
+    const double a3 = p3.a, b3 = p3.b, c3 = p3.c, d3 = p3.d;
+
+    const double b2c3 = b2 * c3, c2b3 = c2 * b3;
+    const double c2a3 = c2 * a3, a2c3 = a2 * c3;
+    const double a2b3 = a2 * b3, b2a3 = b2 * a3;
+    const double c0x = b2c3 - c2b3, ac0x = std::fabs(b2c3) + std::fabs(c2b3);
+    const double c0y = c2a3 - a2c3, ac0y = std::fabs(c2a3) + std::fabs(a2c3);
+    const double c0z = a2b3 - b2a3, ac0z = std::fabs(a2b3) + std::fabs(b2a3);
+
+    const double w = (a1 * c0x + b1 * c0y) + c1 * c0z;
+    const double w_mag = (std::fabs(a1) * ac0x + std::fabs(b1) * ac0y) + std::fabs(c1) * ac0z;
+    if (!std::isfinite(w) || !std::isfinite(w_mag) || !(std::fabs(w) > 1.0e-7 * w_mag)) {
+        return out;
+    }
+
+    const double b3c1 = b3 * c1, c3b1 = c3 * b1;
+    const double c3a1 = c3 * a1, a3c1 = a3 * c1;
+    const double a3b1 = a3 * b1, b3a1 = b3 * a1;
+    const double c1x = b3c1 - c3b1, ac1x = std::fabs(b3c1) + std::fabs(c3b1);
+    const double c1y = c3a1 - a3c1, ac1y = std::fabs(c3a1) + std::fabs(a3c1);
+    const double c1z = a3b1 - b3a1, ac1z = std::fabs(a3b1) + std::fabs(b3a1);
+
+    const double b1c2 = b1 * c2, c1b2 = c1 * b2;
+    const double c1a2 = c1 * a2, a1c2 = a1 * c2;
+    const double a1b2 = a1 * b2, b1a2 = b1 * a2;
+    const double c2x = b1c2 - c1b2, ac2x = std::fabs(b1c2) + std::fabs(c1b2);
+    const double c2y = c1a2 - a1c2, ac2y = std::fabs(c1a2) + std::fabs(a1c2);
+    const double c2z = a1b2 - b1a2, ac2z = std::fabs(a1b2) + std::fabs(b1a2);
+
+    const double ad1 = std::fabs(d1), ad2 = std::fabs(d2), ad3 = std::fabs(d3);
+    const double nx = -((d1 * c0x + d2 * c1x) + d3 * c2x);
+    const double ny = -((d1 * c0y + d2 * c1y) + d3 * c2y);
+    const double nz = -((d1 * c0z + d2 * c1z) + d3 * c2z);
+    const double nx_mag = (ad1 * ac0x + ad2 * ac1x) + ad3 * ac2x;
+    const double ny_mag = (ad1 * ac0y + ad2 * ac1y) + ad3 * ac2y;
+    const double nz_mag = (ad1 * ac0z + ad2 * ac1z) + ad3 * ac2z;
+
+    const double inv_w = 1.0 / w;
+    const double vx = nx * inv_w;
+    const double vy = ny * inv_w;
+    const double vz = nz * inv_w;
+    const double abs_inv_w = std::fabs(inv_w);
+    const double kw = w_mag * abs_inv_w;
+    constexpr double kCramerEps = 64.0 * 1.1102230246251565e-16;
+    const double ex = kCramerEps * (nx_mag * abs_inv_w + std::fabs(vx) * kw);
+    const double ey = kCramerEps * (ny_mag * abs_inv_w + std::fabs(vy) * kw);
+    const double ez = kCramerEps * (nz_mag * abs_inv_w + std::fabs(vz) * kw);
+    if (!std::isfinite(vx) || !std::isfinite(vy) || !std::isfinite(vz) || !std::isfinite(ex) ||
+        !std::isfinite(ey) || !std::isfinite(ez)) {
+        return out;
+    }
+    out.x = vx;
+    out.y = vy;
+    out.z = vz;
+    out.ex = ex;
+    out.ey = ey;
+    out.ez = ez;
+    out.ok = true;
+    return out;
 }
 
 struct ApproxPt {
@@ -1127,6 +1282,37 @@ KRISITE_HD inline arith::fixed_int<limbs::kOrient2dH> orient2d_h_value(const IPo
 }
 
 /// 軸 `along` に沿って投影した 2D の向き。-1 / 0 / +1。
+/// `orient2d_h` の高速版（呼び出し側で `p` の倍精度近似 `(pu, pv, pw)` を 1 回だけ計算済み）。
+KRISITE_HD inline int orient2d_h_approx(const IPoint& a, const IPoint& b, const HPointD& p,
+                                        double pu, double pv, double pw, Axis along) noexcept {
+    (void)pu;
+    (void)pv;
+    (void)pw;
+    KRISITE_CHECK(!arith::is_zero(p.w), "orient2d_h: HPoint の w == 0");
+#if !defined(KRISITE_COUNT_PREDICATES) || defined(__CUDA_ARCH__)
+    {
+        const Axis u = (along == Axis::X) ? Axis::Y : (along == Axis::Y) ? Axis::Z : Axis::X;
+        const Axis v = (along == Axis::X) ? Axis::Z : (along == Axis::Y) ? Axis::X : Axis::Y;
+        const std::int64_t au = static_cast<std::int64_t>(detail::icomp(a, u));
+        const std::int64_t av = static_cast<std::int64_t>(detail::icomp(a, v));
+        const std::int64_t du = static_cast<std::int64_t>(detail::icomp(b, u)) - au;
+        const std::int64_t dv = static_cast<std::int64_t>(detail::icomp(b, v)) - av;
+        const std::int64_t cw = dv * au - du * av;
+        const double t0 = static_cast<double>(du) * pv;
+        const double t1 = -static_cast<double>(dv) * pu;
+        const double t2 = static_cast<double>(cw) * pw;
+        const double sum = (t0 + t1) + t2;
+        const double mag = (std::fabs(t0) + std::fabs(t1)) + std::fabs(t2);
+        constexpr double kO2hEps = 64.0 * 1.1102230246251565e-16;
+        if (std::isfinite(mag) && std::fabs(sum) > kO2hEps * mag) {
+            const int sw = (pw > 0.0) ? 1 : -1;
+            return (sum > 0.0) ? sw : -sw;
+        }
+    }
+#endif
+    return arith::sign(orient2d_h_value(a, b, p, along)) * arith::sign(p.w);
+}
+
 KRISITE_HD inline int orient2d_h(const IPoint& a, const IPoint& b, const HPointD& p,
                                  Axis along) noexcept {
     KRISITE_CHECK(!arith::is_zero(p.w), "orient2d_h: HPoint の w == 0");
