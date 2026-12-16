@@ -496,8 +496,8 @@ inline void merge_stats(BoolStats& a, const BoolStats& b) {
 }  // namespace detail
 
 /// 2 つのスープのブール演算（CP2）。**出力もスープなので連鎖できます。**
-inline PolySoup boolean(const PolySoup& X, const PolySoup& Y, BoolOp op, const BoolOptions& opt,
-                        BoolStats* stats = nullptr) {
+inline PolySoup boolean(const PolySoup& X, const PolySoup& Y, BoolOp op,
+                        const BoolOptions& opt = {}, BoolStats* stats = nullptr) {
     BoolStats st;
     // **段ごとの時間を測ります**（`SPEC-phase4.md` §9）。
     using Clock = std::chrono::steady_clock;

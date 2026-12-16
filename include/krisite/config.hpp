@@ -8,7 +8,7 @@
 
 // 入力座標のビット幅 b。CMake オプション KRISITE_COORD_BITS から与えられる。
 #ifndef KRISITE_COORD_BITS
-#define KRISITE_COORD_BITS 21
+#define KRISITE_COORD_BITS 26
 #endif
 
 // 全演算のオーバーフロー検査。CMake オプション KRISITE_CHECKED_ARITH、
@@ -31,9 +31,10 @@ namespace krisite {
 /// SPEC-phase0.md §3.1 の表は「座標差 p2-p1 が b+1 ビット」から始まる。
 /// これが成り立つのは座標そのものが符号付き b ビット、すなわち
 /// `-2^(b-1) <= coord <= 2^(b-1) - 1` のときである。
-/// b = 21 のとき区間は [-2^20, 2^20-1] で、符号なし 21 ビット（64bit Morton の
-/// 1 軸ぶん）を原点中心にずらしたものに一致する。SPEC §2 の「|coord| < 2^b」は
-/// 概略の記述であり、ビット幅解析の基準は §3.1 の表とする。
+/// 既定は b = 26（区間 [-2^25, 2^25-1]）で、メッシュ実データでの量子化併合を
+/// 大幅に抑える（Thingi10K で b=21 比 8.6 倍減）。64bit Morton 制約のある点群
+/// コーデック用途などでは -DKRISITE_COORD_BITS=21 を指定して引き続き利用できる。
+/// SPEC §2 の「|coord| < 2^b」は概略の記述であり、ビット幅解析の基準は §3.1 の表とする。
 inline constexpr std::size_t kCoordBits = static_cast<std::size_t>(KRISITE_COORD_BITS);
 
 static_assert(kCoordBits >= 4, "b が小さすぎます");

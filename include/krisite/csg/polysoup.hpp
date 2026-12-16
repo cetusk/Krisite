@@ -104,6 +104,7 @@ struct Indicator {
     /// **ポインタ版**（`SPEC-phase5.md` §5.10.12.4 の G2）。**巻き数をその場の器で持てます。**
     /// **作業配列 `v` もその場の器です**（節点は数個。領域ごとに 2 回呼ばれるので効きます）。
     bool eval(const std::int32_t* w, std::size_t n_src) const {
+        (void)n_src;
         KRISITE_CHECK(!nodes.empty(), "Indicator: 空の式");
         detail::Scratch<char> v_buf;
         char* const v = v_buf.get(nodes.size());

@@ -132,7 +132,7 @@ ctest --test-dir build --output-on-failure
 
 | オプション | 既定 | 意味 |
 |---|---|---|
-| `KRISITE_COORD_BITS` | 21 | 入力座標のビット幅 `b` |
+| `KRISITE_COORD_BITS` | **26** | 入力座標のビット幅 `b`（既定 26。64bit Morton 用途等は `21` も指定可） |
 | `KRISITE_CHECKED_ARITH` | Debug で ON | 全演算のオーバーフロー検査（`NDEBUG` とは独立に効きます） |
 | `KRISITE_BUILD_TESTS` | ON | テストのビルド |
 | `KRISITE_BUILD_TESTS_WITH_GMP` | **OFF** | GMP 差分テスト（LGPL、テスト専用） |
@@ -141,6 +141,7 @@ ctest --test-dir build --output-on-failure
 | `KRISITE_DEFAULT_ADAPTIVE` | OFF | ブール演算の既定を適応分割にする |
 | `KRISITE_DEFAULT_THREADS` | 1 | `BoolOptions::threads` の既定 |
 | `KRISITE_BUILD_BENCH` | OFF | ベンチマークのビルド |
+| `KRISITE_BUILD_EXAMPLES` | OFF | 利用例（`examples/basic_boolean.cpp`）のビルド |
 | `KRISITE_ENABLE_CUDA` | **OFF** | オプションの CUDA GPU バックエンド（`nvcc` 必須、`--fmad=false`、CPU とビット完全一致） |
 | `KRISITE_INSTALL` | トップレベル時 ON | ヘッダオンリーパッケージのインストールターゲットを生成 |
 
