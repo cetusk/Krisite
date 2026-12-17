@@ -39,6 +39,9 @@
 #include "krisite/mesh/topology.hpp"
 #include "krisite/mesh/tri_mesh.hpp"
 #include "krisite/par/thread_pool.hpp"
+#include "krisite/reconstruct/surface_reconstruct.hpp"
+#include "krisite/remesh/remesh_simplify.hpp"
+#include "krisite/repair/mesh_repair.hpp"
 
 namespace kri = krisite;
 
