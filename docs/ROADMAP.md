@@ -66,8 +66,10 @@ Krisite は機能を総合計算幾何エンジンへ拡張しても、**MIT ラ
   - 厳密 `incircle` / `insphere` 述語（`geom/widths.hpp` でビット幅を先行導出、FP64 誤差上界フィルタ＋固定幅整数フォールバック＋GMP 差分テスト＋Lean 4 ビット幅証明）。
   - **厳密 3D 凸包（`geom/convex_hull.hpp`）** および **厳密 3D Delaunay 三角形分割・ボロノイ図・制約付き四面体メッシュ生成（`delaunay/`）**（退化・共球・共平面入力で必ず終了し非反転四面体を保証）。
 - **Phase 9B（Layer 2: Numerical Backbone）**:
-  - **ゼロ依存疎線形ソルバ（`linalg/`）**: CSR 疎行列、Simplicial $LDL^T$ / Cholesky、前処理付き共役勾配法（PCG）、最小二乗、およびオプション CUDA SpMV/CG。有界反復・残差監視・NaN 防護を標準内蔵。
-  - **離散微分幾何（`ddg/`）**: Half-edge 隣接構造、Cotangent Laplacian・質量行列、ガウス/平均/主曲率、測地線距離（Heat Method）、Harmonic / LSCM パラメータ化。
+  - **ゼロ依存疎線形ソルバ（`linalg/`）**: CSR 疎行列、Simplicial $LDL^T$ / Cholesky（RCM フィル削減順序＋記号/数値分解分離＋半正定値自動正則化）、前処理付き共役勾配法（PCG: Jacobi / $IC(0)$）、有界反復・残差監視・NaN 防護を標準内蔵。
+  - **離散微分幾何（`ddg/`）**: 表面トポロジー・1-ring/境界ループ構造、NaN 安全 Cotangent Laplacian・混合 Voronoi 質量行列、ガウス/平均/主曲率、測地線距離（Heat Method）、Harmonic / Biharmonic 補間。
+- **Milestone Live Demo 1（GitHub Pages / WASM + WebGL）**:
+  - Phase 9 完了の区切りとして、ブラウザで即座に体験できる **「Exact CSG + 3D Convex Hull + 3D Delaunay + Curvature / Heat Geodesics」リアルタイム WASM デモ** を GitHub Pages に公開。
 
 #### Phase 10：図形の補償（修復・補完）・点群面再構成・リメッシング
 - **点群からの面再構成（`reconstruct/`）**:
@@ -90,6 +92,8 @@ Krisite は機能を総合計算幾何エンジンへ拡張しても、**MIT ラ
   - **厳密 3D Alpha Complex**（Phase 9A 厳密 Delaunay 上で構成、格子点・共球点など退化点群でも 100% 厳密）。
   - **Sublevel-set Persistence**（メッシュ上の GWN・曲率・応力場等の臨界点解析）、Persistence Diagram・Bottleneck / Wasserstein 距離。
   - **位相保証付きノイズ修復**: 低 persistence の微小トンネル・空洞を特定して自動手術・簡略化。
+- **Milestone Live Demo 2（GitHub Pages / WASM + WebGL）**:
+  - Phase 10〜11 完了の区切りとして、**点群面再構成（GWN Dual Contouring / Alpha Shapes）・ワンクリック水密修復・非自己交差 QEM 簡略化・リアルタイム Persistence Diagram / Barcode 探索デモ** を GitHub Pages へ追加公開。
 
 #### Phase 12：3D モデリング & 変形（弾性・非弾性・CAD・空間距離）
 - **弾性変形（`deform/`）**:
@@ -100,8 +104,10 @@ Krisite は機能を総合計算幾何エンジンへ拡張しても、**MIT ラ
 - **CAD モデリング＆空間クエリ**:
   - Extrude / Sweep / Loft / Revolve、**厳密オフセット / 肉厚付け（Shelling）**、面取り・フィレット（Chamfer / Fillet）。
   - **厳密符号付き距離場（Exact SDF）**（BVH ＋ 厳密巻き数符号）、最小距離・貫通深度クエリ、近似凸分解（ACD）。
+- **Milestone Live Demo 3（GitHub Pages / WASM + WebGL）**:
+  - Phase 12（`v0.5.0`）の区切りとして、**インタラクティブ弾性/弾塑性変形（ARAP / Biharmonic / FEM）・非自己交差自動保証スカルプト（`MF=1` ON/OFF 比較）・厳密オフセット/肉厚付け・Exact SDF 断面可視化スタジオ** を GitHub Pages で公開。
 - **`v0.5.0` リリース完了条件**:
-  - Phase 9〜12 全モジュールの C++20 API・C11 ABI・Python バインディング・オプション CUDA GPU 化・Lean 4 形式証明追加・全プラットフォーム CI 緑・ベンチマーク記録を完了して **`v0.5.0`** を発行。
+  - Phase 9〜12 全モジュールの C++20 API・C11 ABI・Python バインディング・オプション CUDA GPU 化・Lean 4 形式証明追加・GitHub Pages リアルタイムデモ更新・全プラットフォーム CI 緑・ベンチマーク記録を完了して **`v0.5.0`** を発行。
 
 ---
 
@@ -114,8 +120,23 @@ Krisite は機能を総合計算幾何エンジンへ拡張しても、**MIT ラ
   - 点群コーデック: 独自 `.kris` フォーマット（幅優先八分木・Morton 昇順占有ビット列 ＋ rANS）および G-PCC 相互運用。
 - **標準フォーマット I/O（`krisite-io`）**:
   - OBJ / STL / PLY / glTF / PCD / LAS（※Apache-2.0 の LASzip 単体のみ、LGPL 不可）の入出力アダプタ。
+- **Milestone Live Demo 4（GitHub Pages / WASM + WebGL）**:
+  - `krisite-codec` の **圧縮率・ビットレート・リアルタイム展開速度をブラウザ上で比較体験できる Codec & Streaming Showcase** を GitHub Pages に統合。
 - **エコシステム配布**:
-  - Python wheel 配布・ブラウザ WASM デモ・全機能ベンチマークスイートの整備をもって **`v0.6.0`** を発行。
+  - Python wheel 配布・GitHub Pages 全機能リアルタイム WASM デモ・全機能ベンチマークスイートの整備をもって **`v0.6.0`** を発行。
+
+---
+
+### リアルタイムブラウザデモ公開計画（GitHub Pages / WebAssembly + WebGL）
+
+各マイルストーンの区切りごとに、インストール不要でブラウザ上から Krisite の厳密性・速度・壊れなさを直接体験できるインタラクティブデモを GitHub Pages に公開・拡張します（Emscripten C++20 → WASM + 外部 CDN 非依存 WebGL2 ビューア）。
+
+| マイルストーン | デモ内容 | 主な体験ポイント |
+|---|---|---|
+| **Demo 1（Phase 9 完了時）** | **Exact Core + Delaunay + DDG Playground** | 厳密 CSG（和・積・差・`EX=1`/`MF=1`）・3D 厳密凸包・3D 厳密 Delaunay（共球格子スライス）・曲率ヒートマップ・クリック点からのリアルタイム Heat Method 測地線 |
+| **Demo 2（Phase 10–11 完了時）** | **Repair / Reconstruction / TDA Inspector** | 点群からの GWN 面再構成・欠損/自己交差メッシュのワンクリック水密修復・非自己交差 QEM 簡略化・厳密 3D Alpha Complex ろ過＆Persistence Barcode |
+| **Demo 3（Phase 12 / `v0.5.0`）** | **Exact-Certified Deformation & CAD Studio** | ARAP / Biharmonic / 弾塑性 FEM 変形・非自己交差自動保証スカルプト（`MF=1` ライブ監視）・厳密オフセット/肉厚付け・Exact SDF 断面 |
+| **Demo 4（Phase 13 / `v0.6.0`）** | **Codec & Streaming Showcase** | Edgebreaker + `IPoint` rANS / `.kris` 点群圧縮のリアルタイム圧縮率・品質・展開ベンチマーク |
 
 ---
 

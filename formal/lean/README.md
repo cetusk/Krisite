@@ -14,7 +14,7 @@ Verified with **Lean 4.37.0** (zero Mathlib, zero external dependencies, **0 `so
 lean formal/lean/KrisiteNextGenProofs.lean
 ```
 
-All 21 exported theorems (16 in `KrisiteNextGenProofs.lean` + 5 in `KrisiteDelaunayProofs.lean`) pass with exit code `0` and zero warnings; `#print axioms` confirms every theorem depends exclusively on standard Lean 4 core axioms (`propext`, `Classical.choice`, `Quot.sound`) or zero axioms.
+All 25 exported theorems (16 in `KrisiteNextGenProofs.lean` + 5 in `KrisiteDelaunayProofs.lean` + 4 in `KrisiteLinalgDdgProofs.lean`) pass with exit code `0` and zero warnings; `#print axioms` confirms every theorem depends exclusively on standard Lean 4 core axioms (`propext`, `Classical.choice`, `Quot.sound`) or zero axioms.
 
 ## Theorem Traceability Matrix
 
@@ -46,3 +46,12 @@ All 21 exported theorems (16 in `KrisiteNextGenProofs.lean` + 5 in `KrisiteDelau
 | **Theorem 9C** (`incircle`/`insphere` Bit-Width Overflow Freedom, $b \in \{21,26\}$) | `Krisite.Formal.Delaunay.thm9c_incircle_insphere_bitwidths` | `widths.hpp` (`kIncircle`, `kInsphere`) | standard |
 | **Theorem 9D** (`insphere_sos` Strict Non-Degeneracy) | `Krisite.Formal.Delaunay.thm9d_insphere_sos_nondegenerate` | `predicates.hpp` (`insphere_sos`) | standard |
 | **Theorem 9E** (`kTetFace[4][3]` Outward Orientation Parity) | `Krisite.Formal.Delaunay.thm9e_tet_face_outward_parity` | `delaunay3d.hpp` (`kTetFace`) | standard |
+
+### Phase 9B: Sparse Linear Algebra & Discrete Differential Geometry (`KrisiteLinalgDdgProofs.lean`)
+
+| Theorem | Lean 4 Symbol | C++ Implementation | Axioms |
+|---|---|---|---|
+| **Theorem 9F** ($LDL^T$ PSD / Strict SPD Quadratic Form) | `Krisite.Formal.LinalgDdg.thm9f_ldlt_quadratic_form_nonneg` / `_pos` | `linalg/sparse.hpp` (`SimplicialLDLT`) | standard |
+| **Theorem 9G** (Cotangent Edge Nullspace & Dirichlet Energy) | `Krisite.Formal.LinalgDdg.thm9g_laplacian_edge_energy_and_constant_nullspace` | `ddg/surface_ddg.hpp` (`build_cotangent_laplacian`) | standard |
+| **Theorem 9H** (Symmetric Dirichlet Elimination Equivalence) | `Krisite.Formal.LinalgDdg.thm9h_dirichlet_elimination_preserves_solution` | `linalg/sparse.hpp` (`apply_dirichlet_symmetric`) | standard |
+| **Theorem 9I** (Discrete Gauss–Bonnet Identity) | `Krisite.Formal.LinalgDdg.thm9i_discrete_gauss_bonnet_identity` | `ddg/surface_ddg.hpp` (`compute_curvatures`) | standard |
