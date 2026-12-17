@@ -1,0 +1,942 @@
+// Krisite — Step 2 衝突局所化厳密ブール演算エンジン（ゼロ八分木・ゼロ T 頂点・単一パス n 項対応）
+//
+// docs/DESIGN-nextgen-exact.md Step 2（定理 3・定理 4・定理 5）:
+// 1. 整数 AABB BVH 広域判定 + 厳密閉集合 `tri_tri_intersect_closed`（Guigue-Devillers）で
+//    全入力三角形を Untouched（~92-95%）と Colliding（~5-8%）に厳密分割する。
+// 2. Untouched 三角形は一切分割せず（定理 3: 境界辺に Steiner 点ゼロ）、連結パッチ単位で
+//    代表点 1 回の `winding_split` により一括分類して IPoint のまま直接出力する。
+// 3. Colliding 三角形のみ正準支持平面 `PlaneId` ごとに集約し、同一平面上の全衝突三角形を
+//    単一の厳密 2D 制約付き三角形分割（`cdt_2d_exact.hpp`）で並列細分化する（定理 4）。
+// 4. 非拘束辺で結合したシームパッチ単位で 1 点だけ厳密分類（整数/二進格子 + HPointWide
+//    厳密重心フォールバック、定理 5）。
+// 5. 大域頂点重複排除 + `mesh::split_contacts`（radial sort 付き）により閉 2-多様体 MF=1 を保証。
+#ifndef KRISITE_CSG_LOCALIZED_BOOLEAN_HPP
+#define KRISITE_CSG_LOCALIZED_BOOLEAN_HPP
+
+#include <algorithm>
+#include <array>
+#include <atomic>
+#include <chrono>
+#include <cmath>
+#include <cstddef>
+#include <cstdint>
+#include <map>
+#include <thread>
+#include <unordered_map>
+#include <utility>
+#include <vector>
+
+#include "krisite/csg/boolean.hpp"
+#include "krisite/csg/cdt_2d_exact.hpp"
+#include "krisite/csg/patch_propagate.hpp"
+#include "krisite/csg/plane_table.hpp"
+#include "krisite/csg/polysoup.hpp"
+#include "krisite/csg/ray_index.hpp"
+#include "krisite/csg/raycast.hpp"
+#include "krisite/csg/to_mesh.hpp"
+#include "krisite/csg/tri_tri_exact.hpp"
+#include "krisite/geom/plane.hpp"
+#include "krisite/geom/point.hpp"
+#include "krisite/geom/predicates.hpp"
+#include "krisite/mesh/split.hpp"
+#include "krisite/mesh/tri_mesh.hpp"
+#include "krisite/octree/uniform_grid.hpp"
+#include "krisite/par/thread_pool.hpp"
+
+namespace krisite::csg {
+
+struct LocalizedOptions {
+    unsigned threads = 0;
+    bool split_contacts = true;
+    bool radial_sort = true;
+    bool ray_index = true;
+    std::uint32_t ray_index_fine_cells = 32;
+};
+
+struct LocalizedStats {
+    std::size_t input_tris = 0;
+    std::size_t colliding_tris = 0;
+    std::size_t untouched_tris = 0;
+    std::size_t active_planes = 0;
+    std::size_t cdt_subtris = 0;
+    std::size_t untouched_patches = 0;
+    std::size_t seam_patches = 0;
+    std::size_t raycasts = 0;
+    std::size_t wide_bary_fallbacks = 0;
+    double ms_prep = 0.0;
+    double ms_collide = 0.0;
+    double ms_untouched = 0.0;
+    double ms_cdt = 0.0;
+    double ms_classify = 0.0;
+    double ms_assemble = 0.0;
+    double ms_total = 0.0;
+};
+
+/// 複数の世代 0 整数メッシュ `sources` と任意指示関数 `indicator` に対する
+/// 衝突局所化厳密ブール演算（単一パスで 2 項・n 項・連鎖式 `(A ∪ B) \ C` を直接評価）。
+inline SoupMesh localized_boolean_nary(const std::vector<mesh::TriMesh>& sources,
+                                       const std::vector<std::uint8_t>& nsi,
+                                       const Indicator& indicator, const LocalizedOptions& opt = {},
+                                       LocalizedStats* stats = nullptr) {
+    using Clock = std::chrono::steady_clock;
+    const auto t_enter = Clock::now();
+    auto t_stage = t_enter;
+    auto lap = [](Clock::time_point& t0) -> double {
+        const auto t1 = Clock::now();
+        const double ms =
+            std::chrono::duration_cast<std::chrono::duration<double, std::milli>>(t1 - t0).count();
+        t0 = t1;
+        return ms;
+    };
+
+    LocalizedStats st{};
+    SoupMesh out;
+    const std::size_t n_src = sources.size();
+    if (n_src == 0) {
+        if (stats) *stats = st;
+        return out;
+    }
+
+    unsigned nthreads = opt.threads;
+    if (nthreads == 0) {
+        nthreads = std::thread::hardware_concurrency();
+        if (nthreads == 0) nthreads = 1;
+    }
+    par::ThreadPool pool(nthreads);
+
+    // ---- 1. 前処理: 各 source の三角形平面・PlaneApprox・AABB・BVH・2D RayIndex を構築 ----
+    std::vector<std::uint32_t> src_off(n_src + 1, 0);
+    for (std::size_t s = 0; s < n_src; ++s) {
+        src_off[s + 1] = src_off[s] + static_cast<std::uint32_t>(sources[s].triangles.size());
+    }
+    const std::size_t total_tris = src_off[n_src];
+    st.input_tris = total_tris;
+    if (total_tris == 0) {
+        if (stats) *stats = st;
+        return out;
+    }
+
+    std::vector<std::vector<geom::PlaneD>> src_planes(n_src);
+    std::vector<std::vector<geom::detail::PlaneApprox>> src_papprox(n_src);
+    std::vector<std::vector<std::uint8_t>> src_degen(n_src);
+    std::vector<std::vector<octree::Aabb>> src_aabb(n_src);
+    std::vector<detail::TriAabbBvh> bvhs(n_src);
+    std::vector<std::array<RayIndex, 3>> ray_index(n_src);
+
+    for (std::size_t s = 0; s < n_src; ++s) {
+        const mesh::TriMesh& m = sources[s];
+        const std::size_t nt = m.triangles.size();
+        src_planes[s].resize(nt);
+        src_papprox[s].resize(nt);
+        src_degen[s].assign(nt, 0);
+        src_aabb[s].resize(nt);
+        auto prep_tri = [&](std::size_t ti, unsigned) {
+            const mesh::Tri& tr = m.triangles[ti];
+            const geom::IPoint& a = m.vertices[tr[0]];
+            const geom::IPoint& b = m.vertices[tr[1]];
+            const geom::IPoint& c = m.vertices[tr[2]];
+            const geom::PlaneD pl = geom::plane_from_triangle(a, b, c);
+            src_planes[s][ti] = pl;
+            src_degen[s][ti] = geom::is_degenerate(pl) ? 1u : 0u;
+            src_papprox[s][ti] = geom::detail::make_plane_approx(pl);
+            octree::Aabb bx;
+            bx.lo[0] = std::min({a.x, b.x, c.x});
+            bx.hi[0] = std::max({a.x, b.x, c.x});
+            bx.lo[1] = std::min({a.y, b.y, c.y});
+            bx.hi[1] = std::max({a.y, b.y, c.y});
+            bx.lo[2] = std::min({a.z, b.z, c.z});
+            bx.hi[2] = std::max({a.z, b.z, c.z});
+            src_aabb[s][ti] = bx;
+        };
+        if (nthreads > 1 && nt >= 1024) {
+            pool.run(nt, prep_tri);
+        } else {
+            for (std::size_t ti = 0; ti < nt; ++ti) prep_tri(ti, 0u);
+        }
+    }
+
+    if (nthreads > 1 && n_src >= 2) {
+        pool.run(n_src, [&](std::size_t s, unsigned) { bvhs[s].build(src_aabb[s]); }, 1);
+    } else {
+        for (std::size_t s = 0; s < n_src; ++s) bvhs[s].build(src_aabb[s]);
+    }
+    if (opt.ray_index) {
+        const std::size_t n_ri = n_src * 3;
+        auto build_ri = [&](std::size_t idx, unsigned) {
+            const std::size_t s = idx / 3;
+            const std::size_t ax = idx % 3;
+            if (sources[s].triangles.size() >= 32) {
+                ray_index[s][ax].build(sources[s], static_cast<geom::Axis>(ax),
+                                       opt.ray_index_fine_cells);
+            }
+        };
+        if (nthreads > 1) {
+            pool.run(n_ri, build_ri, 1);
+        } else {
+            for (std::size_t idx = 0; idx < n_ri; ++idx) build_ri(idx, 0u);
+        }
+    }
+
+    auto make_ray_sup = [&](std::size_t i2) -> RaySupport {
+        RaySupport rs{};
+        rs.planes = src_planes[i2].data();
+        rs.prefilter = true;
+        if (opt.ray_index) {
+            for (int ax = 0; ax < 3; ++ax) {
+                if (ray_index[i2][ax].ready()) rs.index[ax] = &ray_index[i2][ax];
+            }
+        }
+        return rs;
+    };
+    st.ms_prep = lap(t_stage);
+
+    // ---- 2. 厳密閉集合 広域+狭域衝突判定（並列）----
+    struct ColliderRef {
+        std::uint32_t src;
+        std::uint32_t tri;
+        detail::TriTriRel rel;
+    };
+    std::vector<std::vector<ColliderRef>> colliders(total_tris);
+
+    auto collide_one = [&](std::size_t gti, unsigned) {
+        // gti -> (s, ti)
+        std::size_t s = 0;
+        while (s + 1 < n_src && gti >= src_off[s + 1]) ++s;
+        const std::uint32_t ti = static_cast<std::uint32_t>(gti - src_off[s]);
+        if (src_degen[s][ti] != 0) return;
+
+        const mesh::TriMesh& mA = sources[s];
+        const mesh::Tri& tA = mA.triangles[ti];
+        const geom::IPoint a[3] = {mA.vertices[tA[0]], mA.vertices[tA[1]], mA.vertices[tA[2]]};
+        const geom::PlaneD& plA = src_planes[s][ti];
+        const geom::detail::PlaneApprox& apA = src_papprox[s][ti];
+        const octree::Aabb& boxA = src_aabb[s][ti];
+
+        std::vector<ColliderRef> hits;
+        // 異ソースとの厳密閉交差
+        for (std::size_t s2 = 0; s2 < n_src; ++s2) {
+            if (s2 == s) continue;
+            if (sources[s2].triangles.empty()) continue;
+            const mesh::TriMesh& mB = sources[s2];
+            bvhs[s2].query_overlaps(boxA, [&](std::uint32_t tj) {
+                if (src_degen[s2][tj] != 0) return;
+                const mesh::Tri& tB = mB.triangles[tj];
+                const geom::IPoint b[3] = {mB.vertices[tB[0]], mB.vertices[tB[1]],
+                                           mB.vertices[tB[2]]};
+                const detail::TriTriRel rel = detail::tri_tri_intersect_closed(
+                    a, plA, apA, b, src_planes[s2][tj], src_papprox[s2][tj]);
+                if (rel != detail::TriTriRel::Disjoint) {
+                    hits.push_back(ColliderRef{static_cast<std::uint32_t>(s2), tj, rel});
+                }
+            });
+        }
+        // 同一ソース自己交差（nsi[s] == 0 のとき）
+        const bool is_nsi = (s < nsi.size() && nsi[s] != 0);
+        if (!is_nsi) {
+            bvhs[s].query_overlaps(boxA, [&](std::uint32_t tj) {
+                if (tj == ti || src_degen[s][tj] != 0) return;
+                const detail::TriTriRel rel =
+                    detail::tri_tri_self_intersect(tA, mA.triangles[tj], mA.vertices, plA, apA,
+                                                   src_planes[s][tj], src_papprox[s][tj]);
+                if (rel != detail::TriTriRel::Disjoint) {
+                    hits.push_back(ColliderRef{static_cast<std::uint32_t>(s), tj, rel});
+                }
+            });
+        }
+        if (!hits.empty()) {
+            std::sort(hits.begin(), hits.end(), [](const ColliderRef& x, const ColliderRef& y) {
+                return std::tie(x.src, x.tri) < std::tie(y.src, y.tri);
+            });
+            colliders[gti] = std::move(hits);
+        }
+    };
+
+    if (nthreads > 1 && total_tris >= 512) {
+        pool.run(total_tris, collide_one);
+    } else {
+        for (std::size_t gti = 0; gti < total_tris; ++gti) collide_one(gti, 0u);
+    }
+
+    std::vector<std::uint8_t> is_colliding(total_tris, 0);
+    for (std::size_t gti = 0; gti < total_tris; ++gti) {
+        if (!colliders[gti].empty()) {
+            is_colliding[gti] = 1;
+            ++st.colliding_tris;
+        }
+    }
+    st.untouched_tris = total_tris - st.colliding_tris;
+    st.ms_collide = lap(t_stage);
+
+    // 出力三角形の中間バッファ
+    struct EmittedTri {
+        std::array<geom::HPointD, 3> v;
+        std::array<bool, 3> is_ip;
+        std::array<geom::IPoint, 3> ip;
+        geom::PlaneD outward_plane;
+        int src = 0;
+        std::uint32_t tag = 0;
+    };
+
+    // ---- 3. Untouched 三角形（~92-95%）の無分割パッチ一括分類 ----
+    struct UntouchedEmit {
+        std::uint32_t s;
+        std::uint32_t ti;
+        bool flip;
+    };
+    std::vector<UntouchedEmit> untouched_emit;
+    untouched_emit.reserve(st.untouched_tris);
+    std::atomic<std::size_t> ray_cnt{0};
+    std::atomic<std::size_t> wide_cnt{0};
+
+    auto eval_tri_winding_ip = [&](const geom::IPoint tv[3], const geom::PlaneD& pl, std::size_t i2,
+                                   std::int32_t* out_wf, std::int32_t* out_wb) {
+        const geom::Axis dom = detail::tri_dominant_axis(pl);
+        const int ccw_s = (dom == geom::Axis::X)   ? arith::sign(pl.a)
+                          : (dom == geom::Axis::Y) ? arith::sign(pl.b)
+                                                   : arith::sign(pl.c);
+        detail::HPointVert hv[3] = {
+            detail::make_hpoint_vert(geom::to_homogeneous(tv[0]), dom, true, tv[0]),
+            detail::make_hpoint_vert(geom::to_homogeneous(tv[1]), dom, true, tv[1]),
+            detail::make_hpoint_vert(geom::to_homogeneous(tv[2]), dom, true, tv[2]),
+        };
+        if (detail::orient2d_hv(hv[0], hv[1], hv[2], dom) * ccw_s < 0) std::swap(hv[1], hv[2]);
+        geom::HPointD q{};
+        int wo = 0, cf = 0, cb = 0;
+        if (detail::try_tri_interior_hpoint(hv[0], hv[1], hv[2], pl, dom, ccw_s, &q)) {
+            winding_split(sources[i2], q, pl, &wo, &cf, &cb, make_ray_sup(i2));
+        } else {
+            const detail::HPointWide bw = detail::exact_barycenter_wide(hv[0].h, hv[1].h, hv[2].h);
+            detail::winding_split_wide(sources[i2], bw, pl, src_planes[i2], &wo, &cf, &cb);
+            wide_cnt.fetch_add(1, std::memory_order_relaxed);
+        }
+        ray_cnt.fetch_add(1, std::memory_order_relaxed);
+        *out_wf = wo + cf;
+        *out_wb = wo + cb;
+    };
+
+    for (std::size_t s = 0; s < n_src; ++s) {
+        const mesh::TriMesh& m = sources[s];
+        const std::size_t nt = m.triangles.size();
+        const std::size_t nv = m.vertices.size();
+        if (nt == 0 || nv == 0) continue;
+
+        // Untouched な非退化三角形を列挙
+        std::vector<std::uint32_t> u_tris;
+        u_tris.reserve(nt);
+        for (std::uint32_t ti = 0; ti < static_cast<std::uint32_t>(nt); ++ti) {
+            if (src_degen[s][ti] == 0 && is_colliding[src_off[s] + ti] == 0) {
+                u_tris.push_back(ti);
+            }
+        }
+        if (u_tris.empty()) continue;
+
+        // (a) 異ソース i2 != s 用: 全 Untouched 三角形は他ソースと厳密非交差なので、
+        //     共有頂点 DSU で連結したパッチ全体で w[i2] が厳密定数（定理 2 強化版）。
+        constexpr std::uint32_t kNoTri = 0xFFFFFFFFu;
+        std::vector<std::uint32_t> v_first(nv, kNoTri);
+        detail::PatchDsu off_dsu(nt);
+        for (std::uint32_t ti : u_tris) {
+            const mesh::Tri& tr = m.triangles[ti];
+            for (int k = 0; k < 3; ++k) {
+                const std::uint32_t v = tr[k];
+                if (v >= nv) continue;
+                if (v_first[v] == kNoTri) {
+                    v_first[v] = ti;
+                } else {
+                    off_dsu.unite(v_first[v], ti);
+                }
+            }
+        }
+
+        // (b) 自己ソース i2 == s 用: 孤立多様体橋 DSU（定理 1）。
+        //     Untouched 同士の次数 2・同向き共有辺を edge_is_isolated で厳密検証。
+        detail::PatchDsu self_dsu(nt);
+        {
+            struct HRec {
+                std::uint32_t v, tri;
+                std::uint8_t dir;
+            };
+            std::vector<std::uint32_t> u_cnt(nv, 0);
+            for (std::uint32_t ti = 0; ti < static_cast<std::uint32_t>(nt); ++ti) {
+                if (src_degen[s][ti] != 0) continue;
+                const mesh::Tri& tr = m.triangles[ti];
+                for (int e = 0; e < 3; ++e) {
+                    const std::uint32_t a = tr[e], b = tr[(e + 1) % 3];
+                    if (a != b) ++u_cnt[(a < b) ? a : b];
+                }
+            }
+            std::vector<std::uint32_t> u_off(nv + 1, 0);
+            for (std::size_t u = 0; u < nv; ++u) u_off[u + 1] = u_off[u] + u_cnt[u];
+            std::vector<HRec> hrecs(u_off[nv]);
+            std::vector<std::uint32_t> u_pos(u_off.begin(),
+                                             u_off.begin() + static_cast<std::ptrdiff_t>(nv));
+            for (std::uint32_t ti = 0; ti < static_cast<std::uint32_t>(nt); ++ti) {
+                if (src_degen[s][ti] != 0) continue;
+                const mesh::Tri& tr = m.triangles[ti];
+                for (int e = 0; e < 3; ++e) {
+                    const std::uint32_t a = tr[e], b = tr[(e + 1) % 3];
+                    if (a == b) continue;
+                    if (a < b)
+                        hrecs[u_pos[a]++] = HRec{b, ti, 0};
+                    else
+                        hrecs[u_pos[b]++] = HRec{a, ti, 1};
+                }
+            }
+            struct Cand {
+                std::uint32_t u, v, t1, t2;
+            };
+            std::vector<Cand> cands;
+            cands.reserve(u_tris.size() * 3 / 2);
+            for (std::uint32_t u = 0; u < static_cast<std::uint32_t>(nv); ++u) {
+                const std::uint32_t b = u_off[u], e = u_off[u + 1];
+                if (e - b < 2) continue;
+                for (std::uint32_t i = b + 1; i < e; ++i) {
+                    const HRec key = hrecs[i];
+                    std::uint32_t j = i;
+                    while (j > b && hrecs[j - 1].v > key.v) {
+                        hrecs[j] = hrecs[j - 1];
+                        --j;
+                    }
+                    hrecs[j] = key;
+                }
+                for (std::uint32_t i = b; i < e;) {
+                    std::uint32_t j = i + 1;
+                    while (j < e && hrecs[j].v == hrecs[i].v) ++j;
+                    if (j - i == 2 && hrecs[i].dir != hrecs[i + 1].dir &&
+                        hrecs[i].tri != hrecs[i + 1].tri &&
+                        is_colliding[src_off[s] + hrecs[i].tri] == 0 &&
+                        is_colliding[src_off[s] + hrecs[i + 1].tri] == 0) {
+                        cands.push_back(Cand{u, hrecs[i].v, hrecs[i].tri, hrecs[i + 1].tri});
+                    }
+                    i = j;
+                }
+            }
+            detail::PatchDsu span(nt);
+            std::vector<std::uint32_t> prim, back;
+            for (std::uint32_t ci = 0; ci < static_cast<std::uint32_t>(cands.size()); ++ci) {
+                if (span.find(cands[ci].t1) != span.find(cands[ci].t2)) {
+                    span.unite(cands[ci].t1, cands[ci].t2);
+                    prim.push_back(ci);
+                } else {
+                    back.push_back(ci);
+                }
+            }
+            std::vector<std::uint8_t> ok_p(prim.size(), 0);
+            auto test_p = [&](std::size_t k, unsigned) {
+                const Cand& cb = cands[prim[k]];
+                if (bvhs[s].edge_is_isolated(cb.u, cb.v, cb.t1, cb.t2, m, src_planes[s],
+                                             src_papprox[s], src_degen[s])) {
+                    ok_p[k] = 1;
+                }
+            };
+            if (nthreads > 1 && prim.size() >= 1024)
+                pool.run(prim.size(), test_p);
+            else
+                for (std::size_t k = 0; k < prim.size(); ++k) test_p(k, 0u);
+            bool any_fail = false;
+            for (std::size_t k = 0; k < prim.size(); ++k) {
+                if (ok_p[k])
+                    self_dsu.unite(cands[prim[k]].t1, cands[prim[k]].t2);
+                else
+                    any_fail = true;
+            }
+            if (any_fail && !back.empty()) {
+                for (std::uint32_t ci : back) {
+                    const Cand& cb = cands[ci];
+                    if (self_dsu.find(cb.t1) != self_dsu.find(cb.t2) &&
+                        bvhs[s].edge_is_isolated(cb.u, cb.v, cb.t1, cb.t2, m, src_planes[s],
+                                                 src_papprox[s], src_degen[s])) {
+                        self_dsu.unite(cb.t1, cb.t2);
+                    }
+                }
+            }
+        }
+
+        // 自己シェル成分ごとの (w_out, w_in)
+        std::vector<std::uint8_t> self_done(nt, 0);
+        std::vector<std::int32_t> self_wout(nt, 0), self_win(nt, 0);
+        // 異ソース成分ごとの w[i2]
+        std::vector<std::uint8_t> off_done(nt * n_src, 0);
+        std::vector<std::int32_t> off_w(nt * n_src, 0);
+
+        std::vector<std::int32_t> wf(n_src), wb(n_src);
+        for (std::uint32_t ti : u_tris) {
+            const std::uint32_t r_self = self_dsu.find(ti);
+            if (!self_done[r_self]) {
+                const mesh::Tri& tr = m.triangles[ti];
+                const geom::IPoint tv[3] = {m.vertices[tr[0]], m.vertices[tr[1]],
+                                            m.vertices[tr[2]]};
+                eval_tri_winding_ip(tv, src_planes[s][ti], s, &self_wout[r_self],
+                                    &self_win[r_self]);
+                self_done[r_self] = 1;
+                ++st.untouched_patches;
+            }
+            const std::uint32_t r_off = off_dsu.find(ti);
+            for (std::size_t i2 = 0; i2 < n_src; ++i2) {
+                if (i2 == s) {
+                    wf[i2] = self_wout[r_self];
+                    wb[i2] = self_win[r_self];
+                } else {
+                    const std::size_t slot = static_cast<std::size_t>(r_off) * n_src + i2;
+                    if (!off_done[slot]) {
+                        const mesh::Tri& tr = m.triangles[ti];
+                        const geom::IPoint tv[3] = {m.vertices[tr[0]], m.vertices[tr[1]],
+                                                    m.vertices[tr[2]]};
+                        std::int32_t twf = 0, twb = 0;
+                        eval_tri_winding_ip(tv, src_planes[s][ti], i2, &twf, &twb);
+                        off_w[slot] = twf;
+                        off_done[slot] = 1;
+                        ++st.untouched_patches;
+                    }
+                    wf[i2] = off_w[slot];
+                    wb[i2] = off_w[slot];
+                }
+            }
+            const bool in_f = indicator.eval(wf);
+            const bool in_b = indicator.eval(wb);
+            if (in_f == in_b) continue;
+
+            untouched_emit.push_back(UntouchedEmit{static_cast<std::uint32_t>(s), ti, in_f});
+        }
+    }
+    st.ms_untouched = lap(t_stage);
+
+    // ---- 4. Colliding 三角形（~5-8%）の正準平面グルーピング & 並列厳密 2D CDT ----
+    PlaneTable table;
+    struct PlaneWork {
+        PlaneId sup = kNoPlane;
+        std::vector<detail::CdtOrigTri> orig_tris;
+        std::vector<std::pair<std::uint32_t, std::uint32_t>> tri_refs;  // (src, ti)
+        std::vector<detail::CdtConstraintSeg> raw_segs;
+    };
+    std::vector<PlaneWork> plane_works;
+    std::vector<std::uint32_t> sup_to_work;
+    std::vector<PlaneId> tri_sup(total_tris, kNoPlane);
+
+    // 4a. 全 Colliding 三角形の支持平面 + 辺平面を正準登録（逐次・全衝突面 ~5-8% のみなので数 ms）
+    for (std::size_t s = 0; s < n_src; ++s) {
+        const mesh::TriMesh& m = sources[s];
+        const std::size_t nt = m.triangles.size();
+        for (std::uint32_t ti = 0; ti < static_cast<std::uint32_t>(nt); ++ti) {
+            const std::size_t gti = src_off[s] + ti;
+            if (!is_colliding[gti]) continue;
+            const PlaneRef pref = table.intern(src_planes[s][ti]);
+            tri_sup[gti] = pref.id;
+            if (pref.id >= sup_to_work.size()) sup_to_work.resize(pref.id + 1, 0xFFFFFFFFu);
+            if (sup_to_work[pref.id] == 0xFFFFFFFFu) {
+                sup_to_work[pref.id] = static_cast<std::uint32_t>(plane_works.size());
+                PlaneWork pw;
+                pw.sup = pref.id;
+                plane_works.push_back(std::move(pw));
+            }
+            PlaneWork& pw = plane_works[sup_to_work[pref.id]];
+            const mesh::Tri& tr = m.triangles[ti];
+            detail::CdtOrigTri ot;
+            ot.v[0] = m.vertices[tr[0]];
+            ot.v[1] = m.vertices[tr[1]];
+            ot.v[2] = m.vertices[tr[2]];
+            ot.src = static_cast<std::uint32_t>(s);
+            ot.tag = ti;
+            ot.flipped = pref.flipped;
+            pw.orig_tris.push_back(ot);
+            pw.tri_refs.emplace_back(static_cast<std::uint32_t>(s), ti);
+
+            // 元三角形の 3 辺を拘束線分として追加（辺平面を table に登録）
+            const geom::PlaneD pl_sup = table.at(pref.id);
+            for (int k = 0; k < 3; ++k) {
+                const geom::IPoint& e0 = ot.v[k];
+                const geom::IPoint& e1 = ot.v[(k + 1) % 3];
+                const PlaneId ep_id = table.intern(geom::plane_from_edge(e0, e1, pl_sup)).id;
+                detail::CdtConstraintSeg cs;
+                cs.p0 = geom::to_homogeneous(e0);
+                cs.p1 = geom::to_homogeneous(e1);
+                cs.cut_plane = ep_id;
+                cs.p0_ip = true;
+                cs.p1_ip = true;
+                cs.ip0 = e0;
+                cs.ip1 = e1;
+                pw.raw_segs.push_back(cs);
+            }
+        }
+    }
+
+    // 4b. 横断衝突ペアの厳密交差線分抽出（`tri_tri_segment_exact`）
+    //     事前に相手の支持平面も table に登録済みなので `table` は以降 read-only で完全並列可!
+    st.active_planes = plane_works.size();
+    std::vector<std::vector<EmittedTri>> plane_emits(plane_works.size());
+    std::atomic<std::size_t> cdt_sub_cnt{0};
+    std::atomic<std::size_t> seam_patch_cnt{0};
+
+    auto process_plane = [&](std::size_t wi, unsigned) {
+        PlaneWork& pw = plane_works[wi];
+        const geom::PlaneD& pl_sup = table.at(pw.sup);
+        const geom::Axis dom = detail::tri_dominant_axis(pl_sup);
+        const int ccw_s = (dom == geom::Axis::X)   ? arith::sign(pl_sup.a)
+                          : (dom == geom::Axis::Y) ? arith::sign(pl_sup.b)
+                                                   : arith::sign(pl_sup.c);
+
+        // この平面上の全衝突三角形の横断交差線分を収集
+        std::vector<detail::CdtConstraintSeg> all_segs = pw.raw_segs;
+        for (const auto& [sA, tiA] : pw.tri_refs) {
+            const std::size_t gA = src_off[sA] + tiA;
+            const mesh::TriMesh& mA = sources[sA];
+            const mesh::Tri& tA = mA.triangles[tiA];
+            const geom::IPoint a[3] = {mA.vertices[tA[0]], mA.vertices[tA[1]], mA.vertices[tA[2]]};
+            const geom::PlaneD& plA = src_planes[sA][tiA];
+            const geom::detail::PlaneApprox& apA = src_papprox[sA][tiA];
+
+            for (const ColliderRef& cr : colliders[gA]) {
+                if (cr.rel != detail::TriTriRel::Transversal) continue;
+                const std::size_t gB = src_off[cr.src] + cr.tri;
+                const PlaneId supB = tri_sup[gB];
+                if (supB == pw.sup || supB == kNoPlane) continue;
+                const mesh::TriMesh& mB = sources[cr.src];
+                const mesh::Tri& tB = mB.triangles[cr.tri];
+                const geom::IPoint b[3] = {mB.vertices[tB[0]], mB.vertices[tB[1]],
+                                           mB.vertices[tB[2]]};
+                geom::HPointD p0{}, p1{};
+                if (detail::tri_tri_segment_exact(a, plA, apA, b, src_planes[cr.src][cr.tri],
+                                                  src_papprox[cr.src][cr.tri], &p0, &p1)) {
+                    detail::CdtConstraintSeg cs;
+                    cs.p0 = p0;
+                    cs.p1 = p1;
+                    cs.cut_plane = supB;
+                    all_segs.push_back(cs);
+                }
+            }
+        }
+
+        // 厳密 2D 制約付き三角形分割
+        const detail::CdtResult cdt =
+            detail::build_cdt_2d_on_plane(pl_sup, table, pw.orig_tris, all_segs);
+        const std::size_t n_sub = cdt.tris.size();
+        if (n_sub == 0) return;
+        cdt_sub_cnt.fetch_add(n_sub, std::memory_order_relaxed);
+
+        // 非拘束辺で隣接する部分三角形をシームパッチ DSU に結合（同じ巻き数保証）
+        detail::PatchDsu pdsu(n_sub);
+        struct EdgeRef {
+            std::uint32_t u, v, tri;
+        };
+        std::vector<EdgeRef> non_const;
+        non_const.reserve(n_sub * 3);
+        for (std::uint32_t t = 0; t < static_cast<std::uint32_t>(n_sub); ++t) {
+            for (int k = 0; k < 3; ++k) {
+                if ((cdt.tri_const_mask[t] & (1u << k)) != 0) continue;
+                std::uint32_t u = cdt.tris[t][k];
+                std::uint32_t v = cdt.tris[t][(k + 1) % 3];
+                if (u > v) std::swap(u, v);
+                non_const.push_back(EdgeRef{u, v, t});
+            }
+        }
+        std::sort(non_const.begin(), non_const.end(), [](const EdgeRef& x, const EdgeRef& y) {
+            return std::tie(x.u, x.v) < std::tie(y.u, y.v);
+        });
+        for (std::size_t i = 0; i + 1 < non_const.size(); ++i) {
+            if (non_const[i].u == non_const[i + 1].u && non_const[i].v == non_const[i + 1].v) {
+                pdsu.unite(non_const[i].tri, non_const[i + 1].tri);
+            }
+        }
+
+        // シームパッチごとに面積最大の代表部分三角形を選び 1 回だけ厳密分類
+        std::vector<std::uint32_t> best_tri(n_sub, 0xFFFFFFFFu);
+        std::vector<double> best_area(n_sub, -1.0);
+        std::vector<std::uint32_t> roots;
+        for (std::uint32_t t = 0; t < static_cast<std::uint32_t>(n_sub); ++t) {
+            const std::uint32_t r = pdsu.find(t);
+            const auto& tv = cdt.tris[t];
+            const auto& v0 = cdt.verts[tv[0]];
+            const auto& v1 = cdt.verts[tv[1]];
+            const auto& v2 = cdt.verts[tv[2]];
+            const double area =
+                std::abs((v1.u - v0.u) * (v2.v - v0.v) - (v1.v - v0.v) * (v2.u - v0.u));
+            if (best_tri[r] == 0xFFFFFFFFu) {
+                roots.push_back(r);
+                best_tri[r] = t;
+                best_area[r] = area;
+            } else if (area > best_area[r]) {
+                best_tri[r] = t;
+                best_area[r] = area;
+            }
+        }
+        seam_patch_cnt.fetch_add(roots.size(), std::memory_order_relaxed);
+
+        // 0 = discard, +1 = keep canonical CCW (pl_sup), -1 = keep flipped (-pl_sup)
+        std::vector<std::int8_t> comp_emit(n_sub, 0);
+        std::vector<std::int32_t> wf(n_src), wb(n_src);
+        for (std::uint32_t r : roots) {
+            const std::uint32_t rt = best_tri[r];
+            const auto& tv = cdt.tris[rt];
+            const auto& v0 = cdt.verts[tv[0]];
+            const auto& v1 = cdt.verts[tv[1]];
+            const auto& v2 = cdt.verts[tv[2]];
+            geom::HPointD q{};
+            const bool have_h = detail::try_tri_interior_hpoint(v0, v1, v2, pl_sup, dom, ccw_s, &q);
+            detail::HPointWide bw{};
+            if (!have_h) {
+                bw = detail::exact_barycenter_wide(v0.h, v1.h, v2.h);
+                wide_cnt.fetch_add(1, std::memory_order_relaxed);
+            }
+            for (std::size_t i2 = 0; i2 < n_src; ++i2) {
+                int wo = 0, cf = 0, cb = 0;
+                if (have_h) {
+                    winding_split(sources[i2], q, pl_sup, &wo, &cf, &cb, make_ray_sup(i2));
+                } else {
+                    detail::winding_split_wide(sources[i2], bw, pl_sup, src_planes[i2], &wo, &cf,
+                                               &cb);
+                }
+                ray_cnt.fetch_add(1, std::memory_order_relaxed);
+                wf[i2] = wo + cf;
+                wb[i2] = wo + cb;
+            }
+            const bool in_f = indicator.eval(wf);
+            const bool in_b = indicator.eval(wb);
+            if (!in_f && in_b)
+                comp_emit[r] = +1;
+            else if (in_f && !in_b)
+                comp_emit[r] = -1;
+        }
+
+        geom::PlaneD pl_neg = pl_sup;
+        pl_neg.a = arith::neg(pl_neg.a);
+        pl_neg.b = arith::neg(pl_neg.b);
+        pl_neg.c = arith::neg(pl_neg.c);
+        pl_neg.d = arith::neg(pl_neg.d);
+
+        auto& out_vec = plane_emits[wi];
+        for (std::uint32_t t = 0; t < static_cast<std::uint32_t>(n_sub); ++t) {
+            const std::int8_t dir = comp_emit[pdsu.find(t)];
+            if (dir == 0) continue;
+            const auto& tv = cdt.tris[t];
+            const auto& v0 = cdt.verts[tv[0]];
+            const auto& v1 = cdt.verts[tv[1]];
+            const auto& v2 = cdt.verts[tv[2]];
+            EmittedTri et;
+            et.src = static_cast<int>(cdt.tri_rep_src[t]);
+            et.tag = cdt.tri_rep_tag[t];
+            if (dir > 0) {
+                et.v = {v0.h, v1.h, v2.h};
+                et.is_ip = {v0.is_ipoint, v1.is_ipoint, v2.is_ipoint};
+                et.ip = {v0.ip, v1.ip, v2.ip};
+                et.outward_plane = pl_sup;
+            } else {
+                et.v = {v0.h, v2.h, v1.h};
+                et.is_ip = {v0.is_ipoint, v2.is_ipoint, v1.is_ipoint};
+                et.ip = {v0.ip, v2.ip, v1.ip};
+                et.outward_plane = pl_neg;
+            }
+            out_vec.push_back(et);
+        }
+    };
+
+    if (nthreads > 1 && plane_works.size() >= 16) {
+        pool.run(plane_works.size(), process_plane);
+    } else {
+        for (std::size_t wi = 0; wi < plane_works.size(); ++wi) process_plane(wi, 0u);
+    }
+    st.cdt_subtris = cdt_sub_cnt.load();
+    st.seam_patches = seam_patch_cnt.load();
+    st.raycasts = ray_cnt.load();
+    st.wide_bary_fallbacks = wide_cnt.load();
+    st.ms_cdt = lap(t_stage);
+
+    // ---- 5. 大域頂点重複排除 & 閉 2-多様体接触分裂（split_contacts）----
+    std::size_t est_tris = untouched_emit.size();
+    for (const auto& pv : plane_emits) est_tris += pv.size();
+    out.triangles.reserve(est_tris);
+    out.tri_src.reserve(est_tris);
+    out.tri_tag.reserve(est_tris);
+    std::vector<geom::PlaneD> tri_normal;
+    tri_normal.reserve(est_tris);
+
+    // 厳密頂点索引: (a) 整数 IPoint 高速ハッシュ + (b) 一般 HPointD 1/64 量子化 3^3 近傍 +
+    // hpoint_eq
+    struct IPointHash {
+        std::size_t operator()(const geom::IPoint& p) const noexcept {
+            std::uint64_t h = static_cast<std::uint64_t>(p.x) * 0x9E3779B97F4A7C15ULL;
+            h ^= static_cast<std::uint64_t>(p.y) * 0xBF58476D1CE4E5B9ULL;
+            h ^= static_cast<std::uint64_t>(p.z) * 0x94D049BB133111EBULL;
+            return static_cast<std::size_t>(h ^ (h >> 30));
+        }
+    };
+    struct IPointEq {
+        bool operator()(const geom::IPoint& a, const geom::IPoint& b) const noexcept {
+            return a.x == b.x && a.y == b.y && a.z == b.z;
+        }
+    };
+    std::unordered_map<geom::IPoint, std::uint32_t, IPointHash, IPointEq> ip_map;
+    std::unordered_map<std::int64_t, std::vector<std::uint32_t>> hp_grid;
+    ip_map.reserve(est_tris);
+
+    auto cell_key = [](std::int64_t qx, std::int64_t qy, std::int64_t qz) noexcept {
+        std::uint64_t h = static_cast<std::uint64_t>(qx) * 0x9E3779B97F4A7C15ULL;
+        h ^= static_cast<std::uint64_t>(qy) * 0xBF58476D1CE4E5B9ULL;
+        h ^= static_cast<std::uint64_t>(qz) * 0x94D049BB133111EBULL;
+        return static_cast<std::int64_t>(h ^ (h >> 30));
+    };
+
+    auto intern_global = [&](const geom::HPointD& h_in, bool is_ip,
+                             const geom::IPoint& ip) -> std::uint32_t {
+        if (is_ip) {
+            const auto it = ip_map.find(ip);
+            if (it != ip_map.end()) return it->second;
+            const geom::HPointD h = geom::to_homogeneous(ip);
+            const std::int64_t qx = static_cast<std::int64_t>(ip.x) * 64;
+            const std::int64_t qy = static_cast<std::int64_t>(ip.y) * 64;
+            const std::int64_t qz = static_cast<std::int64_t>(ip.z) * 64;
+            for (int dx = -1; dx <= 1; ++dx) {
+                for (int dy = -1; dy <= 1; ++dy) {
+                    for (int dz = -1; dz <= 1; ++dz) {
+                        const auto gi = hp_grid.find(cell_key(qx + dx, qy + dy, qz + dz));
+                        if (gi == hp_grid.end()) continue;
+                        for (std::uint32_t id : gi->second) {
+                            if (detail::hpoint_eq(out.vertices[id], h)) {
+                                ip_map.emplace(ip, id);
+                                return id;
+                            }
+                        }
+                    }
+                }
+            }
+            const auto id = static_cast<std::uint32_t>(out.vertices.size());
+            out.vertices.push_back(h);
+            ip_map.emplace(ip, id);
+            return id;
+        }
+        const geom::HPointD h = detail::normalize_hpoint_pos_w(h_in);
+        const double inv_w = 1.0 / detail::approx(h.w);
+        const double x = detail::approx(h.x) * inv_w;
+        const double y = detail::approx(h.y) * inv_w;
+        const double z = detail::approx(h.z) * inv_w;
+        // 3 平面交点が偶然既存の整数頂点に一致するケースを O(1) で厳密捕捉
+        const double rx = std::round(x), ry = std::round(y), rz = std::round(z);
+        if (std::abs(x - rx) < 1e-4 && std::abs(y - ry) < 1e-4 && std::abs(z - rz) < 1e-4 &&
+            std::abs(rx) <= static_cast<double>(kCoordMax) &&
+            std::abs(ry) <= static_cast<double>(kCoordMax) &&
+            std::abs(rz) <= static_cast<double>(kCoordMax)) {
+            const geom::IPoint cand{static_cast<std::int32_t>(rx), static_cast<std::int32_t>(ry),
+                                    static_cast<std::int32_t>(rz)};
+            const auto it = ip_map.find(cand);
+            if (it != ip_map.end() && detail::hpoint_eq(out.vertices[it->second], h)) {
+                return it->second;
+            }
+        }
+        const std::int64_t qx = static_cast<std::int64_t>(std::floor(x * 64.0));
+        const std::int64_t qy = static_cast<std::int64_t>(std::floor(y * 64.0));
+        const std::int64_t qz = static_cast<std::int64_t>(std::floor(z * 64.0));
+        for (int dx = -1; dx <= 1; ++dx) {
+            for (int dy = -1; dy <= 1; ++dy) {
+                for (int dz = -1; dz <= 1; ++dz) {
+                    const auto gi = hp_grid.find(cell_key(qx + dx, qy + dy, qz + dz));
+                    if (gi == hp_grid.end()) continue;
+                    for (std::uint32_t id : gi->second) {
+                        if (detail::hpoint_eq(out.vertices[id], h)) return id;
+                    }
+                }
+            }
+        }
+        const auto id = static_cast<std::uint32_t>(out.vertices.size());
+        out.vertices.push_back(h);
+        hp_grid[cell_key(qx, qy, qz)].push_back(id);
+        return id;
+    };
+
+    auto push_emitted = [&](const EmittedTri& et) {
+        const std::uint32_t i0 = intern_global(et.v[0], et.is_ip[0], et.ip[0]);
+        const std::uint32_t i1 = intern_global(et.v[1], et.is_ip[1], et.ip[1]);
+        const std::uint32_t i2 = intern_global(et.v[2], et.is_ip[2], et.ip[2]);
+        if (i0 == i1 || i1 == i2 || i2 == i0) return;
+        out.triangles.push_back(mesh::Tri{i0, i1, i2});
+        out.tri_src.push_back(et.src);
+        out.tri_tag.push_back(et.tag);
+        tri_normal.push_back(et.outward_plane);
+    };
+
+    // Untouched 三角形: (s, local_vid) ごとの O(1) フラット表で重複探索ゼロ!
+    // まず衝突シーム三角形を先に登録して hp_grid へ入れるのは非 IPoint のみで十分。
+    // IPoint 同士は ip_map で O(1) 厳密一致（整数座標は HPointD(x,y,z,1) と 1対1）。
+    std::vector<std::vector<std::uint32_t>> src_vmap(n_src);
+    for (std::size_t s = 0; s < n_src; ++s) {
+        src_vmap[s].assign(sources[s].vertices.size(), 0xFFFFFFFFu);
+    }
+    auto intern_ip_fast = [&](std::uint32_t s, std::uint32_t lvid) -> std::uint32_t {
+        std::uint32_t& cached = src_vmap[s][lvid];
+        if (cached != 0xFFFFFFFFu) return cached;
+        const geom::IPoint& ip = sources[s].vertices[lvid];
+        const auto it = ip_map.find(ip);
+        if (it != ip_map.end()) {
+            cached = it->second;
+            return cached;
+        }
+        const auto id = static_cast<std::uint32_t>(out.vertices.size());
+        out.vertices.push_back(geom::to_homogeneous(ip));
+        ip_map.emplace(ip, id);
+        cached = id;
+        return id;
+    };
+    for (const UntouchedEmit& ue : untouched_emit) {
+        const mesh::Tri& tr = sources[ue.s].triangles[ue.ti];
+        const std::uint32_t i0 = intern_ip_fast(ue.s, tr[0]);
+        const std::uint32_t i1 = intern_ip_fast(ue.s, ue.flip ? tr[2] : tr[1]);
+        const std::uint32_t i2 = intern_ip_fast(ue.s, ue.flip ? tr[1] : tr[2]);
+        if (i0 == i1 || i1 == i2 || i2 == i0) continue;
+        out.triangles.push_back(mesh::Tri{i0, i1, i2});
+        out.tri_src.push_back(static_cast<int>(ue.s));
+        out.tri_tag.push_back(ue.ti);
+        geom::PlaneD pl = src_planes[ue.s][ue.ti];
+        if (ue.flip) {
+            pl.a = arith::neg(pl.a);
+            pl.b = arith::neg(pl.b);
+            pl.c = arith::neg(pl.c);
+            pl.d = arith::neg(pl.d);
+        }
+        tri_normal.push_back(pl);
+    }
+    // 衝突シームの頂点のみ hp_grid に投入（非整数 HPointD が既存整数頂点と一致する稀なケースも
+    // 整数丸め＋ip_map 厳密確認で O(1) 捕捉 → 全 Untouched 頂点を hp_grid に入れる必要ゼロ!）
+    for (const auto& pv : plane_emits) {
+        for (const EmittedTri& et : pv) push_emitted(et);
+    }
+
+    if (opt.split_contacts && !out.triangles.empty()) {
+        std::vector<std::uint32_t> origin;
+        mesh::SplitOptions sopt;
+        sopt.radial_sort = opt.radial_sort;
+        mesh::RadialGeom rg;
+        rg.vertices = &out.vertices;
+        rg.normal = &tri_normal;
+        out.triangles =
+            mesh::split_contacts(out.triangles, out.vertices.size(), &origin, nullptr, nullptr,
+                                 nullptr, &pool, sopt, opt.radial_sort ? &rg : nullptr);
+        for (std::uint32_t o : origin) out.vertices.push_back(out.vertices[o]);
+    }
+
+    st.ms_assemble = lap(t_stage);
+    st.ms_total = std::chrono::duration_cast<std::chrono::duration<double, std::milli>>(
+                      Clock::now() - t_enter)
+                      .count();
+    if (stats != nullptr) *stats = st;
+    return out;
+}
+
+/// 2 項整数メッシュ向け 衝突局所化厳密ブール演算（`TriMesh × TriMesh → SoupMesh`）。
+inline SoupMesh localized_boolean_mesh(const mesh::TriMesh& A, const mesh::TriMesh& B, BoolOp op,
+                                       bool nsi_a = false, bool nsi_b = false,
+                                       const LocalizedOptions& opt = {},
+                                       LocalizedStats* stats = nullptr) {
+    const std::vector<mesh::TriMesh> srcs = {A, B};
+    const std::vector<std::uint8_t> nsi = {static_cast<std::uint8_t>(nsi_a ? 1u : 0u),
+                                           static_cast<std::uint8_t>(nsi_b ? 1u : 0u)};
+    Indicator ia, ib;
+    ia.nodes.push_back(Indicator::Node{Indicator::Kind::Source, 0u, 0u, 0u});
+    ib.nodes.push_back(Indicator::Node{Indicator::Kind::Source, 0u, 0u, 0u});
+    const Compose how = (op == BoolOp::Union)          ? Compose::Union
+                        : (op == BoolOp::Intersection) ? Compose::Intersection
+                                                       : Compose::Difference;
+    const Indicator ind = compose(ia, ib, 1u, how);
+    return localized_boolean_nary(srcs, nsi, ind, opt, stats);
+}
+
+}  // namespace krisite::csg
+
+#endif  // KRISITE_CSG_LOCALIZED_BOOLEAN_HPP

@@ -104,6 +104,29 @@ public:
     bool empty() const noexcept { return nodes_.empty(); }
 
     /// 閉整数 AABB `q` と重なる三角形が 1 つでも存在するか（反復・ヒープ確保 0）。
+    /// 任意の整数 AABB q と重なる全三角形添字 ti をコールバック fn(ti) へ列挙する。
+    template <class Fn>
+    void query_overlaps(const octree::Aabb& q, Fn&& fn) const noexcept {
+        if (nodes_.empty()) return;
+        const auto& aabbs = *aabbs_;
+        std::uint32_t stk[64];
+        int top = 0;
+        if (!aabb_overlaps_closed(nodes_[0].box, q)) return;
+        stk[top++] = 0;
+        while (top > 0) {
+            const Node& nd = nodes_[stk[--top]];
+            if (nd.left == kNone) {
+                for (std::uint32_t i = nd.begin; i < nd.end; ++i) {
+                    const std::uint32_t ti = order_[i];
+                    if (aabb_overlaps_closed(aabbs[ti], q)) fn(ti);
+                }
+            } else {
+                if (aabb_overlaps_closed(nodes_[nd.right].box, q)) stk[top++] = nd.right;
+                if (aabb_overlaps_closed(nodes_[nd.left].box, q)) stk[top++] = nd.left;
+            }
+        }
+    }
+
     bool any_overlap(const octree::Aabb& q) const noexcept {
         if (nodes_.empty()) return false;
         const auto& aabbs = *aabbs_;
