@@ -13,6 +13,7 @@
 #include "krisite/arith/intrinsics.hpp"
 #include "krisite/arith/ops.hpp"
 #include "krisite/config.hpp"
+#include "krisite/csg/localized_boolean.hpp"
 #include "krisite/csg/plane_table.hpp"
 #include "krisite/csg/polysoup.hpp"
 #include "krisite/csg/postprocess.hpp"
