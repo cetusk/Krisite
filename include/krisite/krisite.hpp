@@ -42,6 +42,8 @@
 #include "krisite/reconstruct/surface_reconstruct.hpp"
 #include "krisite/remesh/remesh_simplify.hpp"
 #include "krisite/repair/mesh_repair.hpp"
+#include "krisite/tda/homology.hpp"
+#include "krisite/tda/persistent_homology.hpp"
 
 namespace kri = krisite;
 
