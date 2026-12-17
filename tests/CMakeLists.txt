@@ -738,3 +738,6 @@ target_link_libraries(dump_boolean PRIVATE krisite krisite_test_util)
 if(KRISITE_ENABLE_CUDA)
     krisite_add_test(gpu_exact gpu/test_gpu_exact.cpp)
 endif()
+
+krisite_add_test(localized_oracle csg/test_localized_oracle.cpp)
+krisite_add_test(step3_hybrid csg/test_step3_hybrid.cpp)

@@ -138,6 +138,57 @@ struct GpuArrangeOutput {
     std::vector<std::uint32_t>* edges_vec = nullptr;
 };
 
+struct GpuBvhNode {
+    std::int32_t lo[3];
+    std::int32_t hi[3];
+    std::uint32_t left;  // 0xFFFFFFFFu == 葉
+    std::uint32_t right;
+    std::uint32_t begin;
+    std::uint32_t end;
+};
+
+struct GpuLocalizedScene {
+    std::uint32_t n_src = 0;
+    const std::uint32_t* src_vert_off = nullptr;   // [n_src + 1]
+    const std::uint32_t* src_tri_off = nullptr;    // [n_src + 1]
+    const std::uint32_t* src_node_off = nullptr;   // [n_src + 1]
+    const std::uint32_t* src_order_off = nullptr;  // [n_src + 1]
+    const std::uint8_t* nsi = nullptr;             // [n_src]
+
+    const geom::IPoint* verts = nullptr;
+    std::size_t n_verts = 0;
+    const mesh::Tri* tris = nullptr;
+    std::size_t n_tris = 0;
+    const geom::PlaneD* planes = nullptr;
+    const geom::detail::PlaneApprox* papprox = nullptr;
+    const std::uint8_t* degen = nullptr;
+    const GpuTriAabb* aabbs = nullptr;
+
+    const GpuBvhNode* bvh_nodes = nullptr;
+    std::size_t n_bvh_nodes = 0;
+    const std::uint32_t* bvh_order = nullptr;
+    std::size_t n_bvh_order = 0;
+};
+
+struct GpuColliderHit {
+    std::uint32_t src;
+    std::uint32_t tri;
+    std::uint8_t rel;  // 1 = Transversal, 2 = Coplanar
+    std::uint8_t _pad[3];
+};
+
+struct GpuIsoEdge {
+    std::uint32_t u;
+    std::uint32_t v;
+    std::uint32_t t1;
+    std::uint32_t t2;
+};
+
+struct GpuRayQuery {
+    geom::HPointD pt;
+    geom::PlaneD ref;
+};
+
 #if defined(KRISITE_ENABLE_CUDA) && KRISITE_ENABLE_CUDA
 
 /// CUDA GPU が利用可能か。
@@ -170,6 +221,23 @@ bool classify_regions(const GpuClassifyInput& in, std::int32_t* out_wf, std::int
 /// task_out[t].overflow != 0 のタスクは呼び出し側で CPU フォールバックを実行すること。
 bool arrange_clip_cut(const GpuArrangeInput& in, GpuArrangeOutput* out) noexcept;
 
+/// Step 3: ローカライズド・ブール用の多ソース幾何・平面・BVH を VRAM に一括常駐アップロードする。
+bool localized_upload_scene(const GpuLocalizedScene& scene) noexcept;
+
+/// Step 3: VRAM 常駐シーンに対し 2
+/// パス動的出力で厳密閉交差ペア（横断/共平面/自己交差）を全列挙する。
+bool localized_collide_uploaded(std::vector<std::uint32_t>* out_off,
+                                std::vector<GpuColliderHit>* out_hits) noexcept;
+
+/// Step 3: VRAM 常駐シーンのソース `src_idx` に対し定理 1（開辺孤立性: 2D Wedge +
+/// Plücker）を一括判定する。
+bool localized_edge_isolated_uploaded(std::uint32_t src_idx, const GpuIsoEdge* edges,
+                                      std::size_t n_edges, std::uint8_t* out_ok) noexcept;
+
+/// Step 3: VRAM 常駐シーンの全ソースに対しシーム代表点の厳密 SoS 巻き数分離を一括実行する。
+bool localized_classify_rays_uploaded(const GpuRayQuery* queries, std::size_t n_queries,
+                                      std::int32_t* out_wf, std::int32_t* out_wb) noexcept;
+
 #else
 
 inline bool available() noexcept {
@@ -199,6 +267,25 @@ inline bool classify_regions(const GpuClassifyInput&, std::int32_t*, std::int32_
 }
 
 inline bool arrange_clip_cut(const GpuArrangeInput&, GpuArrangeOutput*) noexcept {
+    return false;
+}
+
+inline bool localized_upload_scene(const GpuLocalizedScene&) noexcept {
+    return false;
+}
+
+inline bool localized_collide_uploaded(std::vector<std::uint32_t>*,
+                                       std::vector<GpuColliderHit>*) noexcept {
+    return false;
+}
+
+inline bool localized_edge_isolated_uploaded(std::uint32_t, const GpuIsoEdge*, std::size_t,
+                                             std::uint8_t*) noexcept {
+    return false;
+}
+
+inline bool localized_classify_rays_uploaded(const GpuRayQuery*, std::size_t, std::int32_t*,
+                                             std::int32_t*) noexcept {
     return false;
 }
 
