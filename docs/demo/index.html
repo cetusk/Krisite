@@ -1,0 +1,1110 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Krisite — Live WebAssembly 3D Exact Geometry Playground (Demo 1)</title>
+  <style>
+    :root {
+      --bg: #090b10;
+      --panel: #11141c;
+      --card: #171b26;
+      --border: #252b3b;
+      --fg: #e8ecf5;
+      --muted: #93a0b8;
+      --accent: #3b82f6;
+      --accent-glow: rgba(59, 130, 246, 0.25);
+      --ok: #22c55e;
+      --warn: #f59e0b;
+      --info: #38bdf8;
+    }
+    *, *::before, *::after { box-sizing: border-box; }
+    html, body {
+      margin: 0;
+      padding: 0;
+      height: 100%;
+      width: 100%;
+      overflow: hidden;
+      background: var(--bg);
+      color: var(--fg);
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, "Hiragino Sans", sans-serif;
+      font-size: 13px;
+    }
+    .mono { font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; font-variant-numeric: tabular-nums; }
+    .app {
+      display: grid;
+      grid-template-columns: 1fr 370px;
+      height: 100vh;
+      width: 100vw;
+    }
+    @media (max-width: 900px) {
+      .app { grid-template-columns: 1fr; grid-template-rows: 56vh 44vh; }
+    }
+    .viewport {
+      position: relative;
+      background: radial-gradient(circle at 35% 25%, #161d2e 0%, #090b10 75%);
+      overflow: hidden;
+    }
+    canvas#gl {
+      width: 100%;
+      height: 100%;
+      display: block;
+      cursor: grab;
+      touch-action: none;
+    }
+    canvas#gl:active { cursor: grabbing; }
+    .hud-top {
+      position: absolute;
+      top: 14px;
+      left: 14px;
+      right: 14px;
+      display: flex;
+      flex-wrap: wrap;
+      justify-content: space-between;
+      align-items: flex-start;
+      gap: 10px;
+      pointer-events: none;
+    }
+    .hud-brand {
+      background: rgba(17, 20, 28, 0.82);
+      backdrop-filter: blur(8px);
+      border: 1px solid var(--border);
+      border-radius: 10px;
+      padding: 9px 13px;
+      pointer-events: auto;
+    }
+    .hud-brand h1 {
+      margin: 0;
+      font-size: 14.5px;
+      font-weight: 700;
+      letter-spacing: 0.01em;
+      display: flex;
+      align-items: center;
+      gap: 8px;
+    }
+    .hud-brand .sub {
+      margin-top: 2px;
+      font-size: 11px;
+      color: var(--muted);
+    }
+    .hud-badges {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 6px;
+      pointer-events: auto;
+    }
+    .pill {
+      display: inline-flex;
+      align-items: center;
+      gap: 5px;
+      padding: 4px 9px;
+      border-radius: 999px;
+      font-size: 11px;
+      font-weight: 600;
+      background: rgba(17, 20, 28, 0.84);
+      border: 1px solid var(--border);
+      backdrop-filter: blur(6px);
+    }
+    .pill.ok { color: var(--ok); border-color: rgba(34, 197, 94, 0.45); }
+    .pill.info { color: var(--info); border-color: rgba(56, 189, 248, 0.45); }
+    .pill.warn { color: var(--warn); border-color: rgba(245, 158, 11, 0.45); }
+    .hud-bottom {
+      position: absolute;
+      bottom: 14px;
+      left: 14px;
+      right: 14px;
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      gap: 8px;
+      pointer-events: none;
+    }
+    .hint-box {
+      background: rgba(17, 20, 28, 0.80);
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      padding: 6px 11px;
+      font-size: 11.5px;
+      color: var(--muted);
+      pointer-events: auto;
+    }
+    .cam-btns {
+      display: flex;
+      gap: 6px;
+      pointer-events: auto;
+    }
+    .sidebar {
+      background: var(--panel);
+      border-left: 1px solid var(--border);
+      display: flex;
+      flex-direction: column;
+      height: 100%;
+      overflow: hidden;
+    }
+    .mode-tabs {
+      display: grid;
+      grid-template-columns: repeat(4, 1fr);
+      gap: 5px;
+      padding: 10px;
+      border-bottom: 1px solid var(--border);
+      background: #0d1017;
+    }
+    .tab {
+      appearance: none;
+      border: 1px solid var(--border);
+      background: var(--card);
+      color: var(--muted);
+      border-radius: 7px;
+      padding: 7px 4px;
+      font-size: 11.5px;
+      font-weight: 600;
+      cursor: pointer;
+      text-align: center;
+      transition: all 0.12s ease;
+    }
+    .tab:hover { color: var(--fg); border-color: #3a445d; }
+    .tab.active {
+      background: var(--accent);
+      color: #fff;
+      border-color: var(--accent);
+      box-shadow: 0 0 0 2px var(--accent-glow);
+    }
+    .panel-body {
+      flex: 1;
+      overflow-y: auto;
+      padding: 12px;
+      display: flex;
+      flex-direction: column;
+      gap: 11px;
+    }
+    .section {
+      background: var(--card);
+      border: 1px solid var(--border);
+      border-radius: 9px;
+      padding: 11px;
+      display: flex;
+      flex-direction: column;
+      gap: 8px;
+    }
+    .sec-title {
+      font-size: 11.5px;
+      font-weight: 700;
+      text-transform: uppercase;
+      letter-spacing: 0.05em;
+      color: var(--muted);
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+    }
+    .btn-row {
+      display: grid;
+      grid-template-columns: repeat(2, 1fr);
+      gap: 6px;
+    }
+    .btn-row.four { grid-template-columns: repeat(4, 1fr); }
+    .btn {
+      appearance: none;
+      border: 1px solid var(--border);
+      background: #10141e;
+      color: var(--fg);
+      border-radius: 6px;
+      padding: 6px 8px;
+      font-size: 11.5px;
+      font-weight: 500;
+      cursor: pointer;
+    }
+    .btn:hover { border-color: #4b587a; }
+    .btn.active {
+      background: rgba(59, 130, 246, 0.22);
+      border-color: var(--accent);
+      color: #dbeafe;
+      font-weight: 600;
+    }
+    .btn.primary {
+      background: var(--accent);
+      border-color: var(--accent);
+      color: #fff;
+      font-weight: 600;
+    }
+    .slider-row {
+      display: flex;
+      flex-direction: column;
+      gap: 3px;
+    }
+    .slider-head {
+      display: flex;
+      justify-content: space-between;
+      font-size: 11.5px;
+      color: var(--muted);
+    }
+    .slider-head span:last-child { color: var(--fg); }
+    input[type="range"] {
+      width: 100%;
+      accent-color: var(--accent);
+      cursor: pointer;
+    }
+    .stats-grid {
+      display: grid;
+      grid-template-columns: repeat(2, 1fr);
+      gap: 7px;
+    }
+    .stat-cell {
+      background: #10141e;
+      border: 1px solid var(--border);
+      border-radius: 6px;
+      padding: 7px 8px;
+    }
+    .stat-k { font-size: 10.5px; color: var(--muted); }
+    .stat-v { font-size: 13px; font-weight: 700; margin-top: 1px; }
+    .stat-v.ok { color: var(--ok); }
+    .stat-v.info { color: var(--info); }
+    .toggle-row {
+      display: flex;
+      gap: 12px;
+      flex-wrap: wrap;
+      font-size: 11.5px;
+      color: var(--muted);
+    }
+    .toggle-row label {
+      display: inline-flex;
+      align-items: center;
+      gap: 5px;
+      cursor: pointer;
+      color: var(--fg);
+    }
+    .loading-mask {
+      position: absolute;
+      inset: 0;
+      background: rgba(9, 11, 16, 0.9);
+      display: flex;
+      flex-direction: column;
+      align-items: center;
+      justify-content: center;
+      gap: 10px;
+      z-index: 20;
+    }
+    .loading-mask.hidden { display: none; }
+    .footer-note {
+      padding: 8px 12px;
+      border-top: 1px solid var(--border);
+      font-size: 11px;
+      color: var(--muted);
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      background: #0d1017;
+    }
+    .footer-note a { color: var(--info); text-decoration: none; }
+    .footer-note a:hover { text-decoration: underline; }
+    .hidden { display: none !important; }
+  </style>
+</head>
+<body>
+  <div class="app">
+    <main class="viewport">
+      <canvas id="gl"></canvas>
+
+      <div id="loading" class="loading-mask">
+        <div style="font-size:15px; font-weight:700;">Loading Krisite C++20 WebAssembly Kernel...</div>
+        <div class="mono" style="color:var(--muted); font-size:12px;">Zero-dependency exact fixed-width integer geometry (b=26)</div>
+      </div>
+
+      <div class="hud-top">
+        <div class="hud-brand">
+          <h1>Krisite <span class="pill info mono" style="padding:2px 7px;">Demo 1 · WASM</span></h1>
+          <div class="sub">Zero-Dep MIT C++20 Exact 3D Geometry · Phase 0–9 Live Playground</div>
+        </div>
+        <div id="hud-badges" class="hud-badges"></div>
+      </div>
+
+      <div class="hud-bottom">
+        <div id="hud-hint" class="hint-box">Drag: Orbit · Wheel: Zoom · Shift+Drag: Pan</div>
+        <div class="cam-btns">
+          <button class="btn" id="btn-spin">Auto-Spin: Off</button>
+          <button class="btn" id="btn-reset-cam">Reset View</button>
+        </div>
+      </div>
+    </main>
+
+    <aside class="sidebar">
+      <div class="mode-tabs">
+        <button class="tab active" data-mode="csg">1. Exact CSG</button>
+        <button class="tab" data-mode="hull">2. 3D Hull</button>
+        <button class="tab" data-mode="delaunay">3. Delaunay</button>
+        <button class="tab" data-mode="ddg">4. DDG / Heat</button>
+      </div>
+
+      <div class="panel-body">
+        <!-- MODE 1: CSG -->
+        <div id="ctrl-csg" class="mode-pane" style="display:flex; flex-direction:column; gap:10px;">
+          <div class="section">
+            <div class="sec-title"><span>Solid Pair Preset</span><span class="mono">b=26 Exact</span></div>
+            <div class="btn-row" id="csg-presets">
+              <button class="btn active" data-v="0">Box &amp; Sphere</button>
+              <button class="btn" data-v="1">Coplanar Cubes</button>
+              <button class="btn" data-v="2">Torus &amp; Sphere</button>
+              <button class="btn" data-v="3">Crossed Cylinders</button>
+            </div>
+            <div class="sec-title" style="margin-top:4px;"><span>Boolean Operation</span></div>
+            <div class="btn-row four" id="csg-ops">
+              <button class="btn" data-v="0">A ∪ B</button>
+              <button class="btn" data-v="1">A ∩ B</button>
+              <button class="btn active" data-v="2">A \ B</button>
+              <button class="btn" data-v="3">B \ A</button>
+            </div>
+          </div>
+
+          <div class="section">
+            <div class="sec-title"><span>Real-Time Transform (Solid B)</span></div>
+            <div class="slider-row">
+              <div class="slider-head"><span>Offset X</span><span class="mono" id="val-tx">0.45</span></div>
+              <input type="range" id="sl-tx" min="-1.2" max="1.2" step="0.05" value="0.45" />
+            </div>
+            <div class="slider-row">
+              <div class="slider-head"><span>Offset Y</span><span class="mono" id="val-ty">0.35</span></div>
+              <input type="range" id="sl-ty" min="-1.2" max="1.2" step="0.05" value="0.35" />
+            </div>
+            <div class="slider-row">
+              <div class="slider-head"><span>Offset Z</span><span class="mono" id="val-tz">0.30</span></div>
+              <input type="range" id="sl-tz" min="-1.2" max="1.2" step="0.05" value="0.30" />
+            </div>
+            <div class="slider-row">
+              <div class="slider-head"><span>Rotation (deg)</span><span class="mono" id="val-rot">18°</span></div>
+              <input type="range" id="sl-rot" min="0" max="180" step="3" value="18" />
+            </div>
+            <div class="slider-row">
+              <div class="slider-head"><span>Scale B</span><span class="mono" id="val-sc">1.00</span></div>
+              <input type="range" id="sl-sc" min="0.5" max="1.4" step="0.05" value="1.00" />
+            </div>
+            <button class="btn primary" id="btn-csg-to-ddg" style="margin-top:4px;">Inspect This Exact CSG Result in DDG / Heat →</button>
+          </div>
+        </div>
+
+        <!-- MODE 2: HULL -->
+        <div id="ctrl-hull" class="mode-pane hidden" style="display:flex; flex-direction:column; gap:10px;">
+          <div class="section">
+            <div class="sec-title"><span>3D Point Cloud Preset</span><span class="mono">Quickhull3D</span></div>
+            <div class="btn-row" id="hull-presets">
+              <button class="btn active" data-v="0">Random 3D Ball</button>
+              <button class="btn" data-v="1">Cubic Lattice (Coplanar)</button>
+              <button class="btn" data-v="2">Torus Cloud</button>
+              <button class="btn" data-v="3">Octa-Star Cloud</button>
+            </div>
+            <div class="slider-row" style="margin-top:4px;">
+              <div class="slider-head"><span>Input Points</span><span class="mono" id="val-hpts">400</span></div>
+              <input type="range" id="sl-hpts" min="24" max="2000" step="24" value="400" />
+            </div>
+            <div class="btn-row">
+              <button class="btn" id="btn-hseed">New Random Seed</button>
+              <button class="btn" id="btn-hwire">Toggle Hull Wire</button>
+            </div>
+          </div>
+        </div>
+
+        <!-- MODE 3: DELAUNAY -->
+        <div id="ctrl-delaunay" class="mode-pane hidden" style="display:flex; flex-direction:column; gap:10px;">
+          <div class="section">
+            <div class="sec-title"><span>Exact 3D Delaunay Preset</span><span class="mono">insphere_sos</span></div>
+            <div class="btn-row" id="del-presets">
+              <button class="btn active" data-v="0">Cospherical Cubic Grid</button>
+              <button class="btn" data-v="1">Random 3D Cloud</button>
+              <button class="btn" data-v="2">Spherical Shell</button>
+              <button class="btn" data-v="3">Double Shells</button>
+            </div>
+            <div class="slider-row" style="margin-top:4px;">
+              <div class="slider-head"><span>Density / Grid Side</span><span class="mono" id="val-dparam">5</span></div>
+              <input type="range" id="sl-dparam" min="2" max="7" step="1" value="5" />
+            </div>
+          </div>
+
+          <div class="section">
+            <div class="sec-title"><span>60 FPS Cross-Section Inspector</span></div>
+            <div class="slider-row">
+              <div class="slider-head"><span>Z Slice Cut</span><span class="mono" id="val-dslice">65%</span></div>
+              <input type="range" id="sl-dslice" min="0.05" max="1.0" step="0.01" value="0.65" />
+            </div>
+            <div class="slider-row">
+              <div class="slider-head"><span>Tetrahedron Shrink (Explode)</span><span class="mono" id="val-dshrink">0.88</span></div>
+              <input type="range" id="sl-dshrink" min="0.55" max="1.0" step="0.01" value="0.88" />
+            </div>
+            <button class="btn" id="btn-dseed">New Seed (Random Cloud)</button>
+          </div>
+        </div>
+
+        <!-- MODE 4: DDG -->
+        <div id="ctrl-ddg" class="mode-pane hidden" style="display:flex; flex-direction:column; gap:10px;">
+          <div class="section">
+            <div class="sec-title"><span>Surface Mesh</span><span class="mono">SimplicialLDLT</span></div>
+            <div class="btn-row" id="ddg-presets">
+              <button class="btn active" data-v="0">Torus (Genus 1)</button>
+              <button class="btn" data-v="1">Bumpy Sphere (Genus 0)</button>
+              <button class="btn" data-v="2">Wave Patch (Open)</button>
+              <button class="btn" data-v="3">Last Exact CSG Output</button>
+            </div>
+            <div class="sec-title" style="margin-top:4px;"><span>Differential Field</span></div>
+            <div class="btn-row" id="ddg-fields">
+              <button class="btn active" data-v="0">Heat Geodesics (Click!)</button>
+              <button class="btn" data-v="1">Gaussian Curvature K</button>
+              <button class="btn" data-v="2">Mean Curvature H</button>
+              <button class="btn" data-v="3">Harmonic Field</button>
+            </div>
+            <div class="slider-row" style="margin-top:4px;">
+              <div class="slider-head"><span>Geodesic Isoline Frequency</span><span class="mono" id="val-iso">18</span></div>
+              <input type="range" id="sl-iso" min="0" max="40" step="1" value="18" />
+            </div>
+            <div style="font-size:11.5px; color:var(--info); background:rgba(56,189,248,0.1); border:1px solid rgba(56,189,248,0.3); border-radius:6px; padding:7px 8px;">
+              <strong>Interactive Heat Method:</strong> Click anywhere on the mesh to place a geodesic source (<strong>Shift+Click</strong> for multi-source!). Solved in &lt; 2 ms via prefactored LDL^T.
+            </div>
+          </div>
+        </div>
+
+        <!-- COMMON RENDERING OPTIONS -->
+        <div class="section">
+          <div class="sec-title"><span>Display</span></div>
+          <div class="toggle-row">
+            <label><input type="checkbox" id="chk-wire" checked /> Wireframe</label>
+            <label><input type="checkbox" id="chk-pts" checked /> Points / Sources</label>
+            <label><input type="checkbox" id="chk-iso" checked /> Isolines</label>
+          </div>
+        </div>
+
+        <!-- LIVE EXACT TELEMETRY -->
+        <div class="section">
+          <div class="sec-title"><span>Live Kernel Telemetry</span><span class="mono ok">WASM Exact</span></div>
+          <div id="stats-grid" class="stats-grid"></div>
+        </div>
+      </div>
+
+      <div class="footer-note">
+        <span>MIT License · Zero External Dependencies</span>
+        <a href="https://github.com/cetusk/Krisite" target="_blank" rel="noopener">GitHub Repo ↗</a>
+      </div>
+    </aside>
+  </div>
+
+  <script src="./krisite_demo.js"></script>
+  <script>
+  (() => {
+    'use strict';
+
+    // =========================================================================
+    // Minimal Zero-Dependency 3D Math (Column-Major Mat4 + Ray Picking)
+    // =========================================================================
+    const m4 = {
+      perspective(fovY, aspect, near, far) {
+        const f = 1.0 / Math.tan(fovY * 0.5);
+        const nf = 1.0 / (near - far);
+        return new Float32Array([
+          f / aspect, 0, 0, 0,
+          0, f, 0, 0,
+          0, 0, (far + near) * nf, -1,
+          0, 0, 2 * far * near * nf, 0
+        ]);
+      },
+      lookAt(eye, target, up) {
+        let zx = eye[0] - target[0], zy = eye[1] - target[1], zz = eye[2] - target[2];
+        let zl = Math.hypot(zx, zy, zz) || 1; zx /= zl; zy /= zl; zz /= zl;
+        let xx = up[1]*zz - up[2]*zy, xy = up[2]*zx - up[0]*zz, xz = up[0]*zy - up[1]*zx;
+        let xl = Math.hypot(xx, xy, xz) || 1; xx /= xl; xy /= xl; xz /= xl;
+        let yx = zy*xz - zz*xy, yy = zz*xx - zx*xz, yz = zx*xy - zy*xx;
+        return new Float32Array([
+          xx, yx, zx, 0,
+          xy, yy, zy, 0,
+          xz, yz, zz, 0,
+          -(xx*eye[0] + xy*eye[1] + xz*eye[2]),
+          -(yx*eye[0] + yy*eye[1] + yz*eye[2]),
+          -(zx*eye[0] + zy*eye[1] + zz*eye[2]),
+          1
+        ]);
+      },
+      mul(a, b) {
+        const out = new Float32Array(16);
+        for (let c = 0; c < 4; c++) {
+          for (let r = 0; r < 4; r++) {
+            out[c*4 + r] = a[r]*b[c*4] + a[4+r]*b[c*4+1] + a[8+r]*b[c*4+2] + a[12+r]*b[c*4+3];
+          }
+        }
+        return out;
+      },
+      invert(m) {
+        const inv = new Float32Array(16);
+        inv[0] = m[5]*m[10]*m[15] - m[5]*m[11]*m[14] - m[9]*m[6]*m[15] + m[9]*m[7]*m[14] + m[13]*m[6]*m[11] - m[13]*m[7]*m[10];
+        inv[4] = -m[4]*m[10]*m[15] + m[4]*m[11]*m[14] + m[8]*m[6]*m[15] - m[8]*m[7]*m[14] - m[12]*m[6]*m[11] + m[12]*m[7]*m[10];
+        inv[8] = m[4]*m[9]*m[15] - m[4]*m[11]*m[13] - m[8]*m[5]*m[15] + m[8]*m[7]*m[13] + m[12]*m[5]*m[11] - m[12]*m[7]*m[9];
+        inv[12] = -m[4]*m[9]*m[14] + m[4]*m[10]*m[13] + m[8]*m[5]*m[14] - m[8]*m[6]*m[13] - m[12]*m[5]*m[10] + m[12]*m[6]*m[9];
+        inv[1] = -m[1]*m[10]*m[15] + m[1]*m[11]*m[14] + m[9]*m[2]*m[15] - m[9]*m[3]*m[14] - m[13]*m[2]*m[11] + m[13]*m[3]*m[10];
+        inv[5] = m[0]*m[10]*m[15] - m[0]*m[11]*m[14] - m[8]*m[2]*m[15] + m[8]*m[3]*m[14] + m[12]*m[2]*m[11] - m[12]*m[3]*m[10];
+        inv[9] = -m[0]*m[9]*m[15] + m[0]*m[11]*m[13] + m[8]*m[1]*m[15] - m[8]*m[3]*m[13] - m[12]*m[1]*m[11] + m[12]*m[3]*m[9];
+        inv[13] = m[0]*m[9]*m[14] - m[0]*m[10]*m[13] - m[8]*m[1]*m[14] + m[8]*m[2]*m[13] + m[12]*m[1]*m[10] - m[12]*m[2]*m[9];
+        inv[2] = m[1]*m[6]*m[15] - m[1]*m[7]*m[14] - m[5]*m[2]*m[15] + m[5]*m[3]*m[14] + m[13]*m[2]*m[7] - m[13]*m[3]*m[6];
+        inv[6] = -m[0]*m[6]*m[15] + m[0]*m[7]*m[14] + m[4]*m[2]*m[15] - m[4]*m[3]*m[14] - m[12]*m[2]*m[7] + m[12]*m[3]*m[6];
+        inv[10] = m[0]*m[5]*m[15] - m[0]*m[7]*m[13] - m[4]*m[1]*m[15] + m[4]*m[3]*m[13] + m[12]*m[1]*m[7] - m[12]*m[3]*m[5];
+        inv[14] = -m[0]*m[5]*m[14] + m[0]*m[6]*m[13] + m[4]*m[1]*m[14] - m[4]*m[2]*m[13] - m[12]*m[1]*m[6] + m[12]*m[2]*m[5];
+        inv[3] = -m[1]*m[6]*m[11] + m[1]*m[7]*m[10] + m[5]*m[2]*m[11] - m[5]*m[3]*m[10] - m[9]*m[2]*m[7] + m[9]*m[3]*m[6];
+        inv[7] = m[0]*m[6]*m[11] - m[0]*m[7]*m[10] - m[4]*m[2]*m[11] + m[4]*m[3]*m[10] + m[8]*m[2]*m[7] - m[8]*m[3]*m[6];
+        inv[11] = -m[0]*m[5]*m[11] + m[0]*m[7]*m[9] + m[4]*m[1]*m[11] - m[4]*m[3]*m[9] - m[8]*m[1]*m[7] + m[8]*m[3]*m[5];
+        inv[15] = m[0]*m[5]*m[10] - m[0]*m[6]*m[9] - m[4]*m[1]*m[10] + m[4]*m[2]*m[9] + m[8]*m[1]*m[6] - m[8]*m[2]*m[5];
+        let det = m[0]*inv[0] + m[1]*inv[4] + m[2]*inv[8] + m[3]*inv[12];
+        if (Math.abs(det) < 1e-12) return null;
+        det = 1.0 / det;
+        for (let i = 0; i < 16; i++) inv[i] *= det;
+        return inv;
+      },
+      unproject(ndcX, ndcY, ndcZ, invVP) {
+        const x = invVP[0]*ndcX + invVP[4]*ndcY + invVP[8]*ndcZ + invVP[12];
+        const y = invVP[1]*ndcX + invVP[5]*ndcY + invVP[9]*ndcZ + invVP[13];
+        const z = invVP[2]*ndcX + invVP[6]*ndcY + invVP[10]*ndcZ + invVP[14];
+        const w = invVP[3]*ndcX + invVP[7]*ndcY + invVP[11]*ndcZ + invVP[15];
+        return [x / w, y / w, z / w];
+      }
+    };
+
+    // =========================================================================
+    // WebGL2 Renderer (Mesh + Isolines + Wireframe + Points)
+    // =========================================================================
+    const canvas = document.getElementById('gl');
+    const gl = canvas.getContext('webgl2', { antialias: true, alpha: false });
+    if (!gl) {
+      document.getElementById('loading').innerHTML = '<div>WebGL2 is required to view this demo.</div>';
+      return;
+    }
+
+    function compileShader(type, src) {
+      const sh = gl.createShader(type);
+      gl.shaderSource(sh, src);
+      gl.compileShader(sh);
+      if (!gl.getShaderParameter(sh, gl.COMPILE_STATUS)) {
+        throw new Error(gl.getShaderInfoLog(sh));
+      }
+      return sh;
+    }
+    function makeProgram(vs, fs) {
+      const p = gl.createProgram();
+      gl.attachShader(p, compileShader(gl.VERTEX_SHADER, vs));
+      gl.attachShader(p, compileShader(gl.FRAGMENT_SHADER, fs));
+      gl.linkProgram(p);
+      if (!gl.getProgramParameter(p, gl.LINK_STATUS)) {
+        throw new Error(gl.getProgramInfoLog(p));
+      }
+      return p;
+    }
+
+    const meshProg = makeProgram(`#version 300 es
+      precision highp float;
+      layout(location=0) in vec3 aPos;
+      layout(location=1) in vec3 aNorm;
+      layout(location=2) in vec3 aCol;
+      layout(location=3) in float aScalar;
+      uniform mat4 uVP;
+      out vec3 vPos;
+      out vec3 vNorm;
+      out vec3 vCol;
+      out float vScalar;
+      void main() {
+        vPos = aPos;
+        vNorm = aNorm;
+        vCol = aCol;
+        vScalar = aScalar;
+        gl_Position = uVP * vec4(aPos, 1.0);
+      }
+    `, `#version 300 es
+      precision highp float;
+      in vec3 vPos;
+      in vec3 vNorm;
+      in vec3 vCol;
+      in float vScalar;
+      uniform vec3 uEye;
+      uniform float uIsoFreq;
+      uniform float uIsoMin;
+      uniform float uIsoSpan;
+      out vec4 fragColor;
+      void main() {
+        vec3 N = normalize(vNorm);
+        if (!gl_FrontFacing) N = -N;
+        vec3 V = normalize(uEye - vPos);
+        vec3 L1 = normalize(vec3(2.4, 3.2, 2.8));
+        vec3 L2 = normalize(vec3(-2.5, -1.2, -1.8));
+        float diff1 = max(dot(N, L1), 0.0);
+        float diff2 = max(dot(N, L2), 0.0) * 0.32;
+        vec3 H1 = normalize(L1 + V);
+        float spec = pow(max(dot(N, H1), 0.0), 42.0) * 0.28;
+        float rim = pow(1.0 - max(dot(N, V), 0.0), 3.0) * 0.16;
+        float hemi = 0.24 + 0.12 * N.y;
+
+        vec3 base = vCol;
+        if (uIsoFreq > 0.5 && uIsoSpan > 1e-6) {
+          float normS = (vScalar - uIsoMin) / uIsoSpan;
+          float phase = normS * uIsoFreq;
+          float f = abs(fract(phase - 0.5) - 0.5) / max(fwidth(phase), 1e-4);
+          float line = 1.0 - smoothstep(0.6, 1.6, f);
+          base = mix(base, vec3(0.06, 0.08, 0.12), line * 0.65);
+        }
+
+        vec3 col = base * (hemi + 0.72 * diff1 + diff2) + vec3(spec) + vec3(0.45, 0.68, 1.0) * rim;
+        fragColor = vec4(col, 1.0);
+      }
+    `);
+
+    const lineProg = makeProgram(`#version 300 es
+      precision highp float;
+      layout(location=0) in vec3 aPos;
+      uniform mat4 uVP;
+      void main() {
+        gl_Position = uVP * vec4(aPos, 1.0);
+        gl_Position.z -= 0.0005 * gl_Position.w;
+      }
+    `, `#version 300 es
+      precision highp float;
+      uniform vec4 uColor;
+      out vec4 fragColor;
+      void main() { fragColor = uColor; }
+    `);
+
+    const pointProg = makeProgram(`#version 300 es
+      precision highp float;
+      layout(location=0) in vec3 aPos;
+      uniform mat4 uVP;
+      uniform float uPointSize;
+      void main() {
+        gl_Position = uVP * vec4(aPos, 1.0);
+        gl_PointSize = uPointSize;
+      }
+    `, `#version 300 es
+      precision highp float;
+      uniform vec4 uColor;
+      out vec4 fragColor;
+      void main() {
+        vec2 c = gl_PointCoord - 0.5;
+        float r2 = dot(c, c);
+        if (r2 > 0.25) discard;
+        float edge = smoothstep(0.25, 0.14, r2);
+        vec3 col = mix(vec3(1.0), uColor.rgb, edge);
+        fragColor = vec4(col, uColor.a);
+      }
+    `);
+
+    const meshVao = gl.createVertexArray();
+    const vboPos = gl.createBuffer(), vboNorm = gl.createBuffer(),
+          vboCol = gl.createBuffer(), vboScalar = gl.createBuffer(),
+          eboIdx = gl.createBuffer();
+    gl.bindVertexArray(meshVao);
+    gl.bindBuffer(gl.ARRAY_BUFFER, vboPos); gl.enableVertexAttribArray(0); gl.vertexAttribPointer(0, 3, gl.FLOAT, false, 0, 0);
+    gl.bindBuffer(gl.ARRAY_BUFFER, vboNorm); gl.enableVertexAttribArray(1); gl.vertexAttribPointer(1, 3, gl.FLOAT, false, 0, 0);
+    gl.bindBuffer(gl.ARRAY_BUFFER, vboCol); gl.enableVertexAttribArray(2); gl.vertexAttribPointer(2, 3, gl.FLOAT, false, 0, 0);
+    gl.bindBuffer(gl.ARRAY_BUFFER, vboScalar); gl.enableVertexAttribArray(3); gl.vertexAttribPointer(3, 1, gl.FLOAT, false, 0, 0);
+    gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER, eboIdx);
+
+    const wireVao = gl.createVertexArray(), vboWire = gl.createBuffer();
+    gl.bindVertexArray(wireVao);
+    gl.bindBuffer(gl.ARRAY_BUFFER, vboWire); gl.enableVertexAttribArray(0); gl.vertexAttribPointer(0, 3, gl.FLOAT, false, 0, 0);
+
+    const ptVao = gl.createVertexArray(), vboPt = gl.createBuffer();
+    gl.bindVertexArray(ptVao);
+    gl.bindBuffer(gl.ARRAY_BUFFER, vboPt); gl.enableVertexAttribArray(0); gl.vertexAttribPointer(0, 3, gl.FLOAT, false, 0, 0);
+    gl.bindVertexArray(null);
+
+    // =========================================================================
+    // App State & Camera
+    // =========================================================================
+    let M = null;
+    let indexCount = 0, wireCount = 0, pointCount = 0;
+    let cpuVerts = null, cpuIndices = null;
+    let lastStats = {};
+    let currentMode = 'csg';
+
+    const state = {
+      csg: { preset: 0, op: 2, tx: 0.45, ty: 0.35, tz: 0.30, rot: 18, sc: 1.0 },
+      hull: { preset: 0, n: 400, seed: 42 },
+      del: { preset: 0, param: 5, seed: 42, slice: 0.65, shrink: 0.88 },
+      ddg: { preset: 0, field: 0, sources: [0], isoFreq: 18 }
+    };
+
+    const cam = {
+      yaw: 0.65, pitch: 0.42, dist: 3.45,
+      target: [0, 0, 0], spin: false,
+      lastVP: null
+    };
+
+    function getEye() {
+      const cp = Math.cos(cam.pitch), sp = Math.sin(cam.pitch);
+      return [
+        cam.target[0] + cam.dist * cp * Math.sin(cam.yaw),
+        cam.target[1] + cam.dist * sp,
+        cam.target[2] + cam.dist * cp * Math.cos(cam.yaw)
+      ];
+    }
+
+    function uploadBuffers() {
+      const vc = M._kri_demo_vert_count();
+      const ic = M._kri_demo_index_count();
+      const wc = M._kri_demo_wire_count();
+      const pc = M._kri_demo_point_count();
+      indexCount = ic;
+      wireCount = wc;
+      pointCount = pc;
+
+      const vPtr = M._kri_demo_vert_ptr() >> 2;
+      const nPtr = M._kri_demo_norm_ptr() >> 2;
+      const cPtr = M._kri_demo_color_ptr() >> 2;
+      const sPtr = M._kri_demo_scalar_ptr() >> 2;
+      const iPtr = M._kri_demo_index_ptr() >> 2;
+
+      const vArr = M.HEAPF32.subarray(vPtr, vPtr + vc * 3);
+      const nArr = M.HEAPF32.subarray(nPtr, nPtr + vc * 3);
+      const cArr = M.HEAPF32.subarray(cPtr, cPtr + vc * 3);
+      const sArr = M.HEAPF32.subarray(sPtr, sPtr + vc);
+      const iArr = M.HEAPU32.subarray(iPtr, iPtr + ic);
+
+      // Keep CPU copy for ray-triangle picking in DDG mode
+      cpuVerts = new Float32Array(vArr);
+      cpuIndices = new Uint32Array(iArr);
+
+      gl.bindBuffer(gl.ARRAY_BUFFER, vboPos); gl.bufferData(gl.ARRAY_BUFFER, vArr, gl.DYNAMIC_DRAW);
+      gl.bindBuffer(gl.ARRAY_BUFFER, vboNorm); gl.bufferData(gl.ARRAY_BUFFER, nArr, gl.DYNAMIC_DRAW);
+      gl.bindBuffer(gl.ARRAY_BUFFER, vboCol); gl.bufferData(gl.ARRAY_BUFFER, cArr, gl.DYNAMIC_DRAW);
+      gl.bindBuffer(gl.ARRAY_BUFFER, vboScalar); gl.bufferData(gl.ARRAY_BUFFER, sArr, gl.DYNAMIC_DRAW);
+      gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER, eboIdx); gl.bufferData(gl.ELEMENT_ARRAY_BUFFER, iArr, gl.DYNAMIC_DRAW);
+
+      if (wc > 0) {
+        const wPtr = M._kri_demo_wire_ptr() >> 2;
+        gl.bindBuffer(gl.ARRAY_BUFFER, vboWire);
+        gl.bufferData(gl.ARRAY_BUFFER, M.HEAPF32.subarray(wPtr, wPtr + wc * 3), gl.DYNAMIC_DRAW);
+      }
+      if (pc > 0) {
+        const pPtr = M._kri_demo_point_ptr() >> 2;
+        gl.bindBuffer(gl.ARRAY_BUFFER, vboPt);
+        gl.bufferData(gl.ARRAY_BUFFER, M.HEAPF32.subarray(pPtr, pPtr + pc * 3), gl.DYNAMIC_DRAW);
+      }
+
+      lastStats = JSON.parse(M.UTF8ToString(M._kri_demo_stats_json()));
+      renderStats();
+    }
+
+    function renderStats() {
+      const s = lastStats;
+      const badges = document.getElementById('hud-badges');
+      const grid = document.getElementById('stats-grid');
+      const hint = document.getElementById('hud-hint');
+
+      const cells = [];
+      let bHtml = '';
+      if (s.mode === 'csg') {
+        bHtml = `
+          <span class="pill ok mono">EX=1 (b=${s.coord_bits})</span>
+          <span class="pill ${s.manifold ? 'ok' : 'warn'} mono">MF=${s.manifold} (χ=${s.euler_chi})</span>
+          <span class="pill info mono">${s.compute_ms.toFixed(2)} ms</span>`;
+        cells.push(['Engine', s.engine, 'info']);
+        cells.push(['Compute Time', `${s.compute_ms.toFixed(2)} ms`, 'ok']);
+        cells.push(['Output Triangles', s.triangles.toLocaleString(), '']);
+        cells.push(['Output Vertices', s.vertices.toLocaleString(), '']);
+        cells.push(['Watertight Manifold', s.manifold ? 'MF=1 (0 boundary)' : `bnd=${s.boundary_edges}`, s.manifold ? 'ok' : '']);
+        cells.push(['Euler χ', `${s.euler_chi}`, 'info']);
+        hint.textContent = 'Drag: Orbit · Wheel: Zoom · Move Solid B sliders for live exact CSG';
+      } else if (s.mode === 'hull') {
+        bHtml = `
+          <span class="pill ok mono">EX=1 Quickhull3D</span>
+          <span class="pill ${s.manifold ? 'ok' : 'warn'} mono">MF=${s.manifold} (χ=${s.euler_chi})</span>
+          <span class="pill info mono">${s.compute_ms.toFixed(2)} ms</span>`;
+        cells.push(['Compute Time', `${s.compute_ms.toFixed(2)} ms`, 'ok']);
+        cells.push(['Input Points', s.input_points.toLocaleString(), '']);
+        cells.push(['Hull Vertices', s.hull_vertices.toLocaleString(), 'info']);
+        cells.push(['Hull Faces', s.hull_faces.toLocaleString(), 'info']);
+        cells.push(['Manifold Check', s.manifold ? 'MF=1 Closed' : 'Open', 'ok']);
+        cells.push(['Euler χ', `${s.euler_chi} (exact 2)`, 'ok']);
+        hint.textContent = 'Drag: Orbit · Try "Cubic Lattice" to verify 100% coplanar exact hull';
+      } else if (s.mode === 'delaunay') {
+        bHtml = `
+          <span class="pill ok mono">insphere_sos Verified=${s.verified}</span>
+          <span class="pill ok mono">vol_err=${Number(s.vol_err).toExponential(2)}</span>
+          <span class="pill info mono">${s.compute_ms.toFixed(2)} ms</span>`;
+        cells.push(['Delaunay Compute', `${s.compute_ms.toFixed(2)} ms`, 'ok']);
+        cells.push(['Tetrahedra (Shown)', `${s.tets.toLocaleString()} (${s.visible_tets})`, 'info']);
+        cells.push(['Input Points', s.points.toLocaleString(), '']);
+        cells.push(['Hull Faces', s.hull_faces.toLocaleString(), '']);
+        cells.push(['Volume Error', Number(s.vol_err).toExponential(2), 'ok']);
+        cells.push(['Star Cavity Repairs', `${s.repairs}`, '']);
+        hint.textContent = 'Drag Z Slice slider for 60 FPS interior cross-section of exact Delaunay tets';
+      } else if (s.mode === 'ddg') {
+        bHtml = `
+          <span class="pill ok mono">Gauss-Bonnet err=${Number(s.gb_err).toExponential(2)}</span>
+          <span class="pill info mono">Query ${s.query_ms.toFixed(2)} ms</span>
+          <span class="pill info mono">χ=${s.euler_chi}${s.closed ? ` g=${s.genus}` : ' open'}</span>`;
+        cells.push(['LDLT Precompute', `${s.precompute_ms.toFixed(2)} ms`, '']);
+        cells.push(['Field Query Time', `${s.query_ms.toFixed(2)} ms`, 'ok']);
+        cells.push(['Vertices / Faces', `${s.vertices} / ${s.triangles}`, '']);
+        cells.push(['Topology', s.closed ? `Closed (χ=${s.euler_chi}, g=${s.genus})` : `Open (${s.boundary_loops} loop)`, 'info']);
+        cells.push(['Gauss-Bonnet Err', Number(s.gb_err).toExponential(2), 'ok']);
+        cells.push(['Field Range', `[${Number(s.min_val).toFixed(2)}, ${Number(s.max_val).toFixed(2)}]`, '']);
+        hint.textContent = 'Click ANYWHERE on mesh to place Heat Geodesic source · Shift+Click: multi-source!';
+      }
+      badges.innerHTML = bHtml;
+      grid.innerHTML = cells.map(([k, v, cls]) =>
+        `<div class="stat-cell"><div class="stat-k">${k}</div><div class="stat-v mono ${cls}">${v}</div></div>`
+      ).join('');
+    }
+
+    function runCurrentMode() {
+      if (!M) return;
+      if (currentMode === 'csg') {
+        const c = state.csg;
+        M._kri_demo_run_csg(c.preset, c.op, c.tx, c.ty, c.tz, c.rot, c.sc);
+      } else if (currentMode === 'hull') {
+        const h = state.hull;
+        M._kri_demo_run_hull(h.preset, h.n, h.seed);
+      } else if (currentMode === 'delaunay') {
+        const d = state.del;
+        M._kri_demo_run_delaunay(d.preset, d.param, d.seed, d.slice, d.shrink);
+      } else if (currentMode === 'ddg') {
+        const g = state.ddg;
+        if (g.field === 0 && g.sources.length > 1) {
+          M._kri_demo_ddg_init(g.preset, 0, g.sources[0]);
+          const ptr = M._malloc(g.sources.length * 4);
+          M.HEAP32.set(g.sources, ptr >> 2);
+          M._kri_demo_ddg_query_multi_heat(ptr, g.sources.length);
+          M._free(ptr);
+        } else {
+          M._kri_demo_ddg_init(g.preset, g.field, g.sources[0] || 0);
+        }
+      }
+      uploadBuffers();
+    }
+
+    // =========================================================================
+    // Ray-Triangle Picking for Interactive Click-to-Compute Heat Geodesics
+    // =========================================================================
+    function pickVertex(clientX, clientY) {
+      if (!cpuVerts || !cpuIndices || !cam.lastVP) return -1;
+      const rect = canvas.getBoundingClientRect();
+      const ndcX = ((clientX - rect.left) / rect.width) * 2.0 - 1.0;
+      const ndcY = 1.0 - ((clientY - rect.top) / rect.height) * 2.0;
+      const invVP = m4.invert(cam.lastVP);
+      if (!invVP) return -1;
+      const pNear = m4.unproject(ndcX, ndcY, -1.0, invVP);
+      const pFar = m4.unproject(ndcX, ndcY, 1.0, invVP);
+      let dx = pFar[0] - pNear[0], dy = pFar[1] - pNear[1], dz = pFar[2] - pNear[2];
+      const dl = Math.hypot(dx, dy, dz) || 1;
+      dx /= dl; dy /= dl; dz /= dl;
+
+      let bestT = 1e30, bestV = -1;
+      for (let i = 0; i < cpuIndices.length; i += 3) {
+        const i0 = cpuIndices[i], i1 = cpuIndices[i+1], i2 = cpuIndices[i+2];
+        const ax = cpuVerts[i0*3], ay = cpuVerts[i0*3+1], az = cpuVerts[i0*3+2];
+        const e1x = cpuVerts[i1*3] - ax, e1y = cpuVerts[i1*3+1] - ay, e1z = cpuVerts[i1*3+2] - az;
+        const e2x = cpuVerts[i2*3] - ax, e2y = cpuVerts[i2*3+1] - ay, e2z = cpuVerts[i2*3+2] - az;
+        const px = dy*e2z - dz*e2y, py = dz*e2x - dx*e2z, pz = dx*e2y - dy*e2x;
+        const det = e1x*px + e1y*py + e1z*pz;
+        if (Math.abs(det) < 1e-8) continue;
+        const invD = 1.0 / det;
+        const tx = pNear[0] - ax, ty = pNear[1] - ay, tz = pNear[2] - az;
+        const u = (tx*px + ty*py + tz*pz) * invD;
+        if (u < 0 || u > 1) continue;
+        const qx = ty*e1z - tz*e1y, qy = tz*e1x - tx*e1z, qz = tx*e1y - ty*e1x;
+        const v = (dx*qx + dy*qy + dz*qz) * invD;
+        if (v < 0 || u + v > 1) continue;
+        const t = (e2x*qx + e2y*qy + e2z*qz) * invD;
+        if (t > 0 && t < bestT) {
+          bestT = t;
+          const w = 1.0 - u - v;
+          bestV = (w >= u && w >= v) ? i0 : (u >= v ? i1 : i2);
+        }
+      }
+      return bestV;
+    }
+
+    // =========================================================================
+    // Camera Pointer Interaction
+    // =========================================================================
+    let dragging = false, moved = false, lastX = 0, lastY = 0, panMode = false;
+    canvas.addEventListener('pointerdown', e => {
+      dragging = true;
+      moved = false;
+      panMode = e.button === 2 || e.shiftKey;
+      lastX = e.clientX;
+      lastY = e.clientY;
+      canvas.setPointerCapture(e.pointerId);
+    });
+    canvas.addEventListener('pointermove', e => {
+      if (!dragging) return;
+      const dx = e.clientX - lastX, dy = e.clientY - lastY;
+      if (Math.hypot(dx, dy) > 3) moved = true;
+      lastX = e.clientX; lastY = e.clientY;
+      if (panMode) {
+        const s = cam.dist * 0.0018;
+        const cy = Math.cos(cam.yaw), sy = Math.sin(cam.yaw);
+        cam.target[0] -= dx * s * cy;
+        cam.target[2] += dx * s * sy;
+        cam.target[1] += dy * s;
+      } else {
+        cam.yaw -= dx * 0.008;
+        cam.pitch = Math.max(-1.48, Math.min(1.48, cam.pitch + dy * 0.008));
+      }
+    });
+    canvas.addEventListener('pointerup', e => {
+      if (dragging && !moved && currentMode === 'ddg' && (state.ddg.field === 0 || state.ddg.field === 3)) {
+        const vid = pickVertex(e.clientX, e.clientY);
+        if (vid >= 0) {
+          if (e.shiftKey && state.ddg.field === 0) {
+            if (!state.ddg.sources.includes(vid)) state.ddg.sources.push(vid);
+          } else {
+            state.ddg.sources = [vid];
+          }
+          runCurrentMode();
+        }
+      }
+      dragging = false;
+    });
+    canvas.addEventListener('contextmenu', e => e.preventDefault());
+    canvas.addEventListener('wheel', e => {
+      e.preventDefault();
+      cam.dist = Math.max(1.2, Math.min(10.0, cam.dist * (1 + e.deltaY * 0.001)));
+    }, { passive: false });
+
+    // =========================================================================
+    // UI Wiring
+    // =========================================================================
+    function bindButtonGroup(containerId, onSelect) {
+      const el = document.getElementById(containerId);
+      el.querySelectorAll('button').forEach(btn => {
+        btn.addEventListener('click', () => {
+          el.querySelectorAll('button').forEach(b => b.classList.remove('active'));
+          btn.classList.add('active');
+          onSelect(Number(btn.dataset.v));
+        });
+      });
+    }
+
+    document.querySelectorAll('.tab').forEach(tab => {
+      tab.addEventListener('click', () => {
+        currentMode = tab.dataset.mode;
+        document.querySelectorAll('.tab').forEach(t => t.classList.toggle('active', t === tab));
+        document.querySelectorAll('.mode-pane').forEach(p => p.classList.toggle('hidden', p.id !== 'ctrl-' + currentMode));
+        runCurrentMode();
+      });
+    });
+
+    bindButtonGroup('csg-presets', v => { state.csg.preset = v; runCurrentMode(); });
+    bindButtonGroup('csg-ops', v => { state.csg.op = v; runCurrentMode(); });
+    const bindSl = (id, lbl, fmt, fn) => {
+      const el = document.getElementById(id);
+      el.addEventListener('input', () => {
+        const val = Number(el.value);
+        document.getElementById(lbl).textContent = fmt(val);
+        fn(val);
+      });
+    };
+    bindSl('sl-tx', 'val-tx', v => v.toFixed(2), v => { state.csg.tx = v; runCurrentMode(); });
+    bindSl('sl-ty', 'val-ty', v => v.toFixed(2), v => { state.csg.ty = v; runCurrentMode(); });
+    bindSl('sl-tz', 'val-tz', v => v.toFixed(2), v => { state.csg.tz = v; runCurrentMode(); });
+    bindSl('sl-rot', 'val-rot', v => `${v}°`, v => { state.csg.rot = v; runCurrentMode(); });
+    bindSl('sl-sc', 'val-sc', v => v.toFixed(2), v => { state.csg.sc = v; runCurrentMode(); });
+
+    document.getElementById('btn-csg-to-ddg').addEventListener('click', () => {
+      currentMode = 'ddg';
+      state.ddg.preset = 3;
+      state.ddg.field = 0;
+      state.ddg.sources = [0];
+      document.querySelectorAll('.tab').forEach(t => t.classList.toggle('active', t.dataset.mode === 'ddg'));
+      document.querySelectorAll('.mode-pane').forEach(p => p.classList.toggle('hidden', p.id !== 'ctrl-ddg'));
+      document.querySelectorAll('#ddg-presets button').forEach(b => b.classList.toggle('active', Number(b.dataset.v) === 3));
+      document.querySelectorAll('#ddg-fields button').forEach(b => b.classList.toggle('active', Number(b.dataset.v) === 0));
+      runCurrentMode();
+    });
+
+    bindButtonGroup('hull-presets', v => { state.hull.preset = v; runCurrentMode(); });
+    bindSl('sl-hpts', 'val-hpts', v => `${v}`, v => { state.hull.n = v; runCurrentMode(); });
+    document.getElementById('btn-hseed').addEventListener('click', () => { state.hull.seed++; runCurrentMode(); });
+    document.getElementById('btn-hwire').addEventListener('click', () => {
+      const c = document.getElementById('chk-wire'); c.checked = !c.checked;
+    });
+
+    bindButtonGroup('del-presets', v => { state.del.preset = v; runCurrentMode(); });
+    bindSl('sl-dparam', 'val-dparam', v => `${v}`, v => { state.del.param = v; runCurrentMode(); });
+    bindSl('sl-dslice', 'val-dslice', v => `${Math.round(v*100)}%`, v => { state.del.slice = v; runCurrentMode(); });
+    bindSl('sl-dshrink', 'val-dshrink', v => v.toFixed(2), v => { state.del.shrink = v; runCurrentMode(); });
+    document.getElementById('btn-dseed').addEventListener('click', () => { state.del.seed++; runCurrentMode(); });
+
+    bindButtonGroup('ddg-presets', v => { state.ddg.preset = v; state.ddg.sources = [0]; runCurrentMode(); });
+    bindButtonGroup('ddg-fields', v => { state.ddg.field = v; runCurrentMode(); });
+    bindSl('sl-iso', 'val-iso', v => `${v}`, v => { state.ddg.isoFreq = v; });
+
+    document.getElementById('btn-spin').addEventListener('click', e => {
+      cam.spin = !cam.spin;
+      e.target.textContent = `Auto-Spin: ${cam.spin ? 'On' : 'Off'}`;
+    });
+    document.getElementById('btn-reset-cam').addEventListener('click', () => {
+      cam.yaw = 0.65; cam.pitch = 0.42; cam.dist = 3.45; cam.target = [0, 0, 0];
+    });
+
+    // =========================================================================
+    // Render Loop
+    // =========================================================================
+    function render() {
+      const dpr = Math.min(window.devicePixelRatio || 1, 2);
+      const w = Math.floor(canvas.clientWidth * dpr);
+      const h = Math.floor(canvas.clientHeight * dpr);
+      if (canvas.width !== w || canvas.height !== h) {
+        canvas.width = w; canvas.height = h;
+      }
+      if (cam.spin && !dragging) cam.yaw += 0.0055;
+
+      gl.viewport(0, 0, w, h);
+      gl.clearColor(0.035, 0.043, 0.063, 1.0);
+      gl.clear(gl.COLOR_BUFFER_BIT | gl.DEPTH_BUFFER_BIT);
+      gl.enable(gl.DEPTH_TEST);
+
+      const eye = getEye();
+      const proj = m4.perspective(42 * Math.PI / 180, Math.max(w, 1) / Math.max(h, 1), 0.05, 60.0);
+      const view = m4.lookAt(eye, cam.target, [0, 1, 0]);
+      const vp = m4.mul(proj, view);
+      cam.lastVP = vp;
+
+      if (indexCount > 0) {
+        gl.useProgram(meshProg);
+        gl.uniformMatrix4fv(gl.getUniformLocation(meshProg, 'uVP'), false, vp);
+        gl.uniform3fv(gl.getUniformLocation(meshProg, 'uEye'), eye);
+        const showIso = currentMode === 'ddg' && (state.ddg.field === 0 || state.ddg.field === 3) && document.getElementById('chk-iso').checked;
+        gl.uniform1f(gl.getUniformLocation(meshProg, 'uIsoFreq'), showIso ? state.ddg.isoFreq : 0.0);
+        gl.uniform1f(gl.getUniformLocation(meshProg, 'uIsoMin'), Number(lastStats.min_val || 0));
+        gl.uniform1f(gl.getUniformLocation(meshProg, 'uIsoSpan'), Math.max(Number((lastStats.max_val || 1) - (lastStats.min_val || 0)), 1e-6));
+        gl.bindVertexArray(meshVao);
+        gl.drawElements(gl.TRIANGLES, indexCount, gl.UNSIGNED_INT, 0);
+      }
+
+      if (wireCount > 0 && document.getElementById('chk-wire').checked) {
+        gl.useProgram(lineProg);
+        gl.uniformMatrix4fv(gl.getUniformLocation(lineProg, 'uVP'), false, vp);
+        gl.uniform4f(gl.getUniformLocation(lineProg, 'uColor'), 0.08, 0.11, 0.17, 0.72);
+        gl.enable(gl.BLEND);
+        gl.blendFunc(gl.SRC_ALPHA, gl.ONE_MINUS_SRC_ALPHA);
+        gl.bindVertexArray(wireVao);
+        gl.drawArrays(gl.LINES, 0, wireCount);
+        gl.disable(gl.BLEND);
+      }
+
+      if (pointCount > 0 && document.getElementById('chk-pts').checked) {
+        gl.useProgram(pointProg);
+        gl.uniformMatrix4fv(gl.getUniformLocation(pointProg, 'uVP'), false, vp);
+        const isDdg = currentMode === 'ddg';
+        gl.uniform1f(gl.getUniformLocation(pointProg, 'uPointSize'), (isDdg ? 13.0 : 5.5) * dpr);
+        gl.uniform4f(gl.getUniformLocation(pointProg, 'uColor'), isDdg ? 1.0 : 0.96, isDdg ? 0.25 : 0.78, isDdg ? 0.35 : 0.25, 1.0);
+        gl.bindVertexArray(ptVao);
+        gl.drawArrays(gl.POINTS, 0, pointCount);
+      }
+
+      gl.bindVertexArray(null);
+      requestAnimationFrame(render);
+    }
+
+    // Boot WASM
+    createKrisiteDemo().then(mod => {
+      M = mod;
+      document.getElementById('loading').classList.add('hidden');
+      runCurrentMode();
+      requestAnimationFrame(render);
+    }).catch(err => {
+      document.getElementById('loading').innerHTML = `<div style="color:#f87171;">Failed to initialize WASM: ${err}</div>`;
+    });
+  })();
+  </script>
+</body>
+</html>
