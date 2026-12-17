@@ -1433,6 +1433,366 @@ KRISITE_HD inline HPointD edge_interior_point(const PlaneD& p1, const PlaneD& p2
     return edge_interior_point_ex(p1, p2, p3, p4, v, w).p;
 }
 
+// ---- Phase 9A: 厳密 incircle / insphere / SoS 述語 --------------------------
+
+namespace detail {
+
+KRISITE_HD inline double pred_fabs(double x) noexcept {
+#ifdef __CUDA_ARCH__
+    return fabs(x);
+#else
+    return std::fabs(x);
+#endif
+}
+
+KRISITE_HD inline bool pred_isfinite(double x) noexcept {
+#ifdef __CUDA_ARCH__
+    return isfinite(x);
+#else
+    return std::isfinite(x);
+#endif
+}
+
+}  // namespace detail
+
+/// 2D 厳密 `incircle(a, b, c, d)` の被符号値。
+///
+///   det | ax-dx  ay-dy  (ax-dx)^2 + (ay-dy)^2 |
+///       | bx-dx  by-dy  (bx-dx)^2 + (by-dy)^2 |
+///       | cx-dx  cy-dy  (cx-dx)^2 + (cy-dy)^2 |
+///
+/// `orient2d(a, b, c) > 0`（反時計回り）のとき:
+///   > 0 ⇔ d は外接円の厳密内部
+///   = 0 ⇔ 共円
+///   < 0 ⇔ 外接円の厳密外部
+///
+/// ビット幅: 4b + 5 → widths.hpp bits::kIncircle（b=21, 26 とも 2 リム）
+KRISITE_HD inline arith::fixed_int<limbs::kIncircle> incircle_value(
+    std::int32_t ax, std::int32_t ay, std::int32_t bx, std::int32_t by, std::int32_t cx,
+    std::int32_t cy, std::int32_t dx, std::int32_t dy) noexcept {
+    using namespace arith;
+    constexpr std::size_t LD = limbs::kDiff;
+    constexpr std::size_t L2 = 2 * LD;
+    constexpr std::size_t LO = limbs::kOrient2d;
+    constexpr std::size_t LL = limbs::kLift2d;
+    constexpr std::size_t LP = LL + LO;
+    constexpr std::size_t LS = (LP > limbs::kIncircle ? LP : limbs::kIncircle) + 1;
+
+    const auto ux = coord_diff(ax, dx);
+    const auto uy = coord_diff(ay, dy);
+    const auto vx = coord_diff(bx, dx);
+    const auto vy = coord_diff(by, dy);
+    const auto wx = coord_diff(cx, dx);
+    const auto wy = coord_diff(cy, dy);
+
+    const auto la = resize<LL>(add(widen<L2 + 1>(mul(ux, ux)), widen<L2 + 1>(mul(uy, uy))));
+    const auto lb = resize<LL>(add(widen<L2 + 1>(mul(vx, vx)), widen<L2 + 1>(mul(vy, vy))));
+    const auto lc = resize<LL>(add(widen<L2 + 1>(mul(wx, wx)), widen<L2 + 1>(mul(wy, wy))));
+
+    const auto m_bc = resize<LO>(sub(widen<L2 + 1>(mul(vx, wy)), widen<L2 + 1>(mul(vy, wx))));
+    const auto m_ac = resize<LO>(sub(widen<L2 + 1>(mul(ux, wy)), widen<L2 + 1>(mul(uy, wx))));
+    const auto m_ab = resize<LO>(sub(widen<L2 + 1>(mul(ux, vy)), widen<L2 + 1>(mul(uy, vx))));
+
+    const auto t0 = widen<LS>(mul(la, m_bc));
+    const auto t1 = widen<LS>(mul(lb, m_ac));
+    const auto t2 = widen<LS>(mul(lc, m_ab));
+    return resize<limbs::kIncircle>(add(sub(t0, t1), t2));
+}
+
+/// 2D 厳密 `incircle`（FP64 厳密誤差上界フィルタ前置 → 固定幅整数フォールバック）。
+KRISITE_HD inline int incircle(std::int32_t ax, std::int32_t ay, std::int32_t bx, std::int32_t by,
+                               std::int32_t cx, std::int32_t cy, std::int32_t dx,
+                               std::int32_t dy) noexcept {
+    if constexpr (kCoordBits <= 26) {
+        const std::int64_t adx = static_cast<std::int64_t>(ax) - dx;
+        const std::int64_t ady = static_cast<std::int64_t>(ay) - dy;
+        const std::int64_t bdx = static_cast<std::int64_t>(bx) - dx;
+        const std::int64_t bdy = static_cast<std::int64_t>(by) - dy;
+        const std::int64_t cdx = static_cast<std::int64_t>(cx) - dx;
+        const std::int64_t cdy = static_cast<std::int64_t>(cy) - dy;
+
+        // b <= 26 では l_k < 2^53・m_ij < 2^53 のため int64 かつ double 変換が誤差 0 で厳密
+        const std::int64_t la = adx * adx + ady * ady;
+        const std::int64_t lb = bdx * bdx + bdy * bdy;
+        const std::int64_t lc = cdx * cdx + cdy * cdy;
+
+        const std::int64_t m_bc = bdx * cdy - bdy * cdx;
+        const std::int64_t m_ac = adx * cdy - ady * cdx;
+        const std::int64_t m_ab = adx * bdy - ady * bdx;
+
+#if !defined(KRISITE_COUNT_PREDICATES) || defined(__CUDA_ARCH__)
+        {
+            const double t0 = static_cast<double>(la) * static_cast<double>(m_bc);
+            const double t1 = -static_cast<double>(lb) * static_cast<double>(m_ac);
+            const double t2 = static_cast<double>(lc) * static_cast<double>(m_ab);
+            const double sum = (t0 + t1) + t2;
+            const double mag =
+                (detail::pred_fabs(t0) + detail::pred_fabs(t1)) + detail::pred_fabs(t2);
+            constexpr double kIncEps = 32.0 * 1.1102230246251565e-16;
+            if (detail::pred_isfinite(mag) && detail::pred_fabs(sum) > kIncEps * mag) {
+                return (sum > 0.0) ? 1 : -1;
+            }
+        }
+#endif
+        const auto p0 = arith::mul(arith::from_i64<1>(la), arith::from_i64<1>(m_bc));
+        const auto p1 = arith::mul(arith::from_i64<1>(lb), arith::from_i64<1>(m_ac));
+        const auto p2 = arith::mul(arith::from_i64<1>(lc), arith::from_i64<1>(m_ab));
+        return arith::sign(arith::add(arith::sub_widen(p0, p1), arith::widen<3>(p2)));
+    }
+    return arith::sign(incircle_value(ax, ay, bx, by, cx, cy, dx, dy));
+}
+
+/// 軸 `along` に沿って投影した 2D 平面での厳密 `incircle(a, b, c, d)`。
+KRISITE_HD inline int incircle(const IPoint& a, const IPoint& b, const IPoint& c, const IPoint& d,
+                               Axis along) noexcept {
+    switch (along) {
+        case Axis::X:
+            return incircle(a.y, a.z, b.y, b.z, c.y, c.z, d.y, d.z);
+        case Axis::Y:
+            return incircle(a.z, a.x, b.z, b.x, c.z, c.x, d.z, d.x);
+        case Axis::Z:
+            return incircle(a.x, a.y, b.x, b.y, c.x, c.y, d.x, d.y);
+    }
+    return 0;
+}
+
+/// 2D 厳密記号摂動（Simulation of Simplicity, 放物面持ち上げ摂動 l_k -> l_k + eps^(2^i_k)）。
+/// 4 点の添字が互いに異なり `orient2d(a, b, c) != 0` なら必ず非零（±1）かつ置換反対称。
+KRISITE_HD inline int incircle_sos(std::int32_t ax, std::int32_t ay, std::int32_t bx,
+                                   std::int32_t by, std::int32_t cx, std::int32_t cy,
+                                   std::int32_t dx, std::int32_t dy, std::uint32_t ia,
+                                   std::uint32_t ib, std::uint32_t ic, std::uint32_t id) noexcept {
+    const int raw = incircle(ax, ay, bx, by, cx, cy, dx, dy);
+    if (raw != 0) return raw;
+
+    std::int32_t px[4] = {ax, bx, cx, dx};
+    std::int32_t py[4] = {ay, by, cy, dy};
+    std::uint32_t pid[4] = {ia, ib, ic, id};
+    int sgn = 1;
+    for (int i = 1; i < 4; ++i) {
+        for (int j = i; j > 0 && pid[j - 1] > pid[j]; --j) {
+            const std::int32_t tx = px[j - 1];
+            px[j - 1] = px[j];
+            px[j] = tx;
+            const std::int32_t ty = py[j - 1];
+            py[j - 1] = py[j];
+            py[j] = ty;
+            const std::uint32_t ti = pid[j - 1];
+            pid[j - 1] = pid[j];
+            pid[j] = ti;
+            sgn = -sgn;
+        }
+    }
+    // 4x4 行列式（列 2 が l_r、行 r の余因子符号 (-1)^(r+2)）の最小次数項を順に評価
+    const int o0 = orient2d(px[1], py[1], px[2], py[2], px[3], py[3]);
+    if (o0 != 0) return sgn * o0;
+    const int o1 = orient2d(px[0], py[0], px[2], py[2], px[3], py[3]);
+    if (o1 != 0) return -sgn * o1;
+    const int o2 = orient2d(px[0], py[0], px[1], py[1], px[3], py[3]);
+    if (o2 != 0) return sgn * o2;
+    const int o3 = orient2d(px[0], py[0], px[1], py[1], px[2], py[2]);
+    return -sgn * o3;
+}
+
+/// 3D 厳密 `insphere(a, b, c, d, e)` の被符号値（Shewchuk 6 小行列式 Laplace 展開）。
+///
+///   det | ax-ex  ay-ey  az-ez  ||a-e||^2 |
+///       | bx-ex  by-ey  bz-ez  ||b-e||^2 |
+///       | cx-ex  cy-ey  cz-ez  ||c-e||^2 |
+///       | dx-ex  dy-ey  dz-ez  ||d-e||^2 |
+///
+/// `orient3d(a, b, c, d) > 0` のとき:
+///   > 0 ⇔ e は外接球の厳密内部
+///   = 0 ⇔ 共球
+///   < 0 ⇔ 外接球の厳密外部
+///
+/// ビット幅: 5b + 8 → widths.hpp bits::kInsphere（b=21 で 2 リム、b=26 で 3 リム）
+KRISITE_HD inline arith::fixed_int<limbs::kInsphere> insphere_value(
+    const IPoint& a, const IPoint& b, const IPoint& c, const IPoint& d, const IPoint& e) noexcept {
+    using namespace arith;
+    constexpr std::size_t LD = limbs::kDiff;
+    constexpr std::size_t L2 = 2 * LD;
+    constexpr std::size_t LO2 = limbs::kOrient2d;
+    constexpr std::size_t LO3 = limbs::kOrient3d;
+    constexpr std::size_t LL = limbs::kLift3d;
+    constexpr std::size_t L3M = LD + LO2;
+    constexpr std::size_t L3S = (L3M > LO3 ? L3M : LO3) + 1;
+    constexpr std::size_t L4M = LL + LO3;
+    constexpr std::size_t L4S = (L4M > limbs::kInsphere ? L4M : limbs::kInsphere) + 1;
+
+    const auto ax = coord_diff(a.x, e.x), ay = coord_diff(a.y, e.y), az = coord_diff(a.z, e.z);
+    const auto bx = coord_diff(b.x, e.x), by = coord_diff(b.y, e.y), bz = coord_diff(b.z, e.z);
+    const auto cx = coord_diff(c.x, e.x), cy = coord_diff(c.y, e.y), cz = coord_diff(c.z, e.z);
+    const auto dx = coord_diff(d.x, e.x), dy = coord_diff(d.y, e.y), dz = coord_diff(d.z, e.z);
+
+    auto lift3 = [](const fixed_int<LD>& x, const fixed_int<LD>& y,
+                    const fixed_int<LD>& z) noexcept {
+        const auto s =
+            add(add(widen<L2 + 1>(mul(x, x)), widen<L2 + 1>(mul(y, y))), widen<L2 + 1>(mul(z, z)));
+        return resize<LL>(s);
+    };
+    const auto la = lift3(ax, ay, az);
+    const auto lb = lift3(bx, by, bz);
+    const auto lc = lift3(cx, cy, cz);
+    const auto ld = lift3(dx, dy, dz);
+
+    auto minor_xy = [](const fixed_int<LD>& x1, const fixed_int<LD>& y1, const fixed_int<LD>& x2,
+                       const fixed_int<LD>& y2) noexcept {
+        return resize<LO2>(sub(widen<L2 + 1>(mul(x1, y2)), widen<L2 + 1>(mul(x2, y1))));
+    };
+    const auto ab = minor_xy(ax, ay, bx, by);
+    const auto bc = minor_xy(bx, by, cx, cy);
+    const auto cd = minor_xy(cx, cy, dx, dy);
+    const auto da = minor_xy(dx, dy, ax, ay);
+    const auto ac = minor_xy(ax, ay, cx, cy);
+    const auto bd = minor_xy(bx, by, dx, dy);
+
+    // 各 3x3 小行列式（正符号の det(p_i, p_j, p_k)）
+    const auto ca = resize<LO3>(
+        add(sub(widen<L3S>(mul(bz, cd)), widen<L3S>(mul(cz, bd))), widen<L3S>(mul(dz, bc))));
+    const auto cb = resize<LO3>(
+        add(add(widen<L3S>(mul(az, cd)), widen<L3S>(mul(cz, da))), widen<L3S>(mul(dz, ac))));
+    const auto cc = resize<LO3>(
+        add(add(widen<L3S>(mul(az, bd)), widen<L3S>(mul(bz, da))), widen<L3S>(mul(dz, ab))));
+    const auto cdv = resize<LO3>(
+        add(sub(widen<L3S>(mul(az, bc)), widen<L3S>(mul(bz, ac))), widen<L3S>(mul(cz, ab))));
+
+    // det4 = -la*ca + lb*cb - lc*cc + ld*cdv
+    const auto t0 = sub(widen<L4S>(mul(lb, cb)), widen<L4S>(mul(la, ca)));
+    const auto t1 = sub(widen<L4S>(mul(ld, cdv)), widen<L4S>(mul(lc, cc)));
+    return resize<limbs::kInsphere>(add(t0, t1));
+}
+
+/// 3D 厳密 `insphere(a, b, c, d, e)`（FP64 厳密誤差上界フィルタ前置 → 固定幅整数フォールバック）。
+KRISITE_HD inline int insphere(const IPoint& a, const IPoint& b, const IPoint& c, const IPoint& d,
+                               const IPoint& e) noexcept {
+    if constexpr (kCoordBits <= 26) {
+        const std::int64_t aex = static_cast<std::int64_t>(a.x) - e.x;
+        const std::int64_t aey = static_cast<std::int64_t>(a.y) - e.y;
+        const std::int64_t aez = static_cast<std::int64_t>(a.z) - e.z;
+        const std::int64_t bex = static_cast<std::int64_t>(b.x) - e.x;
+        const std::int64_t bey = static_cast<std::int64_t>(b.y) - e.y;
+        const std::int64_t bez = static_cast<std::int64_t>(b.z) - e.z;
+        const std::int64_t cex = static_cast<std::int64_t>(c.x) - e.x;
+        const std::int64_t cey = static_cast<std::int64_t>(c.y) - e.y;
+        const std::int64_t cez = static_cast<std::int64_t>(c.z) - e.z;
+        const std::int64_t dex = static_cast<std::int64_t>(d.x) - e.x;
+        const std::int64_t dey = static_cast<std::int64_t>(d.y) - e.y;
+        const std::int64_t dez = static_cast<std::int64_t>(d.z) - e.z;
+
+        // 6 個の 2x2 xy 小行列式（b <= 26 で |m| < 2^53 なので int64 かつ double 厳密）
+        const std::int64_t ab = aex * bey - bex * aey;
+        const std::int64_t bc = bex * cey - cex * bey;
+        const std::int64_t cd = cex * dey - dex * cey;
+        const std::int64_t da = dex * aey - aex * dey;
+        const std::int64_t ac = aex * cey - cex * aey;
+        const std::int64_t bd = bex * dey - dex * bey;
+
+        const std::int64_t la = aex * aex + aey * aey + aez * aez;
+        const std::int64_t lb = bex * bex + bey * bey + bez * bez;
+        const std::int64_t lc = cex * cex + cey * cey + cez * cez;
+        const std::int64_t ld = dex * dex + dey * dey + dez * dez;
+
+#if !defined(KRISITE_COUNT_PREDICATES) || defined(__CUDA_ARCH__)
+        {
+            const double daz = static_cast<double>(aez), dbz = static_cast<double>(bez);
+            const double dcz = static_cast<double>(cez), ddz = static_cast<double>(dez);
+            const double dab = static_cast<double>(ab), dbc = static_cast<double>(bc);
+            const double dcd = static_cast<double>(cd), dda = static_cast<double>(da);
+            const double dac = static_cast<double>(ac), dbd = static_cast<double>(bd);
+
+            const double ca0 = dbz * dcd, ca1 = -dcz * dbd, ca2 = ddz * dbc;
+            const double ca = (ca0 + ca1) + ca2;
+            const double ma =
+                (detail::pred_fabs(ca0) + detail::pred_fabs(ca1)) + detail::pred_fabs(ca2);
+
+            const double cb0 = daz * dcd, cb1 = dcz * dda, cb2 = ddz * dac;
+            const double cb = (cb0 + cb1) + cb2;
+            const double mb =
+                (detail::pred_fabs(cb0) + detail::pred_fabs(cb1)) + detail::pred_fabs(cb2);
+
+            const double cc0 = daz * dbd, cc1 = dbz * dda, cc2 = ddz * dab;
+            const double cc = (cc0 + cc1) + cc2;
+            const double mc =
+                (detail::pred_fabs(cc0) + detail::pred_fabs(cc1)) + detail::pred_fabs(cc2);
+
+            const double cd0 = daz * dbc, cd1 = -dbz * dac, cd2 = dcz * dab;
+            const double cdv = (cd0 + cd1) + cd2;
+            const double md =
+                (detail::pred_fabs(cd0) + detail::pred_fabs(cd1)) + detail::pred_fabs(cd2);
+
+            const double dla = static_cast<double>(la), dlb = static_cast<double>(lb);
+            const double dlc = static_cast<double>(lc), dld = static_cast<double>(ld);
+            const double sum = (dlb * cb - dla * ca) + (dld * cdv - dlc * cc);
+            const double mag = (dla * ma + dlb * mb) + (dlc * mc + dld * md);
+            constexpr double kInsEps = 128.0 * 1.1102230246251565e-16;
+            if (detail::pred_isfinite(mag) && detail::pred_fabs(sum) > kInsEps * mag) {
+                return (sum > 0.0) ? 1 : -1;
+            }
+        }
+#endif
+        // 厳密フォールバック（int64 -> fixed_int<2> 余因子 -> fixed_int<3> 総和）
+        using namespace arith;
+        auto m1 = [](std::int64_t x, std::int64_t y) noexcept {
+            return mul(from_i64<1>(x), from_i64<1>(y));
+        };
+        const auto ca = add(sub_widen(m1(bez, cd), m1(cez, bd)), widen<3>(m1(dez, bc)));
+        const auto cb = add(add_widen(m1(aez, cd), m1(cez, da)), widen<3>(m1(dez, ac)));
+        const auto cc = add(add_widen(m1(aez, bd), m1(bez, da)), widen<3>(m1(dez, ab)));
+        const auto cdv = add(sub_widen(m1(aez, bc), m1(bez, ac)), widen<3>(m1(cez, ab)));
+
+        const auto ca2 = narrow<2>(ca);
+        const auto cb2 = narrow<2>(cb);
+        const auto cc2 = narrow<2>(cc);
+        const auto cd2 = narrow<2>(cdv);
+
+        const auto t0 = sub_widen(mul(cb2, from_i64<1>(lb)), mul(ca2, from_i64<1>(la)));
+        const auto t1 = sub_widen(mul(cd2, from_i64<1>(ld)), mul(cc2, from_i64<1>(lc)));
+        return sign(add(t0, t1));
+    }
+    return arith::sign(insphere_value(a, b, c, d, e));
+}
+
+/// 3D 厳密記号摂動 `insphere_sos`（Edelsbrunner–Mücke 1990 放物面持ち上げ摂動）。
+///
+/// 各頂点 k の持ち上げ座標を l_k -> l_k + eps^(2^(id_k)) で大域一貫摂動する。
+/// 5 点の添字が互いに異なり `orient3d(a, b, c, d) != 0` のとき:
+///   - 常に非零（+1 または -1）を返す（共球退化を 100% 解消）。
+///   - 大域的に実在する厳密凸放物面に対応するため、3D Bowyer-Watson の空洞星形性と停止性を保証。
+KRISITE_HD inline int insphere_sos(const IPoint& a, const IPoint& b, const IPoint& c,
+                                   const IPoint& d, const IPoint& e, std::uint32_t ia,
+                                   std::uint32_t ib, std::uint32_t ic, std::uint32_t id,
+                                   std::uint32_t ie) noexcept {
+    const int raw = insphere(a, b, c, d, e);
+    if (raw != 0) return raw;
+
+    IPoint pt[5] = {a, b, c, d, e};
+    std::uint32_t pid[5] = {ia, ib, ic, id, ie};
+    int sgn = 1;
+    for (int i = 1; i < 5; ++i) {
+        for (int j = i; j > 0 && pid[j - 1] > pid[j]; --j) {
+            const IPoint tp = pt[j - 1];
+            pt[j - 1] = pt[j];
+            pt[j] = tp;
+            const std::uint32_t ti = pid[j - 1];
+            pid[j - 1] = pid[j];
+            pid[j] = ti;
+            sgn = -sgn;
+        }
+    }
+    // 5x5 行列式（列 3 が l_r、行 r の余因子符号 (-1)^(r+3)）
+    const int o0 = orient3d(pt[1], pt[2], pt[3], pt[4]);
+    if (o0 != 0) return -sgn * o0;
+    const int o1 = orient3d(pt[0], pt[2], pt[3], pt[4]);
+    if (o1 != 0) return sgn * o1;
+    const int o2 = orient3d(pt[0], pt[1], pt[3], pt[4]);
+    if (o2 != 0) return -sgn * o2;
+    const int o3 = orient3d(pt[0], pt[1], pt[2], pt[4]);
+    if (o3 != 0) return sgn * o3;
+    const int o4 = orient3d(pt[0], pt[1], pt[2], pt[3]);
+    return -sgn * o4;
+}
+
 }  // namespace krisite::geom
 
 #endif  // KRISITE_GEOM_PREDICATES_HPP

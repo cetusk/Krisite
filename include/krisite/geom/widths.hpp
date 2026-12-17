@@ -339,6 +339,20 @@ inline constexpr std::size_t kAxisPointXyz = 3 * b + 8;
 /// b = 21 で 92 ビット / 2 リム、b = 26 で 112 ビット / 2 リム。
 inline constexpr std::size_t kNormalDot = 4 * b + 8;
 
+// ---- Phase 9A: 厳密 incircle / insphere 述語 --------------------------------
+/// 2D 放物面持ち上げ量 l = dx^2 + dy^2 <= 2(2^b - 1)^2 < 2^(2b+1)（符号付き 2b+2 bit）。
+/// b = 21 で 44 ビット / 1 リム、b = 26 で 54 ビット / 1 リム。
+inline constexpr std::size_t kLift2d = 2 * b + 2;
+/// 3D 放物面持ち上げ量 l = dx^2 + dy^2 + dz^2 <= 3(2^b - 1)^2 < 2^(2b+2)（符号付き 2b+3 bit）。
+/// b = 21 で 45 ビット / 1 リム、b = 26 で 55 ビット / 1 リム。
+inline constexpr std::size_t kLift3d = 2 * b + 3;
+/// 2D incircle 行列式（3 項和、各項 < 2^(4b+2)、総和 < 3*2^(4b+2) < 2^(4b+4) → 符号付き 4b+5
+/// bit）。 b = 21 で 89 ビット / 2 リム、b = 26 で 109 ビット / 2 リム。
+inline constexpr std::size_t kIncircle = 4 * b + 5;
+/// 3D insphere 行列式（4 項和、各項 < 18*2^(5b)、総和 < 72*2^(5b) < 2^(5b+7) → 符号付き 5b+8
+/// bit）。 b = 21 で 113 ビット / 2 リム、b = 26 で 138 ビット / 3 リム。
+inline constexpr std::size_t kInsphere = 5 * b + 8;
+
 }  // namespace bits
 
 namespace limbs {
@@ -387,6 +401,12 @@ inline constexpr std::size_t kRadialAlign = limbs_for(bits::kRadialAlign);
 /// Phase 0 の述語が要求する最大リム数（SPEC §3.3 の表の最右列）。
 /// b = 21 → 5、b = 26 → 6。
 inline constexpr std::size_t kMaxPredicate = max_limbs(kSide, kCmpH);
+
+// Phase 9A: incircle / insphere
+inline constexpr std::size_t kLift2d = limbs_for(bits::kLift2d);
+inline constexpr std::size_t kLift3d = limbs_for(bits::kLift3d);
+inline constexpr std::size_t kIncircle = limbs_for(bits::kIncircle);
+inline constexpr std::size_t kInsphere = limbs_for(bits::kInsphere);
 
 }  // namespace limbs
 
@@ -452,6 +472,16 @@ static_assert(64 * limbs::kSide >= bits::kSide, "kSide のリム数不足");
 static_assert(64 * limbs::kCmpH >= bits::kCmpH, "kCmpH のリム数不足");
 static_assert(64 * (limbs::kHomoW + limbs::kHomoXyz + 1) >= bits::kCmpH,
               "cmp_h の計算幅が理論上界を下回っている");
+
+// Phase 9A: incircle / insphere のビット幅とリム数の整合性
+static_assert(64 * limbs::kLift2d >= bits::kLift2d, "kLift2d のリム数不足");
+static_assert(64 * limbs::kLift3d >= bits::kLift3d, "kLift3d のリム数不足");
+static_assert(64 * limbs::kIncircle >= bits::kIncircle, "kIncircle のリム数不足");
+static_assert(64 * limbs::kInsphere >= bits::kInsphere, "kInsphere のリム数不足");
+static_assert(bits::kIncircle >= bits::kLift2d + bits::kOrient2d,
+              "kIncircle が l * orient2d を収められない");
+static_assert(bits::kInsphere >= bits::kLift3d + bits::kOrient3d,
+              "kInsphere が l * orient3d を収められない");
 
 }  // namespace krisite::geom
 

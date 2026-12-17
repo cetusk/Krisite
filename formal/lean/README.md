@@ -14,7 +14,7 @@ Verified with **Lean 4.37.0** (zero Mathlib, zero external dependencies, **0 `so
 lean formal/lean/KrisiteNextGenProofs.lean
 ```
 
-All 16 exported theorems pass with exit code `0` and zero warnings; `#print axioms` confirms every theorem depends exclusively on standard Lean 4 core axioms (`propext`, `Classical.choice`, `Quot.sound`) or zero axioms.
+All 25 exported theorems (16 in `KrisiteNextGenProofs.lean` + 5 in `KrisiteDelaunayProofs.lean` + 4 in `KrisiteLinalgDdgProofs.lean`) pass with exit code `0` and zero warnings; `#print axioms` confirms every theorem depends exclusively on standard Lean 4 core axioms (`propext`, `Classical.choice`, `Quot.sound`) or zero axioms.
 
 ## Theorem Traceability Matrix
 
@@ -36,3 +36,22 @@ All 16 exported theorems pass with exit code `0` and zero warnings; `#print axio
 | **Theorem 7A** (Tier-1 `LPI` Exact Incidence & Collinearity) | `Krisite.Formal.thm7a_lpi_exact_incidence_and_collinearity` | `hybrid_point.hpp` (`lpi_from_edge_plane`) | standard |
 | **Theorem 7B** (Tier-1 `LPI` 2-Limb 128-Bit Overflow Freedom) | `Krisite.Formal.thm7b_lpi_bitwidth_no_overflow` | `hybrid_point.hpp` (`LpiPoint`, `orient2d_lll`) | *(none)* |
 | **Theorem 8** (Adaptive Hybrid `Auto` Router Exact Equivalence) | `Krisite.Formal.thm8_auto_router_sound` | `engine_router.hpp` (`boolean_mesh_auto`) | *(none)* |
+
+### Phase 9A: Exact `incircle` / `insphere` / SoS / 3D Delaunay (`KrisiteDelaunayProofs.lean`)
+
+| Theorem | Lean 4 Symbol | C++ Implementation | Axioms |
+|---|---|---|---|
+| **Theorem 9A** (2D `incircle` Exact Algebraic Sign Identity) | `Krisite.Formal.Delaunay.thm9a_incircle_exact_sign` | `predicates.hpp` (`incircle`) | standard |
+| **Theorem 9B** (3D `insphere` Exact Algebraic Sign Identity) | `Krisite.Formal.Delaunay.thm9b_insphere_exact_sign` | `predicates.hpp` (`insphere`) | standard |
+| **Theorem 9C** (`incircle`/`insphere` Bit-Width Overflow Freedom, $b \in \{21,26\}$) | `Krisite.Formal.Delaunay.thm9c_incircle_insphere_bitwidths` | `widths.hpp` (`kIncircle`, `kInsphere`) | standard |
+| **Theorem 9D** (`insphere_sos` Strict Non-Degeneracy) | `Krisite.Formal.Delaunay.thm9d_insphere_sos_nondegenerate` | `predicates.hpp` (`insphere_sos`) | standard |
+| **Theorem 9E** (`kTetFace[4][3]` Outward Orientation Parity) | `Krisite.Formal.Delaunay.thm9e_tet_face_outward_parity` | `delaunay3d.hpp` (`kTetFace`) | standard |
+
+### Phase 9B: Sparse Linear Algebra & Discrete Differential Geometry (`KrisiteLinalgDdgProofs.lean`)
+
+| Theorem | Lean 4 Symbol | C++ Implementation | Axioms |
+|---|---|---|---|
+| **Theorem 9F** ($LDL^T$ PSD / Strict SPD Quadratic Form) | `Krisite.Formal.LinalgDdg.thm9f_ldlt_quadratic_form_nonneg` / `_pos` | `linalg/sparse.hpp` (`SimplicialLDLT`) | standard |
+| **Theorem 9G** (Cotangent Edge Nullspace & Dirichlet Energy) | `Krisite.Formal.LinalgDdg.thm9g_laplacian_edge_energy_and_constant_nullspace` | `ddg/surface_ddg.hpp` (`build_cotangent_laplacian`) | standard |
+| **Theorem 9H** (Symmetric Dirichlet Elimination Equivalence) | `Krisite.Formal.LinalgDdg.thm9h_dirichlet_elimination_preserves_solution` | `linalg/sparse.hpp` (`apply_dirichlet_symmetric`) | standard |
+| **Theorem 9I** (Discrete Gauss–Bonnet Identity) | `Krisite.Formal.LinalgDdg.thm9i_discrete_gauss_bonnet_identity` | `ddg/surface_ddg.hpp` (`compute_curvatures`) | standard |
