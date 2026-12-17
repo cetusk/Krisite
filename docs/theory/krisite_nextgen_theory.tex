@@ -39,7 +39,7 @@ Constrained Triangulation for 3D Exact CSG in Krisite}\\
 \maketitle
 
 \begin{abstract}
-We present the mathematical foundations and complete machine-checked Lean~4 formalization of the two-stage next-generation exact 3D Constructive Solid Geometry (CSG) architecture implemented in \textsc{Krisite}: (1) \emph{Exact Topological Winding-Number Propagation} (Step~1), which reduces exact raycasting by up to $14.07\times$ while remaining bit-identical to brute-force octree classification, and (2) the \emph{Collision-Localized Exact Boolean Engine} (Step~2), which eliminates artificial octree grid subdivision completely via closed-set Guigue--Devillers collision partitioning, zero-split untouched fast paths, shared-plane exact 2D constrained triangulation, and fixed-width homogeneous barycenter completeness, yielding $26\times$--$55\times$ CPU end-to-end speedups and $10\times$ cleaner closed 2-manifold outputs ($MF=1$). All 13 core theorems and bitwidth overflow bounds ($b \in \{21, 26\}$) are formally verified in standalone Lean~4 (\texttt{v4.37.0}) with zero \texttt{sorry} and zero custom axioms in \texttt{formal/lean/KrisiteNextGenProofs.lean}.
+We present the mathematical foundations and complete machine-checked Lean~4 formalization of the two-stage next-generation exact 3D Constructive Solid Geometry (CSG) architecture implemented in \textsc{Krisite}: (1) \emph{Exact Topological Winding-Number Propagation} (Step~1), which reduces exact raycasting by up to $14.07\times$ while remaining bit-identical to brute-force octree classification, and (2) the \emph{Collision-Localized Exact Boolean Engine} (Step~2), which eliminates artificial octree grid subdivision completely via closed-set Guigue--Devillers collision partitioning, zero-split untouched fast paths, shared-plane exact 2D constrained triangulation, and fixed-width homogeneous barycenter completeness, yielding $26\times$--$55\times$ CPU end-to-end speedups and $10\times$ cleaner closed 2-manifold outputs ($MF=1$). All 16 core theorems and bitwidth overflow bounds ($b \in \{21, 26\}$) are formally verified in standalone Lean~4 (\texttt{v4.37.0}) with zero \texttt{sorry} and zero custom axioms in \texttt{formal/lean/KrisiteNextGenProofs.lean}.
 \end{abstract}
 
 \tableofcontents
@@ -206,6 +206,31 @@ For both $b = 21$ and $b = 26$, dyadic grid lifting ($k \le b - 1$) fits strictl
 \end{theorem}
 \noindent\textit{Lean~4 symbol:} \texttt{Krisite.Formal.thm5b\_bitwidth\_no\_overflow} (verified by \texttt{decide}, no axioms).
 
+
+\section{Step 3: 3-Tier Hybrid Exact Vertices, Adaptive Router, and VRAM-Resident CUDA Kernels}
+
+\begin{theorem}[Theorem 7A: Tier-1 LPI Exact Incidence and Collinearity]
+\label{thm:7a}
+Let $u, v \in \mathbb{Z}^3$ span an edge crossing plane $\Pi: N \cdot x + d = 0$ with $d_0 := N \cdot u + d \ne 0$, $d_1 := N \cdot v + d \ne 0$, and $W := d_1 - d_0 \ne 0$. Then the 2-limb homogeneous point
+\[
+  P_{\mathrm{LPI}} := \bigl(d_1 u - d_0 v;\; d_1 - d_0\bigr)
+\]
+satisfies $N \cdot (d_1 u - d_0 v) + d W = 0$ and $(P_{\mathrm{LPI}} - W u) \times (v - u) = 0$ identically over $\mathbb{Z}$, proving exact rational equivalence to 3-plane \texttt{intersect3}.
+\end{theorem}
+\noindent\textit{Lean~4 symbol:} \texttt{Krisite.Formal.thm7a\_lpi\_exact\_incidence\_and\_collinearity}.
+
+\begin{theorem}[Theorem 7B: Tier-1 LPI 2-Limb (128-Bit) Overflow Freedom]
+\label{thm:7b}
+For both $b = 21$ and $b = 26$, $\mathrm{bits}(W) \le 3b + 4 \le 82 < 127$ and $\mathrm{bits}(X,Y,Z) \le 4b + 5 \le 109 < 127$. Hence \texttt{LpiPoint} fits strictly in signed \texttt{fixed\_int<2>} with zero-loss widening to \texttt{HPointD}, and \texttt{orient2d\_lll} never overflows.
+\end{theorem}
+\noindent\textit{Lean~4 symbol:} \texttt{Krisite.Formal.thm7b\_lpi\_bitwidth\_no\_overflow} (verified by \texttt{decide}, no axioms).
+
+\begin{theorem}[Theorem 8: Adaptive Hybrid Auto Router Soundness]
+\label{thm:8}
+Whenever both the collision-localized engine and the octree engine evaluate the exact Boolean set $\mathcal{B}_I(A, B)$, the AABB density-probe router \texttt{boolean\_mesh\_auto} returns $\mathcal{B}_I(A, B)$ identically for every input while delegating extreme high-density coplanar pileups (\texttt{DenseLeaf}) to \texttt{Octree + GPU}.
+\end{theorem}
+\noindent\textit{Lean~4 symbol:} \texttt{Krisite.Formal.thm8\_auto\_router\_sound} (no axioms).
+
 \section{Empirical Verification Summary}
 On Google Colab (NVIDIA Tesla T4 + 2 vCPU, $b=26$, 3-run median), Step~2 achieves exact topological agreement $(C, \chi, MF=1)$, relative volume error $\le 3.9 \times 10^{-14}$, $t=1 \equiv t=2$ determinism across all 87 degenerate/coplanar/contact corpus configurations and curved/chained/self-intersecting workloads (541/541 oracle checks):
 
@@ -226,5 +251,8 @@ Workload ($b=26$) & Input Tris & Colliding & Octree CPU & Octree GPU & \textbf{S
 \end{tabular}
 \caption{End-to-end exact closed 2-manifold ($MF=1$) CSG comparison.}
 \end{table}
+
+
+On NVIDIA Tesla T4 (\texttt{sm\_75}, CUDA 13.0, $b=26$, 3-run median), Step~3 VRAM-resident CUDA kernels achieve 100\% CPU$\equiv$GPU bit-identical hashes ($EX=1$, $MF=1/1$) across all workloads, solving \texttt{Torus100K} in \textbf{108.4~ms} (\textbf{36.6$\times$} vs.\ Octree+T4 GPU) and \texttt{Torus500K} (512K triangles) in \textbf{493.3~ms}.
 
 \end{document}

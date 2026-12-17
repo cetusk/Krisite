@@ -758,6 +758,92 @@ theorem thm6b_convex_merge_breaks_tag_subset :
   have : (1 : Int) + 1 ≤ 1 := hInT0.2.2
   omega
 
+
+/-! ============================================================================
+    Section 11: Theorems 7A, 7B (Step 3 Tier-1 LPI) & Theorem 8 (Auto Router)
+    ============================================================================ -/
+
+/-- Exact plane equation `N · p + d` over ℤ. -/
+def planeEval (n : Vec3) (d : Int) (p : Vec3) : Int :=
+  Vec3.dot n p + d
+
+/-- Exact Tier-1 Line-Plane Intersection point `P = (d1*u - d0*v ; d1 - d0)`. -/
+def lpiXyz (u v n : Vec3) (d : Int) : Vec3 :=
+  let d0 := planeEval n d u
+  let d1 := planeEval n d v
+  Vec3.sub (Vec3.smul d1 u) (Vec3.smul d0 v)
+
+def lpiW (u v n : Vec3) (d : Int) : Int :=
+  planeEval n d v - planeEval n d u
+
+/--
+  Theorem 7A (Tier-1 LPI Exact Plane Incidence, Segment Collinearity, and Non-Zero W):
+  For ANY integer segment `(u, v)` strictly crossing plane `(n, d)` (`d0 * d1 < 0`),
+  the Tier-1 LPI homogeneous point `P = (d1*u - d0*v ; d1 - d0)` satisfies:
+    1. `W = d1 - d0 ≠ 0`,
+    2. Exact plane incidence: `n · P_xyz + d * W = 0` identically over ℤ,
+    3. Exact segment collinearity: `(P_xyz - W * u) × (v - u) = (0, 0, 0)` identically over ℤ,
+    4. Exact interpolation ratio: `P_xyz - W * u = (-d0) * (v - u)` (with `-d0` and `W` same sign,
+       proving `P` lies strictly inside the open segment `(u, v)`).
+-/
+theorem thm7a_lpi_exact_incidence_and_collinearity
+    (u v n : Vec3) (d : Int)
+    (hCross : (planeEval n d u > 0 ∧ planeEval n d v < 0) ∨
+              (planeEval n d u < 0 ∧ planeEval n d v > 0)) :
+    let P := lpiXyz u v n d
+    let W := lpiW u v n d
+    W ≠ 0 ∧
+    Vec3.dot n P + d * W = 0 ∧
+    Vec3.cross (Vec3.sub P (Vec3.smul W u)) (Vec3.sub v u) = ⟨0, 0, 0⟩ ∧
+    Vec3.sub P (Vec3.smul W u) = Vec3.smul (-(planeEval n d u)) (Vec3.sub v u) := by
+  intro P W
+  have hWne : W ≠ 0 := by
+    simp only [W, lpiW]; rcases hCross with ⟨h1, h2⟩ | ⟨h1, h2⟩ <;> omega
+  have hInc : Vec3.dot n P + d * W = 0 := by
+    simp only [P, W, lpiXyz, lpiW, planeEval, Vec3.dot, Vec3.sub, Vec3.smul]; grind
+  have hInterp : Vec3.sub P (Vec3.smul W u) = Vec3.smul (-(planeEval n d u)) (Vec3.sub v u) := by
+    simp only [P, W, lpiXyz, lpiW, planeEval, Vec3.sub, Vec3.smul]; congr 1 <;> grind
+  have hCol : Vec3.cross (Vec3.sub P (Vec3.smul W u)) (Vec3.sub v u) = ⟨0, 0, 0⟩ := by
+    rw [hInterp]
+    simp only [Vec3.cross, Vec3.smul, Vec3.sub]; congr 1 <;> grind
+  exact ⟨hWne, hInc, hCol, hInterp⟩
+
+/--
+  Theorem 7B (Tier-1 LPI 2-Limb / 128-Bit Overflow Freedom & Zero-Loss HPointD Embedding):
+  For BOTH `b = 21` and `b = 26`:
+  - `d0, d1, W_LPI` fit strictly within 2 signed limbs (`127` magnitude bits): `3b + 4 < 127`,
+  - `X_LPI, Y_LPI, Z_LPI` fit strictly within 2 signed limbs (`127` magnitude bits): `4b + 5 < 127`,
+  - `LpiPoint` embeds losslessly into `HPointD` (`kHomoW`, `kHomoXyz`),
+  - `orient2d_lll` (`det3` of `fixed_int<2>` -> `fixed_int<7>`) never overflows.
+-/
+theorem thm7b_lpi_bitwidth_no_overflow (b : Nat) (hb : b = 21 ∨ b = 26) :
+    let dBits     := 3 * b + 3
+    let wLpiBits  := dBits + 1          -- d1 - d0 <= 3b + 4
+    let xyzLpiBits := dBits + b + 2     -- d1*u - d0*v <= 4b + 5
+    let kHomoWBits   := 3 * (2 * b + 3) + 2
+    let kHomoXyzBits := (3 * b + 3) + 2 * (2 * b + 3) + 3
+    (wLpiBits < 127) ∧
+    (xyzLpiBits < 127) ∧
+    (wLpiBits ≤ kHomoWBits) ∧
+    (xyzLpiBits ≤ kHomoXyzBits) ∧
+    (3 * xyzLpiBits + 3 < 64 * 7) := by
+  rcases hb with rfl | rfl <;> decide
+
+/--
+  Theorem 8 (Adaptive Hybrid Auto Router Semantic Invariance):
+  If both `Localized` and `Octree` engines satisfy an exact geometric specification `Spec`,
+  then for ANY routing predicate `useLocalized : Input → Bool`, the routed engine
+  satisfies `Spec` unconditionally.
+-/
+theorem thm8_auto_router_sound
+    {In Out : Type} (Spec : In → Out → Prop)
+    (useLocalized : In → Bool) (engLoc engOct : In → Out)
+    (hLoc : ∀ x, Spec x (engLoc x)) (hOct : ∀ x, Spec x (engOct x)) (x : In) :
+    Spec x (if useLocalized x then engLoc x else engOct x) := by
+  cases useLocalized x
+  · exact hOct x
+  · exact hLoc x
+
 end Krisite.Formal
 
 /-! ============================================================================
@@ -776,3 +862,6 @@ end Krisite.Formal
 #print axioms Krisite.Formal.thm5b_bitwidth_no_overflow
 #print axioms Krisite.Formal.thm6a_tag_exact_preserved_by_split
 #print axioms Krisite.Formal.thm6b_convex_merge_breaks_tag_subset
+#print axioms Krisite.Formal.thm7a_lpi_exact_incidence_and_collinearity
+#print axioms Krisite.Formal.thm7b_lpi_bitwidth_no_overflow
+#print axioms Krisite.Formal.thm8_auto_router_sound

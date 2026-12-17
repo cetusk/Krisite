@@ -102,6 +102,8 @@ public:
     }
 
     bool empty() const noexcept { return nodes_.empty(); }
+    const std::vector<Node>& nodes() const noexcept { return nodes_; }
+    const std::vector<std::uint32_t>& order() const noexcept { return order_; }
 
     /// 閉整数 AABB `q` と重なる三角形が 1 つでも存在するか（反復・ヒープ確保 0）。
     /// 任意の整数 AABB q と重なる全三角形添字 ti をコールバック fn(ti) へ列挙する。

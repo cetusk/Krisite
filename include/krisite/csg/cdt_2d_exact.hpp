@@ -23,6 +23,7 @@
 #include "krisite/csg/plane_table.hpp"
 #include "krisite/csg/raycast.hpp"
 #include "krisite/csg/tri_tri_exact.hpp"
+#include "krisite/geom/hybrid_point.hpp"
 #include "krisite/geom/plane.hpp"
 #include "krisite/geom/point.hpp"
 #include "krisite/geom/predicates.hpp"
@@ -65,23 +66,38 @@ inline geom::HPointD normalize_hpoint_pos_w(geom::HPointD h) noexcept {
 
 struct HPointVert {
     geom::HPointD h{};
+    geom::LpiPoint lpi{};
     double x = 0.0, y = 0.0, z = 0.0;
     double u = 0.0, v = 0.0;
+    geom::PointTier tier = geom::PointTier::TPI;
     bool is_ipoint = false;
     geom::IPoint ip{};
 };
 
 inline HPointVert make_hpoint_vert(const geom::HPointD& h_in, geom::Axis dom, bool is_ip = false,
-                                   geom::IPoint ip = {}) noexcept {
+                                   geom::IPoint ip = {}, bool is_lpi = false,
+                                   const geom::LpiPoint& lp_in = {}) noexcept {
     HPointVert hv;
-    hv.h = normalize_hpoint_pos_w(h_in);
     hv.is_ipoint = is_ip;
     hv.ip = ip;
     if (is_ip) {
+        hv.tier = geom::PointTier::IPoint;
+        hv.lpi = geom::lpi_from_ipoint(ip);
+        hv.h = geom::to_homogeneous(ip);
         hv.x = static_cast<double>(ip.x);
         hv.y = static_cast<double>(ip.y);
         hv.z = static_cast<double>(ip.z);
+    } else if (is_lpi) {
+        hv.tier = geom::PointTier::LPI;
+        hv.lpi = lp_in;
+        hv.h = geom::to_hpoint(lp_in);
+        const double inv_w = 1.0 / approx(lp_in.w);
+        hv.x = approx(lp_in.x) * inv_w;
+        hv.y = approx(lp_in.y) * inv_w;
+        hv.z = approx(lp_in.z) * inv_w;
     } else {
+        hv.tier = geom::PointTier::TPI;
+        hv.h = normalize_hpoint_pos_w(h_in);
         const double inv_w = 1.0 / approx(hv.h.w);
         hv.x = approx(hv.h.x) * inv_w;
         hv.y = approx(hv.h.y) * inv_w;
@@ -100,6 +116,23 @@ inline HPointVert make_hpoint_vert(const geom::HPointD& h_in, geom::Axis dom, bo
     return hv;
 }
 
+inline int cmp_hv(const HPointVert& a, const HPointVert& b, geom::Axis ax) noexcept {
+    if (a.tier != geom::PointTier::TPI && b.tier != geom::PointTier::TPI) {
+        return geom::cmp_lpi(a.lpi, b.lpi, ax);
+    }
+    return geom::cmp_h(a.h, b.h, ax);
+}
+
+inline bool hv_eq(const HPointVert& a, const HPointVert& b) noexcept {
+    if (a.is_ipoint && b.is_ipoint) {
+        return a.ip.x == b.ip.x && a.ip.y == b.ip.y && a.ip.z == b.ip.z;
+    }
+    if (a.tier != geom::PointTier::TPI && b.tier != geom::PointTier::TPI) {
+        return geom::lpi_eq(a.lpi, b.lpi);
+    }
+    return hpoint_eq(a.h, b.h);
+}
+
 inline int orient2d_hv(const HPointVert& a, const HPointVert& b, const HPointVert& c,
                        geom::Axis dom) noexcept {
     if (a.is_ipoint && b.is_ipoint && c.is_ipoint) {
@@ -111,6 +144,10 @@ inline int orient2d_hv(const HPointVert& a, const HPointVert& b, const HPointVer
     const double err = 1.0e-11 * mag;
     if (det > err) return +1;
     if (det < -err) return -1;
+    if (a.tier != geom::PointTier::TPI && b.tier != geom::PointTier::TPI &&
+        c.tier != geom::PointTier::TPI) {
+        return geom::orient2d_lll(a.lpi, b.lpi, c.lpi, dom);
+    }
     return orient2d_hhh_exact(a.h, b.h, c.h, dom);
 }
 
@@ -124,8 +161,11 @@ struct CdtOrigTri {
 struct CdtConstraintSeg {
     geom::HPointD p0{};
     geom::HPointD p1{};
+    geom::LpiPoint lpi0{};
+    geom::LpiPoint lpi1{};
     PlaneId cut_plane = kNoPlane;
     bool p0_ip = false, p1_ip = false;
+    bool p0_lpi = false, p1_lpi = false;
     geom::IPoint ip0{}, ip1{};
 };
 
@@ -187,9 +227,9 @@ inline CdtResult build_cdt_2d_on_plane(const geom::PlaneD& pl_sup, const PlaneTa
         h ^= static_cast<std::uint64_t>(qz) * 0x94D049BB133111EBULL;
         return static_cast<std::int64_t>(h ^ (h >> 30));
     };
-    auto intern_v = [&](const geom::HPointD& h_in, bool is_ip = false,
-                        geom::IPoint ip = {}) -> std::uint32_t {
-        HPointVert hv = make_hpoint_vert(h_in, dom, is_ip, ip);
+    auto intern_v = [&](const geom::HPointD& h_in, bool is_ip = false, geom::IPoint ip = {},
+                        bool is_lpi = false, const geom::LpiPoint& lp_in = {}) -> std::uint32_t {
+        HPointVert hv = make_hpoint_vert(h_in, dom, is_ip, ip, is_lpi, lp_in);
         const std::int64_t qx = static_cast<std::int64_t>(std::floor(hv.x * 64.0));
         const std::int64_t qy = static_cast<std::int64_t>(std::floor(hv.y * 64.0));
         const std::int64_t qz = static_cast<std::int64_t>(std::floor(hv.z * 64.0));
@@ -199,10 +239,15 @@ inline CdtResult build_cdt_2d_on_plane(const geom::PlaneD& pl_sup, const PlaneTa
                     const auto it = vgrid.find(cell_key(qx + dx, qy + dy, qz + dz));
                     if (it == vgrid.end()) continue;
                     for (std::uint32_t id : it->second) {
-                        if (hpoint_eq(V[id].h, hv.h)) {
-                            if (is_ip && !V[id].is_ipoint) {
-                                V[id].is_ipoint = true;
-                                V[id].ip = ip;
+                        if (hv_eq(V[id], hv)) {
+                            if (static_cast<std::uint8_t>(hv.tier) <
+                                static_cast<std::uint8_t>(V[id].tier)) {
+                                V[id].tier = hv.tier;
+                                V[id].lpi = hv.lpi;
+                                if (is_ip) {
+                                    V[id].is_ipoint = true;
+                                    V[id].ip = ip;
+                                }
                             }
                             return id;
                         }
@@ -246,14 +291,14 @@ inline CdtResult build_cdt_2d_on_plane(const geom::PlaneD& pl_sup, const PlaneTa
     std::vector<SegRec> segs;
     segs.reserve(raw_segs.size());
     for (const CdtConstraintSeg& rs : raw_segs) {
-        const std::uint32_t va = intern_v(rs.p0, rs.p0_ip, rs.ip0);
-        const std::uint32_t vb = intern_v(rs.p1, rs.p1_ip, rs.ip1);
+        const std::uint32_t va = intern_v(rs.p0, rs.p0_ip, rs.ip0, rs.p0_lpi, rs.lpi0);
+        const std::uint32_t vb = intern_v(rs.p1, rs.p1_ip, rs.ip1, rs.p1_lpi, rs.lpi1);
         if (va == vb) continue;
         SegRec sr;
         sr.a = va;
         sr.b = vb;
         sr.cut_plane = rs.cut_plane;
-        sr.cmp_ax = (geom::cmp_h(V[va].h, V[vb].h, u_ax) != 0) ? u_ax : v_ax;
+        sr.cmp_ax = (cmp_hv(V[va], V[vb], u_ax) != 0) ? u_ax : v_ax;
         sr.ulo = std::min(V[va].u, V[vb].u);
         sr.uhi = std::max(V[va].u, V[vb].u);
         sr.vlo = std::min(V[va].v, V[vb].v);
@@ -337,7 +382,7 @@ inline CdtResult build_cdt_2d_on_plane(const geom::PlaneD& pl_sup, const PlaneTa
     for (SegRec& sr : segs) {
         std::sort(sr.pts.begin(), sr.pts.end(), [&](std::uint32_t p, std::uint32_t q) {
             if (p == q) return false;
-            return geom::cmp_h(V[p].h, V[q].h, sr.cmp_ax) < 0;
+            return cmp_hv(V[p], V[q], sr.cmp_ax) < 0;
         });
         sr.pts.erase(std::unique(sr.pts.begin(), sr.pts.end()), sr.pts.end());
         for (std::size_t k = 0; k + 1 < sr.pts.size(); ++k) {
@@ -405,9 +450,9 @@ inline CdtResult build_cdt_2d_on_plane(const geom::PlaneD& pl_sup, const PlaneTa
         if (!inserted[vid]) to_insert.push_back(vid);
     }
     std::sort(to_insert.begin(), to_insert.end(), [&](std::uint32_t a, std::uint32_t b) {
-        const int cu = geom::cmp_h(V[a].h, V[b].h, u_ax);
+        const int cu = cmp_hv(V[a], V[b], u_ax);
         if (cu != 0) return cu < 0;
-        return geom::cmp_h(V[a].h, V[b].h, v_ax) < 0;
+        return cmp_hv(V[a], V[b], v_ax) < 0;
     });
 
     for (std::uint32_t vid : to_insert) {

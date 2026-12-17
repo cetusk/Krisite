@@ -79,6 +79,7 @@ if(KRISITE_ENABLE_CUDA)
         src/gpu/cuda_points.cu
         src/gpu/cuda_classify.cu
         src/gpu/cuda_arrange.cu
+        src/gpu/cuda_localized.cu
         src/gpu/cuda_common.cu)
     target_include_directories(krisite_cuda PUBLIC
         $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>

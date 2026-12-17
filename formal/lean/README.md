@@ -4,6 +4,7 @@ This directory contains standalone, zero-dependency **Lean 4** formal proofs for
 
 - **Step 1**: Exact Topological Winding-Number Propagation (`include/krisite/csg/patch_propagate.hpp`)
 - **Step 2**: Collision-Localized Exact Boolean Engine (`include/krisite/csg/tri_tri_exact.hpp`, `cdt_2d_exact.hpp`, `localized_boolean.hpp`)
+- **Step 3**: 3-Tier Hybrid Exact Vertices (`IPoint`/`LPI`/`TPI`), Adaptive Hybrid `Auto` Router, and VRAM-Resident CUDA Localized Kernels (`include/krisite/geom/hybrid_point.hpp`, `include/krisite/csg/engine_router.hpp`, `src/gpu/cuda_localized.cu`)
 
 ## Verification Status
 
@@ -13,7 +14,7 @@ Verified with **Lean 4.37.0** (zero Mathlib, zero external dependencies, **0 `so
 lean formal/lean/KrisiteNextGenProofs.lean
 ```
 
-All 13 exported theorems pass with exit code `0` and zero warnings; `#print axioms` confirms every theorem depends exclusively on standard Lean 4 core axioms (`propext`, `Classical.choice`, `Quot.sound`) or zero axioms.
+All 16 exported theorems pass with exit code `0` and zero warnings; `#print axioms` confirms every theorem depends exclusively on standard Lean 4 core axioms (`propext`, `Classical.choice`, `Quot.sound`) or zero axioms.
 
 ## Theorem Traceability Matrix
 
@@ -32,3 +33,6 @@ All 13 exported theorems pass with exit code `0` and zero warnings; `#print axio
 | **Theorem 5B** (Fixed-Width Overflow Freedom $b \in \{21, 26\}$) | `Krisite.Formal.thm5b_bitwidth_no_overflow` | `cdt_2d_exact.hpp` (`lift_dyadic_to_plane`, `HPointWide`) | *(none)* |
 | **Theorem 6A** (`tag_exact` Split Preservation) | `Krisite.Formal.thm6a_tag_exact_preserved_by_split` | `polysoup.hpp`, `soup_boolean.hpp` | *(none)* |
 | **Theorem 6B** (Convex-Merge Counterexample) | `Krisite.Formal.thm6b_convex_merge_breaks_tag_subset` | `polysoup.hpp` (`s.tag_exact`) | standard |
+| **Theorem 7A** (Tier-1 `LPI` Exact Incidence & Collinearity) | `Krisite.Formal.thm7a_lpi_exact_incidence_and_collinearity` | `hybrid_point.hpp` (`lpi_from_edge_plane`) | standard |
+| **Theorem 7B** (Tier-1 `LPI` 2-Limb 128-Bit Overflow Freedom) | `Krisite.Formal.thm7b_lpi_bitwidth_no_overflow` | `hybrid_point.hpp` (`LpiPoint`, `orient2d_lll`) | *(none)* |
+| **Theorem 8** (Adaptive Hybrid `Auto` Router Exact Equivalence) | `Krisite.Formal.thm8_auto_router_sound` | `engine_router.hpp` (`boolean_mesh_auto`) | *(none)* |

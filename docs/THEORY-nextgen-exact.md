@@ -147,3 +147,34 @@ $$T_A \cap T_B \ne \emptyset \iff \operatorname{orient3d}(p_0, p_1, q_0, q_1) \l
 - **従来八分木エンジン**: $O(F_{\mathrm{oct}} \log T)$（セル壁切断により $F_{\mathrm{oct}} \approx 5T\text{–}10T$ に膨張）。
 - **Step 1（位相伝播）**: 広域 BVH $O(T \log T)$＋全域森橋検証 $O(T)$ によりレイキャスト数を $O(F_{\mathrm{oct}}) \to O(K_{\mathrm{frag}})$ へ削減（`Torus100K` で **14.07× 削減**・CPU `cls` **3.09×**）。
 - **Step 2（衝突局所化）**: 広域＋狭域衝突 $O(T \log T + K)$、非衝突パッチ分類 $O(T)$（レイ数 $O(1)$）、衝突平面 2D CDT $O(\sum_p m_p^2)$（$m_p \approx 2\text{–}6$）、出力三角形数 $O(T + K)$。実測では `Torus20K` **55.10×**、`Torus50K` **34.93×**、`Torus100K` **26.22×**（出力面数 `1.04M → 100.6K`）、`Chain3` 単一パス **27.73×** を達成し、理論スケーリングと完全に一致する。
+
+
+---
+
+## Step 3: 3-Tier ハイブリッド厳密頂点・適応型 `Auto` ルーター・VRAM 常駐 CUDA カーネル
+
+### 定理 7A・7B（Tier-1 `LPI` 2-Limb 厳密交点公式とオーバーフロー不在）
+*Lean 4*: `Krisite.Formal.thm7a_lpi_exact_incidence_and_collinearity`, `Krisite.Formal.thm7b_lpi_bitwidth_no_overflow`
+
+1. **厳密同次公式（定理 7A）**: 整数辺 $e = (u, v)$（$u, v \in \mathbb{Z}^3$）が平面 $\Pi: N \cdot x + d = 0$ を厳密横断するとき（$d_0 := N \cdot u + d \ne 0,\; d_1 := N \cdot v + d \ne 0,\; d_0 \ne d_1$）、2-limb（128-bit）同次点
+   $$P_{\mathrm{LPI}} := \bigl(d_1 u - d_0 v;\; d_1 - d_0\bigr)$$
+   は次を厳密に満たす：
+   - **平面乗載**: $N \cdot (d_1 u - d_0 v) + d (d_1 - d_0) = d_1 d_0 - d_0 d_1 = 0$。
+   - **直線共線**: $(P_{\mathrm{LPI}} - W u) \times (v - u) = -d_0 (v - u) \times (v - u) = 0$（$W = d_1 - d_0$）。
+   したがって $P_{\mathrm{LPI}}$ は 3 平面交点 `intersect3`（$194\,\text{ns}$）と有理数として 100% 同一でありながら、3 乗の行列式計算を 2-limb 1 次結合（$\sim 15\,\text{ns}$）へ約 12× 高速化する。
+2. **2-Limb 固定幅オーバーフロー不在（定理 7B）**: $b \in \{21, 26\}$ の両方について
+   $$|W| < 2^{3b + 4} \le 2^{82} < 2^{127}, \qquad |X|, |Y|, |Z| < 2^{4b + 5} \le 2^{109} < 2^{127}$$
+   が常に成り立つため、`LpiPoint` は常に `fixed_int<2>`（128-bit 符号付き整数）に収まり、`HPointD` への拡幅は損失ゼロ、`orient2d_lll`（5-limb 中間積）および `cmp_lpi` も一切オーバーフローしない。
+
+### 定理 8（適応型ハイブリッド `Auto` ルーターの厳密同値性）
+*Lean 4*: `Krisite.Formal.thm8_auto_router_sound`
+
+任意の入力 $(A, B)$ と指示関数 $I$ に対し、局所化エンジン `Localized` と八分木＋2 パス GPU multicut エンジン `Octree` がともに厳密ブール集合 $\mathcal{B}_I(A, B)$ を計算するとき、軽量 AABB 密度プローブ `choose_engine_probe`（最大 512 三角形サンプリング、$< 8\,\text{ms}$）に基づく `boolean_mesh_auto` は常に厳密解 $\mathcal{B}_I(A, B)$ を返す。特に `DenseLeaf` のような極端高密度共平面パイルアップ（1 三角形あたり重なり $> 128$ かつ密集比 $\ge 0.65$）のみ自動的に `Octree + GPU` へ委譲し、一般曲面・CAD・連鎖 CSG は `Localized` へ直送することで全ワークロード領域の高速性と厳密性を両立する。
+
+### VRAM 常駐型 CUDA ローカライズド・パイプライン（`src/gpu/cuda_localized.cu`）
+多ソースの頂点・三角形・厳密平面・AABB・フラット BVH を永続 `DevBuf` へ **1 回だけアップロード**し、以後の 3 つの厳密カーネルを再転送ゼロで実行する：
+1. `k_loc_collide_count` / `k_loc_collide_write`（2 パス動的出力、CPU と同一の `KRISITE_HD tri_tri_intersect_closed` / `tri_tri_self_intersect_ptr` によりビット完全一致・オーバーフローゼロ）。
+2. `k_loc_edge_isolated`（定理 1 の Lemma 1c 2D 扇＋Lemma 1d Plücker `orient3d` を VRAM 常駐 BVH 上で 1 辺 1 スレッド並列実行）。
+3. `k_loc_classify_rays`（未接触パッチ代表点およびシームパッチ代表点の厳密 SoS `winding_split` を `axis_floor_ceil` 保守 BVH 枝刈り付きで一括実行）。
+
+`KRISITE_ENABLE_CUDA=OFF` ではすべて `false` を返すインラインスタブとなり、ヘッダオンリー・ゼロ依存を維持する。

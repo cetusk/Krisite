@@ -38,6 +38,7 @@
 #include "krisite/geom/plane.hpp"
 #include "krisite/geom/point.hpp"
 #include "krisite/geom/predicates.hpp"
+#include "krisite/gpu/gpu_backend.hpp"
 #include "krisite/mesh/split.hpp"
 #include "krisite/mesh/tri_mesh.hpp"
 #include "krisite/octree/uniform_grid.hpp"
@@ -51,6 +52,8 @@ struct LocalizedOptions {
     bool radial_sort = true;
     bool ray_index = true;
     std::uint32_t ray_index_fine_cells = 32;
+    bool use_gpu = false;
+    std::size_t gpu_min_tris = 2048;
 };
 
 struct LocalizedStats {
@@ -70,6 +73,7 @@ struct LocalizedStats {
     double ms_classify = 0.0;
     double ms_assemble = 0.0;
     double ms_total = 0.0;
+    bool used_gpu = false;
 };
 
 /// 複数の世代 0 整数メッシュ `sources` と任意指示関数 `indicator` に対する
@@ -160,7 +164,93 @@ inline SoupMesh localized_boolean_nary(const std::vector<mesh::TriMesh>& sources
     } else {
         for (std::size_t s = 0; s < n_src; ++s) bvhs[s].build(src_aabb[s]);
     }
-    if (opt.ray_index) {
+    // GPU VRAM 常駐シーンの 1 回アップロード（opt.use_gpu && gpu::available()）
+    bool gpu_ready = false;
+    if (opt.use_gpu && gpu::available() && total_tris >= opt.gpu_min_tris) {
+        std::vector<std::uint32_t> v_off(n_src + 1, 0);
+        std::vector<std::uint32_t> n_off(n_src + 1, 0);
+        std::vector<std::uint32_t> o_off(n_src + 1, 0);
+        std::vector<std::uint8_t> nsi_u8(n_src, 0);
+        for (std::size_t s = 0; s < n_src; ++s) {
+            v_off[s + 1] = v_off[s] + static_cast<std::uint32_t>(sources[s].vertices.size());
+            n_off[s + 1] = n_off[s] + static_cast<std::uint32_t>(bvhs[s].nodes().size());
+            o_off[s + 1] = o_off[s] + static_cast<std::uint32_t>(bvhs[s].order().size());
+            nsi_u8[s] = (s < nsi.size() && nsi[s] != 0) ? 1u : 0u;
+        }
+        std::vector<geom::IPoint> flat_verts;
+        flat_verts.reserve(v_off[n_src]);
+        std::vector<mesh::Tri> flat_tris;
+        flat_tris.reserve(total_tris);
+        std::vector<geom::PlaneD> flat_planes;
+        flat_planes.reserve(total_tris);
+        std::vector<geom::detail::PlaneApprox> flat_papprox;
+        flat_papprox.reserve(total_tris);
+        std::vector<std::uint8_t> flat_degen;
+        flat_degen.reserve(total_tris);
+        std::vector<gpu::GpuTriAabb> flat_aabbs;
+        flat_aabbs.reserve(total_tris);
+        std::vector<gpu::GpuBvhNode> flat_nodes;
+        flat_nodes.reserve(n_off[n_src]);
+        std::vector<std::uint32_t> flat_order;
+        flat_order.reserve(o_off[n_src]);
+
+        for (std::size_t s = 0; s < n_src; ++s) {
+            flat_verts.insert(flat_verts.end(), sources[s].vertices.begin(),
+                              sources[s].vertices.end());
+            flat_tris.insert(flat_tris.end(), sources[s].triangles.begin(),
+                             sources[s].triangles.end());
+            flat_planes.insert(flat_planes.end(), src_planes[s].begin(), src_planes[s].end());
+            flat_papprox.insert(flat_papprox.end(), src_papprox[s].begin(), src_papprox[s].end());
+            flat_degen.insert(flat_degen.end(), src_degen[s].begin(), src_degen[s].end());
+            for (const auto& bx : src_aabb[s]) {
+                flat_aabbs.push_back(gpu::GpuTriAabb{
+                    {static_cast<std::int32_t>(bx.lo[0]), static_cast<std::int32_t>(bx.lo[1]),
+                     static_cast<std::int32_t>(bx.lo[2])},
+                    {static_cast<std::int32_t>(bx.hi[0]), static_cast<std::int32_t>(bx.hi[1]),
+                     static_cast<std::int32_t>(bx.hi[2])}});
+            }
+            for (const auto& nd : bvhs[s].nodes()) {
+                flat_nodes.push_back(gpu::GpuBvhNode{{static_cast<std::int32_t>(nd.box.lo[0]),
+                                                      static_cast<std::int32_t>(nd.box.lo[1]),
+                                                      static_cast<std::int32_t>(nd.box.lo[2])},
+                                                     {static_cast<std::int32_t>(nd.box.hi[0]),
+                                                      static_cast<std::int32_t>(nd.box.hi[1]),
+                                                      static_cast<std::int32_t>(nd.box.hi[2])},
+                                                     nd.left,
+                                                     nd.right,
+                                                     nd.begin,
+                                                     nd.end});
+            }
+            flat_order.insert(flat_order.end(), bvhs[s].order().begin(), bvhs[s].order().end());
+        }
+
+        gpu::GpuLocalizedScene gscene{};
+        gscene.n_src = static_cast<std::uint32_t>(n_src);
+        gscene.src_vert_off = v_off.data();
+        gscene.src_tri_off = src_off.data();
+        gscene.src_node_off = n_off.data();
+        gscene.src_order_off = o_off.data();
+        gscene.nsi = nsi_u8.data();
+        gscene.verts = flat_verts.data();
+        gscene.n_verts = flat_verts.size();
+        gscene.tris = flat_tris.data();
+        gscene.n_tris = flat_tris.size();
+        gscene.planes = flat_planes.data();
+        gscene.papprox = flat_papprox.data();
+        gscene.degen = flat_degen.data();
+        gscene.aabbs = flat_aabbs.data();
+        gscene.bvh_nodes = flat_nodes.data();
+        gscene.n_bvh_nodes = flat_nodes.size();
+        gscene.bvh_order = flat_order.data();
+        gscene.n_bvh_order = flat_order.size();
+        gpu_ready = gpu::localized_upload_scene(gscene);
+        st.used_gpu = gpu_ready;
+    }
+
+    bool ray_index_built = false;
+    auto ensure_ray_index = [&]() {
+        if (ray_index_built || !opt.ray_index) return;
+        ray_index_built = true;
         const std::size_t n_ri = n_src * 3;
         auto build_ri = [&](std::size_t idx, unsigned) {
             const std::size_t s = idx / 3;
@@ -175,13 +265,15 @@ inline SoupMesh localized_boolean_nary(const std::vector<mesh::TriMesh>& sources
         } else {
             for (std::size_t idx = 0; idx < n_ri; ++idx) build_ri(idx, 0u);
         }
-    }
+    };
+    // GPU 非使用時は前処理で RayIndex を構築（GPU 使用時は VRAM 常駐 BVH を使うため不要）
+    if (!gpu_ready) ensure_ray_index();
 
     auto make_ray_sup = [&](std::size_t i2) -> RaySupport {
         RaySupport rs{};
         rs.planes = src_planes[i2].data();
         rs.prefilter = true;
-        if (opt.ray_index) {
+        if (ray_index_built) {
             for (int ax = 0; ax < 3; ++ax) {
                 if (ray_index[i2][ax].ready()) rs.index[ax] = &ray_index[i2][ax];
             }
@@ -190,7 +282,7 @@ inline SoupMesh localized_boolean_nary(const std::vector<mesh::TriMesh>& sources
     };
     st.ms_prep = lap(t_stage);
 
-    // ---- 2. 厳密閉集合 広域+狭域衝突判定（並列）----
+    // ---- 2. 厳密閉集合 広域+狭域衝突判定（VRAM 常駐 GPU または並列 CPU）----
     struct ColliderRef {
         std::uint32_t src;
         std::uint32_t tri;
@@ -198,63 +290,85 @@ inline SoupMesh localized_boolean_nary(const std::vector<mesh::TriMesh>& sources
     };
     std::vector<std::vector<ColliderRef>> colliders(total_tris);
 
-    auto collide_one = [&](std::size_t gti, unsigned) {
-        // gti -> (s, ti)
-        std::size_t s = 0;
-        while (s + 1 < n_src && gti >= src_off[s + 1]) ++s;
-        const std::uint32_t ti = static_cast<std::uint32_t>(gti - src_off[s]);
-        if (src_degen[s][ti] != 0) return;
-
-        const mesh::TriMesh& mA = sources[s];
-        const mesh::Tri& tA = mA.triangles[ti];
-        const geom::IPoint a[3] = {mA.vertices[tA[0]], mA.vertices[tA[1]], mA.vertices[tA[2]]};
-        const geom::PlaneD& plA = src_planes[s][ti];
-        const geom::detail::PlaneApprox& apA = src_papprox[s][ti];
-        const octree::Aabb& boxA = src_aabb[s][ti];
-
-        std::vector<ColliderRef> hits;
-        // 異ソースとの厳密閉交差
-        for (std::size_t s2 = 0; s2 < n_src; ++s2) {
-            if (s2 == s) continue;
-            if (sources[s2].triangles.empty()) continue;
-            const mesh::TriMesh& mB = sources[s2];
-            bvhs[s2].query_overlaps(boxA, [&](std::uint32_t tj) {
-                if (src_degen[s2][tj] != 0) return;
-                const mesh::Tri& tB = mB.triangles[tj];
-                const geom::IPoint b[3] = {mB.vertices[tB[0]], mB.vertices[tB[1]],
-                                           mB.vertices[tB[2]]};
-                const detail::TriTriRel rel = detail::tri_tri_intersect_closed(
-                    a, plA, apA, b, src_planes[s2][tj], src_papprox[s2][tj]);
-                if (rel != detail::TriTriRel::Disjoint) {
-                    hits.push_back(ColliderRef{static_cast<std::uint32_t>(s2), tj, rel});
+    bool gpu_collided = false;
+    if (gpu_ready) {
+        std::vector<std::uint32_t> hit_off;
+        std::vector<gpu::GpuColliderHit> hits;
+        if (gpu::localized_collide_uploaded(&hit_off, &hits)) {
+            gpu_collided = true;
+            for (std::size_t gti = 0; gti < total_tris; ++gti) {
+                const std::uint32_t b = hit_off[gti];
+                const std::uint32_t e = hit_off[gti + 1];
+                if (b == e) continue;
+                auto& dst = colliders[gti];
+                dst.reserve(e - b);
+                for (std::uint32_t k = b; k < e; ++k) {
+                    dst.push_back(ColliderRef{hits[k].src, hits[k].tri,
+                                              static_cast<detail::TriTriRel>(hits[k].rel)});
                 }
-            });
+                std::sort(dst.begin(), dst.end(), [](const ColliderRef& x, const ColliderRef& y) {
+                    return std::tie(x.src, x.tri) < std::tie(y.src, y.tri);
+                });
+            }
         }
-        // 同一ソース自己交差（nsi[s] == 0 のとき）
-        const bool is_nsi = (s < nsi.size() && nsi[s] != 0);
-        if (!is_nsi) {
-            bvhs[s].query_overlaps(boxA, [&](std::uint32_t tj) {
-                if (tj == ti || src_degen[s][tj] != 0) return;
-                const detail::TriTriRel rel =
-                    detail::tri_tri_self_intersect(tA, mA.triangles[tj], mA.vertices, plA, apA,
-                                                   src_planes[s][tj], src_papprox[s][tj]);
-                if (rel != detail::TriTriRel::Disjoint) {
-                    hits.push_back(ColliderRef{static_cast<std::uint32_t>(s), tj, rel});
-                }
-            });
-        }
-        if (!hits.empty()) {
-            std::sort(hits.begin(), hits.end(), [](const ColliderRef& x, const ColliderRef& y) {
-                return std::tie(x.src, x.tri) < std::tie(y.src, y.tri);
-            });
-            colliders[gti] = std::move(hits);
-        }
-    };
+    }
 
-    if (nthreads > 1 && total_tris >= 512) {
-        pool.run(total_tris, collide_one);
-    } else {
-        for (std::size_t gti = 0; gti < total_tris; ++gti) collide_one(gti, 0u);
+    if (!gpu_collided) {
+        auto collide_one = [&](std::size_t gti, unsigned) {
+            std::size_t s = 0;
+            while (s + 1 < n_src && gti >= src_off[s + 1]) ++s;
+            const std::uint32_t ti = static_cast<std::uint32_t>(gti - src_off[s]);
+            if (src_degen[s][ti] != 0) return;
+
+            const mesh::TriMesh& mA = sources[s];
+            const mesh::Tri& tA = mA.triangles[ti];
+            const geom::IPoint a[3] = {mA.vertices[tA[0]], mA.vertices[tA[1]], mA.vertices[tA[2]]};
+            const geom::PlaneD& plA = src_planes[s][ti];
+            const geom::detail::PlaneApprox& apA = src_papprox[s][ti];
+            const octree::Aabb& boxA = src_aabb[s][ti];
+
+            std::vector<ColliderRef> hits;
+            for (std::size_t s2 = 0; s2 < n_src; ++s2) {
+                if (s2 == s) continue;
+                if (sources[s2].triangles.empty()) continue;
+                const mesh::TriMesh& mB = sources[s2];
+                bvhs[s2].query_overlaps(boxA, [&](std::uint32_t tj) {
+                    if (src_degen[s2][tj] != 0) return;
+                    const mesh::Tri& tB = mB.triangles[tj];
+                    const geom::IPoint b[3] = {mB.vertices[tB[0]], mB.vertices[tB[1]],
+                                               mB.vertices[tB[2]]};
+                    const detail::TriTriRel rel = detail::tri_tri_intersect_closed(
+                        a, plA, apA, b, src_planes[s2][tj], src_papprox[s2][tj]);
+                    if (rel != detail::TriTriRel::Disjoint) {
+                        hits.push_back(ColliderRef{static_cast<std::uint32_t>(s2), tj, rel});
+                    }
+                });
+            }
+            const bool is_nsi = (s < nsi.size() && nsi[s] != 0);
+            if (!is_nsi) {
+                bvhs[s].query_overlaps(boxA, [&](std::uint32_t tj) {
+                    if (tj == ti || src_degen[s][tj] != 0) return;
+                    const detail::TriTriRel rel =
+                        detail::tri_tri_self_intersect(tA, mA.triangles[tj], mA.vertices, plA, apA,
+                                                       src_planes[s][tj], src_papprox[s][tj]);
+                    if (rel != detail::TriTriRel::Disjoint) {
+                        hits.push_back(ColliderRef{static_cast<std::uint32_t>(s), tj, rel});
+                    }
+                });
+            }
+            if (!hits.empty()) {
+                std::sort(hits.begin(), hits.end(), [](const ColliderRef& x, const ColliderRef& y) {
+                    return std::tie(x.src, x.tri) < std::tie(y.src, y.tri);
+                });
+                colliders[gti] = std::move(hits);
+            }
+        };
+
+        if (nthreads > 1 && total_tris >= 512) {
+            pool.run(total_tris, collide_one);
+        } else {
+            for (std::size_t gti = 0; gti < total_tris; ++gti) collide_one(gti, 0u);
+        }
     }
 
     std::vector<std::uint8_t> is_colliding(total_tris, 0);
@@ -422,17 +536,29 @@ inline SoupMesh localized_boolean_nary(const std::vector<mesh::TriMesh>& sources
                 }
             }
             std::vector<std::uint8_t> ok_p(prim.size(), 0);
-            auto test_p = [&](std::size_t k, unsigned) {
-                const Cand& cb = cands[prim[k]];
-                if (bvhs[s].edge_is_isolated(cb.u, cb.v, cb.t1, cb.t2, m, src_planes[s],
-                                             src_papprox[s], src_degen[s])) {
-                    ok_p[k] = 1;
+            bool gpu_iso_done = false;
+            if (gpu_ready && !prim.empty() && (prim.size() >= 512 || opt.gpu_min_tris <= 64)) {
+                std::vector<gpu::GpuIsoEdge> gedges(prim.size());
+                for (std::size_t k = 0; k < prim.size(); ++k) {
+                    const Cand& cb = cands[prim[k]];
+                    gedges[k] = gpu::GpuIsoEdge{cb.u, cb.v, cb.t1, cb.t2};
                 }
-            };
-            if (nthreads > 1 && prim.size() >= 1024)
-                pool.run(prim.size(), test_p);
-            else
-                for (std::size_t k = 0; k < prim.size(); ++k) test_p(k, 0u);
+                gpu_iso_done = gpu::localized_edge_isolated_uploaded(
+                    static_cast<std::uint32_t>(s), gedges.data(), gedges.size(), ok_p.data());
+            }
+            if (!gpu_iso_done) {
+                auto test_p = [&](std::size_t k, unsigned) {
+                    const Cand& cb = cands[prim[k]];
+                    if (bvhs[s].edge_is_isolated(cb.u, cb.v, cb.t1, cb.t2, m, src_planes[s],
+                                                 src_papprox[s], src_degen[s])) {
+                        ok_p[k] = 1;
+                    }
+                };
+                if (nthreads > 1 && prim.size() >= 1024)
+                    pool.run(prim.size(), test_p);
+                else
+                    for (std::size_t k = 0; k < prim.size(); ++k) test_p(k, 0u);
+            }
             bool any_fail = false;
             for (std::size_t k = 0; k < prim.size(); ++k) {
                 if (ok_p[k])
@@ -458,6 +584,85 @@ inline SoupMesh localized_boolean_nary(const std::vector<mesh::TriMesh>& sources
         // 異ソース成分ごとの w[i2]
         std::vector<std::uint8_t> off_done(nt * n_src, 0);
         std::vector<std::int32_t> off_w(nt * n_src, 0);
+
+        // GPU 常駐 BVH がある場合、未接触パッチ代表点の全レイを 1 回のカーネルで一括評価する
+        if (gpu_ready) {
+            std::vector<std::uint32_t> self_rep(nt, kNoTri);
+            std::vector<std::uint32_t> off_rep(nt, kNoTri);
+            std::vector<std::uint32_t> uniq_reps;
+            std::vector<std::uint8_t> rep_seen(nt, 0);
+            for (std::uint32_t ti : u_tris) {
+                const std::uint32_t rs = self_dsu.find(ti);
+                if (self_rep[rs] == kNoTri) {
+                    self_rep[rs] = ti;
+                    if (!rep_seen[ti]) {
+                        rep_seen[ti] = 1;
+                        uniq_reps.push_back(ti);
+                    }
+                }
+                const std::uint32_t ro = off_dsu.find(ti);
+                if (off_rep[ro] == kNoTri) {
+                    off_rep[ro] = ti;
+                    if (!rep_seen[ti]) {
+                        rep_seen[ti] = 1;
+                        uniq_reps.push_back(ti);
+                    }
+                }
+            }
+            std::vector<gpu::GpuRayQuery> uq;
+            std::vector<std::uint32_t> uq_tri;
+            uq.reserve(uniq_reps.size());
+            uq_tri.reserve(uniq_reps.size());
+            for (std::uint32_t ti : uniq_reps) {
+                const mesh::Tri& tr = m.triangles[ti];
+                const geom::IPoint tv[3] = {m.vertices[tr[0]], m.vertices[tr[1]],
+                                            m.vertices[tr[2]]};
+                const geom::PlaneD& pl = src_planes[s][ti];
+                const geom::Axis dom = detail::tri_dominant_axis(pl);
+                const int ccw_s = (dom == geom::Axis::X)   ? arith::sign(pl.a)
+                                  : (dom == geom::Axis::Y) ? arith::sign(pl.b)
+                                                           : arith::sign(pl.c);
+                detail::HPointVert hv[3] = {
+                    detail::make_hpoint_vert(geom::to_homogeneous(tv[0]), dom, true, tv[0]),
+                    detail::make_hpoint_vert(geom::to_homogeneous(tv[1]), dom, true, tv[1]),
+                    detail::make_hpoint_vert(geom::to_homogeneous(tv[2]), dom, true, tv[2])};
+                geom::HPointD q{};
+                if (detail::try_tri_interior_hpoint(hv[0], hv[1], hv[2], pl, dom, ccw_s, &q)) {
+                    uq.push_back(gpu::GpuRayQuery{q, pl});
+                    uq_tri.push_back(ti);
+                }
+            }
+            if (!uq.empty()) {
+                std::vector<std::int32_t> g_wf(uq.size() * n_src, 0);
+                std::vector<std::int32_t> g_wb(uq.size() * n_src, 0);
+                if (gpu::localized_classify_rays_uploaded(uq.data(), uq.size(), g_wf.data(),
+                                                          g_wb.data())) {
+                    ray_cnt.fetch_add(uq.size() * n_src, std::memory_order_relaxed);
+                    for (std::size_t qi = 0; qi < uq_tri.size(); ++qi) {
+                        const std::uint32_t ti = uq_tri[qi];
+                        const std::uint32_t rs = self_dsu.find(ti);
+                        if (self_rep[rs] == ti && !self_done[rs]) {
+                            self_wout[rs] = g_wf[qi * n_src + s];
+                            self_win[rs] = g_wb[qi * n_src + s];
+                            self_done[rs] = 1;
+                            ++st.untouched_patches;
+                        }
+                        const std::uint32_t ro = off_dsu.find(ti);
+                        if (off_rep[ro] == ti) {
+                            for (std::size_t i2 = 0; i2 < n_src; ++i2) {
+                                if (i2 == s) continue;
+                                const std::size_t slot = static_cast<std::size_t>(ro) * n_src + i2;
+                                if (!off_done[slot]) {
+                                    off_w[slot] = g_wf[qi * n_src + i2];
+                                    off_done[slot] = 1;
+                                    ++st.untouched_patches;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
 
         std::vector<std::int32_t> wf(n_src), wb(n_src);
         for (std::uint32_t ti : u_tris) {
@@ -560,22 +765,33 @@ inline SoupMesh localized_boolean_nary(const std::vector<mesh::TriMesh>& sources
         }
     }
 
-    // 4b. 横断衝突ペアの厳密交差線分抽出（`tri_tri_segment_exact`）
-    //     事前に相手の支持平面も table に登録済みなので `table` は以降 read-only で完全並列可!
+    // 4b. 横断衝突ペアの厳密交差線分抽出 + 並列 2D 厳密 CDT + シームパッチ代表点構築
     st.active_planes = plane_works.size();
     std::vector<std::vector<EmittedTri>> plane_emits(plane_works.size());
     std::atomic<std::size_t> cdt_sub_cnt{0};
     std::atomic<std::size_t> seam_patch_cnt{0};
 
-    auto process_plane = [&](std::size_t wi, unsigned) {
+    struct PlaneCdtData {
+        detail::CdtResult cdt;
+        std::vector<std::uint32_t> tri_root;
+        std::vector<std::uint32_t> roots;
+        std::vector<geom::HPointD> rep_q;
+        std::vector<std::uint8_t> rep_have_h;
+        std::vector<detail::HPointWide> rep_bw;
+        geom::PlaneD pl_sup{};
+    };
+    std::vector<PlaneCdtData> plane_cdts(plane_works.size());
+
+    auto run_plane_cdt = [&](std::size_t wi, unsigned) {
         PlaneWork& pw = plane_works[wi];
+        PlaneCdtData& pd = plane_cdts[wi];
         const geom::PlaneD& pl_sup = table.at(pw.sup);
+        pd.pl_sup = pl_sup;
         const geom::Axis dom = detail::tri_dominant_axis(pl_sup);
         const int ccw_s = (dom == geom::Axis::X)   ? arith::sign(pl_sup.a)
                           : (dom == geom::Axis::Y) ? arith::sign(pl_sup.b)
                                                    : arith::sign(pl_sup.c);
 
-        // この平面上の全衝突三角形の横断交差線分を収集
         std::vector<detail::CdtConstraintSeg> all_segs = pw.raw_segs;
         for (const auto& [sA, tiA] : pw.tri_refs) {
             const std::size_t gA = src_off[sA] + tiA;
@@ -594,26 +810,32 @@ inline SoupMesh localized_boolean_nary(const std::vector<mesh::TriMesh>& sources
                 const mesh::Tri& tB = mB.triangles[cr.tri];
                 const geom::IPoint b[3] = {mB.vertices[tB[0]], mB.vertices[tB[1]],
                                            mB.vertices[tB[2]]};
-                geom::HPointD p0{}, p1{};
-                if (detail::tri_tri_segment_exact(a, plA, apA, b, src_planes[cr.src][cr.tri],
-                                                  src_papprox[cr.src][cr.tri], &p0, &p1)) {
+                geom::LpiPoint l0{}, l1{};
+                bool ip0_flag = false, ip1_flag = false;
+                geom::IPoint ip0_v{}, ip1_v{};
+                if (detail::tri_tri_segment_lpi(a, plA, apA, b, src_planes[cr.src][cr.tri],
+                                                src_papprox[cr.src][cr.tri], &l0, &l1, &ip0_flag,
+                                                &ip0_v, &ip1_flag, &ip1_v)) {
                     detail::CdtConstraintSeg cs;
-                    cs.p0 = p0;
-                    cs.p1 = p1;
+                    cs.lpi0 = l0;
+                    cs.lpi1 = l1;
+                    cs.p0_ip = ip0_flag;
+                    cs.p1_ip = ip1_flag;
+                    cs.ip0 = ip0_v;
+                    cs.ip1 = ip1_v;
+                    cs.p0_lpi = !ip0_flag;
+                    cs.p1_lpi = !ip1_flag;
                     cs.cut_plane = supB;
                     all_segs.push_back(cs);
                 }
             }
         }
 
-        // 厳密 2D 制約付き三角形分割
-        const detail::CdtResult cdt =
-            detail::build_cdt_2d_on_plane(pl_sup, table, pw.orig_tris, all_segs);
-        const std::size_t n_sub = cdt.tris.size();
+        pd.cdt = detail::build_cdt_2d_on_plane(pl_sup, table, pw.orig_tris, all_segs);
+        const std::size_t n_sub = pd.cdt.tris.size();
         if (n_sub == 0) return;
         cdt_sub_cnt.fetch_add(n_sub, std::memory_order_relaxed);
 
-        // 非拘束辺で隣接する部分三角形をシームパッチ DSU に結合（同じ巻き数保証）
         detail::PatchDsu pdsu(n_sub);
         struct EdgeRef {
             std::uint32_t u, v, tri;
@@ -622,9 +844,9 @@ inline SoupMesh localized_boolean_nary(const std::vector<mesh::TriMesh>& sources
         non_const.reserve(n_sub * 3);
         for (std::uint32_t t = 0; t < static_cast<std::uint32_t>(n_sub); ++t) {
             for (int k = 0; k < 3; ++k) {
-                if ((cdt.tri_const_mask[t] & (1u << k)) != 0) continue;
-                std::uint32_t u = cdt.tris[t][k];
-                std::uint32_t v = cdt.tris[t][(k + 1) % 3];
+                if ((pd.cdt.tri_const_mask[t] & (1u << k)) != 0) continue;
+                std::uint32_t u = pd.cdt.tris[t][k];
+                std::uint32_t v = pd.cdt.tris[t][(k + 1) % 3];
                 if (u > v) std::swap(u, v);
                 non_const.push_back(EdgeRef{u, v, t});
             }
@@ -638,20 +860,20 @@ inline SoupMesh localized_boolean_nary(const std::vector<mesh::TriMesh>& sources
             }
         }
 
-        // シームパッチごとに面積最大の代表部分三角形を選び 1 回だけ厳密分類
+        pd.tri_root.resize(n_sub);
         std::vector<std::uint32_t> best_tri(n_sub, 0xFFFFFFFFu);
         std::vector<double> best_area(n_sub, -1.0);
-        std::vector<std::uint32_t> roots;
         for (std::uint32_t t = 0; t < static_cast<std::uint32_t>(n_sub); ++t) {
             const std::uint32_t r = pdsu.find(t);
-            const auto& tv = cdt.tris[t];
-            const auto& v0 = cdt.verts[tv[0]];
-            const auto& v1 = cdt.verts[tv[1]];
-            const auto& v2 = cdt.verts[tv[2]];
+            pd.tri_root[t] = r;
+            const auto& tv = pd.cdt.tris[t];
+            const auto& v0 = pd.cdt.verts[tv[0]];
+            const auto& v1 = pd.cdt.verts[tv[1]];
+            const auto& v2 = pd.cdt.verts[tv[2]];
             const double area =
                 std::abs((v1.u - v0.u) * (v2.v - v0.v) - (v1.v - v0.v) * (v2.u - v0.u));
             if (best_tri[r] == 0xFFFFFFFFu) {
-                roots.push_back(r);
+                pd.roots.push_back(r);
                 best_tri[r] = t;
                 best_area[r] = area;
             } else if (area > best_area[r]) {
@@ -659,86 +881,160 @@ inline SoupMesh localized_boolean_nary(const std::vector<mesh::TriMesh>& sources
                 best_area[r] = area;
             }
         }
-        seam_patch_cnt.fetch_add(roots.size(), std::memory_order_relaxed);
+        seam_patch_cnt.fetch_add(pd.roots.size(), std::memory_order_relaxed);
 
-        // 0 = discard, +1 = keep canonical CCW (pl_sup), -1 = keep flipped (-pl_sup)
-        std::vector<std::int8_t> comp_emit(n_sub, 0);
-        std::vector<std::int32_t> wf(n_src), wb(n_src);
-        for (std::uint32_t r : roots) {
-            const std::uint32_t rt = best_tri[r];
-            const auto& tv = cdt.tris[rt];
-            const auto& v0 = cdt.verts[tv[0]];
-            const auto& v1 = cdt.verts[tv[1]];
-            const auto& v2 = cdt.verts[tv[2]];
+        const std::size_t nr = pd.roots.size();
+        pd.rep_q.resize(nr);
+        pd.rep_have_h.assign(nr, 0);
+        pd.rep_bw.resize(nr);
+        for (std::size_t ri = 0; ri < nr; ++ri) {
+            const std::uint32_t rt = best_tri[pd.roots[ri]];
+            const auto& tv = pd.cdt.tris[rt];
+            const auto& v0 = pd.cdt.verts[tv[0]];
+            const auto& v1 = pd.cdt.verts[tv[1]];
+            const auto& v2 = pd.cdt.verts[tv[2]];
             geom::HPointD q{};
-            const bool have_h = detail::try_tri_interior_hpoint(v0, v1, v2, pl_sup, dom, ccw_s, &q);
-            detail::HPointWide bw{};
-            if (!have_h) {
-                bw = detail::exact_barycenter_wide(v0.h, v1.h, v2.h);
+            if (detail::try_tri_interior_hpoint(v0, v1, v2, pl_sup, dom, ccw_s, &q)) {
+                pd.rep_q[ri] = q;
+                pd.rep_have_h[ri] = 1;
+            } else {
+                pd.rep_bw[ri] = detail::exact_barycenter_wide(v0.h, v1.h, v2.h);
                 wide_cnt.fetch_add(1, std::memory_order_relaxed);
             }
-            for (std::size_t i2 = 0; i2 < n_src; ++i2) {
-                int wo = 0, cf = 0, cb = 0;
-                if (have_h) {
-                    winding_split(sources[i2], q, pl_sup, &wo, &cf, &cb, make_ray_sup(i2));
-                } else {
-                    detail::winding_split_wide(sources[i2], bw, pl_sup, src_planes[i2], &wo, &cf,
-                                               &cb);
-                }
-                ray_cnt.fetch_add(1, std::memory_order_relaxed);
-                wf[i2] = wo + cf;
-                wb[i2] = wo + cb;
-            }
-            const bool in_f = indicator.eval(wf);
-            const bool in_b = indicator.eval(wb);
-            if (!in_f && in_b)
-                comp_emit[r] = +1;
-            else if (in_f && !in_b)
-                comp_emit[r] = -1;
-        }
-
-        geom::PlaneD pl_neg = pl_sup;
-        pl_neg.a = arith::neg(pl_neg.a);
-        pl_neg.b = arith::neg(pl_neg.b);
-        pl_neg.c = arith::neg(pl_neg.c);
-        pl_neg.d = arith::neg(pl_neg.d);
-
-        auto& out_vec = plane_emits[wi];
-        for (std::uint32_t t = 0; t < static_cast<std::uint32_t>(n_sub); ++t) {
-            const std::int8_t dir = comp_emit[pdsu.find(t)];
-            if (dir == 0) continue;
-            const auto& tv = cdt.tris[t];
-            const auto& v0 = cdt.verts[tv[0]];
-            const auto& v1 = cdt.verts[tv[1]];
-            const auto& v2 = cdt.verts[tv[2]];
-            EmittedTri et;
-            et.src = static_cast<int>(cdt.tri_rep_src[t]);
-            et.tag = cdt.tri_rep_tag[t];
-            if (dir > 0) {
-                et.v = {v0.h, v1.h, v2.h};
-                et.is_ip = {v0.is_ipoint, v1.is_ipoint, v2.is_ipoint};
-                et.ip = {v0.ip, v1.ip, v2.ip};
-                et.outward_plane = pl_sup;
-            } else {
-                et.v = {v0.h, v2.h, v1.h};
-                et.is_ip = {v0.is_ipoint, v2.is_ipoint, v1.is_ipoint};
-                et.ip = {v0.ip, v2.ip, v1.ip};
-                et.outward_plane = pl_neg;
-            }
-            out_vec.push_back(et);
         }
     };
 
-    if (nthreads > 1 && plane_works.size() >= 16) {
-        pool.run(plane_works.size(), process_plane);
+    if (nthreads > 1 && plane_works.size() >= 8) {
+        pool.run(plane_works.size(), run_plane_cdt, 1);
     } else {
-        for (std::size_t wi = 0; wi < plane_works.size(); ++wi) process_plane(wi, 0u);
+        for (std::size_t wi = 0; wi < plane_works.size(); ++wi) run_plane_cdt(wi, 0u);
     }
-    st.cdt_subtris = cdt_sub_cnt.load();
-    st.seam_patches = seam_patch_cnt.load();
-    st.raycasts = ray_cnt.load();
-    st.wide_bary_fallbacks = wide_cnt.load();
     st.ms_cdt = lap(t_stage);
+
+    // ---- 5. シームパッチ一括厳密巻き数分類（VRAM 常駐 GPU または並列 CPU）----
+    struct SeamJob {
+        std::uint32_t wi;
+        std::uint32_t ri;
+        std::uint32_t qidx;  // 0xFFFFFFFFu == wide_bary CPU fallback
+    };
+    std::vector<SeamJob> jobs;
+    std::vector<gpu::GpuRayQuery> h_queries;
+    for (std::size_t wi = 0; wi < plane_cdts.size(); ++wi) {
+        const auto& pd = plane_cdts[wi];
+        for (std::size_t ri = 0; ri < pd.roots.size(); ++ri) {
+            if (pd.rep_have_h[ri]) {
+                const std::uint32_t qidx = static_cast<std::uint32_t>(h_queries.size());
+                h_queries.push_back(gpu::GpuRayQuery{pd.rep_q[ri], pd.pl_sup});
+                jobs.push_back(
+                    SeamJob{static_cast<std::uint32_t>(wi), static_cast<std::uint32_t>(ri), qidx});
+            } else {
+                jobs.push_back(SeamJob{static_cast<std::uint32_t>(wi),
+                                       static_cast<std::uint32_t>(ri), 0xFFFFFFFFu});
+            }
+        }
+    }
+
+    const std::size_t n_hq = h_queries.size();
+    std::vector<std::int32_t> hq_wf(n_hq * n_src, 0);
+    std::vector<std::int32_t> hq_wb(n_hq * n_src, 0);
+    bool gpu_cls_done = false;
+    if (gpu_ready && n_hq > 0 && (n_hq * n_src >= 256 || opt.gpu_min_tris <= 64)) {
+        gpu_cls_done = gpu::localized_classify_rays_uploaded(h_queries.data(), n_hq, hq_wf.data(),
+                                                             hq_wb.data());
+        if (gpu_cls_done) {
+            ray_cnt.fetch_add(n_hq * n_src, std::memory_order_relaxed);
+        }
+    }
+    if (!gpu_cls_done && n_hq > 0) {
+        if (n_hq * n_src >= 64) ensure_ray_index();
+        auto eval_hq = [&](std::size_t qi, unsigned) {
+            const auto& q = h_queries[qi];
+            for (std::size_t i2 = 0; i2 < n_src; ++i2) {
+                int wo = 0, cf = 0, cb = 0;
+                winding_split(sources[i2], q.pt, q.ref, &wo, &cf, &cb, make_ray_sup(i2));
+                hq_wf[qi * n_src + i2] = wo + cf;
+                hq_wb[qi * n_src + i2] = wo + cb;
+            }
+            ray_cnt.fetch_add(n_src, std::memory_order_relaxed);
+        };
+        if (nthreads > 1 && n_hq >= 16) {
+            pool.run(n_hq, eval_hq);
+        } else {
+            for (std::size_t qi = 0; qi < n_hq; ++qi) eval_hq(qi, 0u);
+        }
+    }
+
+    // 平面ごとのシームパッチ決定と出力三角形の生成
+    std::vector<std::vector<std::int8_t>> plane_root_emit(plane_cdts.size());
+    for (std::size_t wi = 0; wi < plane_cdts.size(); ++wi) {
+        plane_root_emit[wi].assign(plane_cdts[wi].cdt.tris.size(), 0);
+    }
+    std::vector<std::int32_t> wf_tmp(n_src), wb_tmp(n_src);
+    for (const SeamJob& jb : jobs) {
+        const auto& pd = plane_cdts[jb.wi];
+        const std::uint32_t r = pd.roots[jb.ri];
+        if (jb.qidx != 0xFFFFFFFFu) {
+            for (std::size_t i2 = 0; i2 < n_src; ++i2) {
+                wf_tmp[i2] = hq_wf[static_cast<std::size_t>(jb.qidx) * n_src + i2];
+                wb_tmp[i2] = hq_wb[static_cast<std::size_t>(jb.qidx) * n_src + i2];
+            }
+        } else {
+            for (std::size_t i2 = 0; i2 < n_src; ++i2) {
+                int wo = 0, cf = 0, cb = 0;
+                detail::winding_split_wide(sources[i2], pd.rep_bw[jb.ri], pd.pl_sup, src_planes[i2],
+                                           &wo, &cf, &cb);
+                wf_tmp[i2] = wo + cf;
+                wb_tmp[i2] = wo + cb;
+            }
+            ray_cnt.fetch_add(n_src, std::memory_order_relaxed);
+        }
+        const bool in_f = indicator.eval(wf_tmp);
+        const bool in_b = indicator.eval(wb_tmp);
+        if (in_f != in_b) {
+            plane_root_emit[jb.wi][r] =
+                in_f ? static_cast<std::int8_t>(-1) : static_cast<std::int8_t>(+1);
+        }
+    }
+
+    for (std::size_t wi = 0; wi < plane_cdts.size(); ++wi) {
+        const auto& pd = plane_cdts[wi];
+        const std::size_t n_sub = pd.cdt.tris.size();
+        if (n_sub == 0) continue;
+        const auto& comp_emit = plane_root_emit[wi];
+        auto& emit = plane_emits[wi];
+        emit.reserve(n_sub);
+        const geom::PlaneD neg_pl{arith::neg(pd.pl_sup.a), arith::neg(pd.pl_sup.b),
+                                  arith::neg(pd.pl_sup.c), arith::neg(pd.pl_sup.d)};
+        for (std::size_t t = 0; t < n_sub; ++t) {
+            const std::int8_t dir = comp_emit[pd.tri_root[t]];
+            if (dir == 0) continue;
+            const auto& tv = pd.cdt.tris[t];
+            EmittedTri et{};
+            if (dir > 0) {
+                for (int k = 0; k < 3; ++k) {
+                    et.v[k] = pd.cdt.verts[tv[k]].h;
+                    et.is_ip[k] = pd.cdt.verts[tv[k]].is_ipoint;
+                    et.ip[k] = pd.cdt.verts[tv[k]].ip;
+                }
+                et.outward_plane = pd.pl_sup;
+            } else {
+                const int ord[3] = {0, 2, 1};
+                for (int k = 0; k < 3; ++k) {
+                    et.v[k] = pd.cdt.verts[tv[ord[k]]].h;
+                    et.is_ip[k] = pd.cdt.verts[tv[ord[k]]].is_ipoint;
+                    et.ip[k] = pd.cdt.verts[tv[ord[k]]].ip;
+                }
+                et.outward_plane = neg_pl;
+            }
+            emit.push_back(et);
+        }
+    }
+
+    st.cdt_subtris = cdt_sub_cnt.load(std::memory_order_relaxed);
+    st.seam_patches = seam_patch_cnt.load(std::memory_order_relaxed);
+    st.raycasts = ray_cnt.load(std::memory_order_relaxed);
+    st.wide_bary_fallbacks = wide_cnt.load(std::memory_order_relaxed);
+    st.ms_classify = lap(t_stage);
 
     // ---- 5. 大域頂点重複排除 & 閉 2-多様体接触分裂（split_contacts）----
     std::size_t est_tris = untouched_emit.size();

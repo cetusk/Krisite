@@ -35,7 +35,7 @@ $T$ は閉集合として $B$ と完全に交わらない（$T \cap B = \emptyse
 
 ---
 
-## Step 2（次段）: Collision-Localized Exact Engine（衝突局所化・非衝突ゼロ分割）
+## Step 2（実装・検証済 / PR #102）: Collision-Localized Exact Engine（衝突局所化・非衝突ゼロ分割）
 
 1. **広域衝突抽出（整数 BVH / GPU LBVH）**: 実際に交差する約 5〜8% の三角形ペアのみを抽出。
 2. **非衝突 92% の無加工素通し**: 八分木壁クリップ・`HPointD` 化・T 頂点索引・再三角形化を一切行わず、`IPoint` と既存多様体位相を保持。
@@ -44,7 +44,7 @@ $T$ は閉集合として $B$ と完全に交わらない（$T \cap B = \emptyse
 
 ---
 
-## Step 3（次段）: 3 階層ハイブリッド頂点（`IPoint`/`LPI`/`TPI`）＋ VRAM 常駐 GPU
+## Step 3（実装・検証済 / PR #103）: 3 階層ハイブリッド頂点（`IPoint`/`LPI`/`TPI`）＋ VRAM 常駐 GPU
 
 - **Tier 0 (`IPoint`) / Tier 1 (`LPI`, 2 リム `__int128` 述語) / Tier 2 (`TPI`, 現行 `HPointD`)**: 通常交点の 99% を占める辺×平面交点を `LPI` で高速評価しつつ、連鎖 CSG では常に原入力 3 平面由来へ正規化して代数次数の発散を完全に防ぐ。
 - **ハイブリッド自動ルータ**: 通常メッシュは新エンジン（高密度共平面 `DenseLeaf` 等は実績ある現行八分木＋2 パス GPU multicut へ自動委譲）。
@@ -74,3 +74,10 @@ $$C(i) = \{ j \in \mathcal{T} \mid \text{source}(j) \ne \text{source}(i) \text{ 
 2. 幅 $< 2^{-b}$ の極薄スリバーに対しては、厳密有理重心
    $$B = \frac{v_0 W_1 W_2 + v_1 W_0 W_2 + v_2 W_0 W_1}{3 W_0 W_1 W_2}$$
    （分母 $9b+8$ bit・分子 $10b+9$ bit、$b=26$ でも固定幅 6 リムでスタック完結）を用いることで、すべての非退化部分三角形で 100% 厳密な相対内部点による `winding_split` を保証する。 $\square$
+
+### 2.3 ステップ 3 の厳密数学定理（3-Tier LPI・適応 Auto ルーター・VRAM 常駐 CUDA）
+
+- **定理 7A（Tier-1 LPI 厳密同次交点）**: 整数辺 $(u,v)$ と横断平面 $\Pi: N\cdot x + d = 0$（$d_0 = N\cdot u + d$, $d_1 = N\cdot v + d$, $W = d_1 - d_0 \ne 0$）に対し $P_{\mathrm{LPI}} = (d_1 u - d_0 v;\; d_1 - d_0)$ は $\Pi$ 上に厳密乗載しかつ直線 $(u,v)$ と共線（`intersect3` と 100% 有理一致）。Lean 4 `thm7a_lpi_exact_incidence_and_collinearity` 検証済。
+- **定理 7B（2-Limb 128-Bit オーバーフロー不在）**: $b \in \{21, 26\}$ に対し $|W| < 2^{3b+4} \le 2^{82} < 2^{127}$、$|X,Y,Z| < 2^{4b+5} \le 2^{109} < 2^{127}$。`LpiPoint` (`fixed_int<2>`) と `orient2d_lll` は常にオーバーフローしない。Lean 4 `thm7b_lpi_bitwidth_no_overflow` 検証済。
+- **定理 8（適応ハイブリッド Auto ルーターの厳密同値性）**: 軽量 AABB 密度プローブ（最大 512 三角形、$<8\,\text{ms}$）により、一般曲面/CAD は `Localized` へ直送し、`DenseLeaf` のような極端高密度共平面のみ `Octree + 2-pass GPU multicut` へ自動委譲。両エンジンとも厳密解を返すため `boolean_mesh_auto` は全入力で厳密同値。Lean 4 `thm8_auto_router_sound` 検証済。
+- **VRAM 常駐 CUDA パイプライン（`src/gpu/cuda_localized.cu`）**: 多ソース幾何・厳密平面・フラット BVH を 1 回だけ VRAM へ常駐アップロードし、3 カーネル（`k_loc_collide` 2 パス動的出力、`k_loc_edge_isolated` 定理 1、`k_loc_classify_rays` 未接触＋シーム代表点厳密 SoS）を実行。`KRISITE_ENABLE_CUDA=OFF` では 100% ヘッダオンリー維持、ON 時は CPU == GPU ビット完全一致（`EX=1` / `MF=1`）。

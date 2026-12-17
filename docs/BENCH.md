@@ -3560,3 +3560,27 @@ CP1 500 対から均等抽出した層化 50 対（2K〜196K 三角形/対、Uni
 | `Torus100K_adapt` | 102,400 | 428 (0.4%) | 8,324.4 ms | 5,706.7 ms | **317.4 ms** | **26.22×** | **17.98×** | 1,037,106 → **100,598** (10.3×) | `MF=1` / `3.9e-14` |
 | `Chain3_(A∪B)\C` | 23,960 | 1,380 (5.8%) | 2,362.3 ms | 1,422.1 ms | **85.2 ms** | **27.73×** | **16.69×** | 94,388 → **12,506** (7.5×) | `MF=1` / `1.9e-14` |
 | `SelfIntersect_Diff` | 3,980 | 246 (6.2%) | 219.1 ms | 166.3 ms | **26.5 ms** | **8.26×** | **6.27×** | 7,556 → **2,002** (3.8×) | `MF=1` / `3.6e-15` |
+
+
+---
+
+## Step 3 3-Tier LPI + 適応型 `Auto` ルーター + VRAM 常駐 CUDA バックエンド（`feat/step3-hybrid-gpu`, 2026-12-17）
+
+**測定環境**: Google Colab（NVIDIA Tesla T4 `sm_75` 15,360 MiB + 2 vCPU、`g++ 13.3.0 -O3 -ffp-contract=off`、`nvcc 13.0.88 --fmad=false`、`b=26`、3 回中央値）。
+
+- **実装**:
+  1. **3-Tier ハイブリッド厳密頂点**（`include/krisite/geom/hybrid_point.hpp`）: Tier-0 `IPoint` / Tier-1 `LpiPoint`（2-limb 128-bit、`lpi_from_edge_plane`・`orient2d_lll`・`cmp_lpi`）/ Tier-2 `HPointD`（`TPI`）。Lean 4 定理 7A・7B 検証済み。
+  2. **適応型 `Auto` ルーター**（`include/krisite/csg/engine_router.hpp`）: 高速 AABB 密度プローブ（$< 8\,\text{ms}$）で一般曲面/CAD は `Localized` へ直送、極端高密度共平面（`DenseLeaf` 等）は `Octree + GPU` へ自動委譲。Lean 4 定理 8 検証済み（全 16/16 定理 0 `sorry`・0 カスタム公理）。
+  3. **VRAM 常駐 CUDA カーネル**（`src/gpu/cuda_localized.cu`）: 1 回アップロードで `k_loc_collide`（2 パス動的出力）・`k_loc_edge_isolated`（定理 1）・`k_loc_classify_rays`（未接触パッチ＋シームパッチ一括厳密 SoS）を実行。全ワークロードで **CPU == GPU ハッシュ 100% ビット完全一致（`EX=1`）・`MF=1/1`**。
+
+| ケース (`b=26`, Tesla T4) | 入力面数 | Octree+T4 GPU | Step 3 LocCPU (LPI) | **Step 3 LocGPU (VRAM 常駐)** | **vs Octree+GPU** | **LocGPU vs LocCPU** | 出力面数 | 厳密性 / 位相 |
+|---|---:|---:|---:|---:|---:|---:|---:|---|
+| `Box2` | 24 | 1.9 ms | **0.9 ms** | 1.7 ms | 1.12× | 0.53× | 36 | `EX=1` / `MF=1` |
+| `Sphere8K` | 7,920 | 290.6 ms | 44.9 ms | **33.0 ms** | **8.81×** | **1.36×** | 6,648 | `EX=1` / `MF=1` |
+| `Torus20K` | 20,480 | 830.6 ms | 94.5 ms | **61.2 ms** | **13.57×** | **1.54×** | 11,344 | `EX=1` / `MF=1` |
+| `Torus50K` | 51,200 | 1,872.7 ms | 116.5 ms | **65.4 ms** | **28.63×** | **1.78×** | 27,200 | `EX=1` / `MF=1` |
+| `Torus100K` | 102,400 | 3,962.6 ms | 218.4 ms | **108.4 ms** | **36.56×** | **2.01×** | 53,424 | `EX=1` / `MF=1` |
+| **`Torus500K`** | **512,000** | *(>15s)* | 1,561.1 ms | **493.3 ms** | **>30×** | **3.16×** | **261,056** | `EX=1` / `MF=1` |
+| `SelfInt_Diff` (`nsi=0`) | 11,880 | 321.4 ms | 77.7 ms | **64.4 ms** | **4.99×** | **1.21×** | 8,194 | `EX=1` / `MF=1` |
+| `Chain3_30K` (`(A∪B)\C`) | 30,720 | — | 131.1 ms | **94.5 ms** | — | **1.39×** | 17,832 | `EX=1` / `MF=1` |
+| `DenseLeaf_6K` (`Auto`) | 6,000 | — | — | `Auto → Octree+GPU` (probe `7.1 ms`) | 自動委譲 | — | 3,251,480 | `MF=1` |
