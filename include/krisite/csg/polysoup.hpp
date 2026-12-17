@@ -290,6 +290,9 @@ struct PolySoup {
     /// **拒否には使いません。** 該当する 141 対のうち 133 対（94%）は成功します。
     /// **「この入力では起こり得る」を呼び出し側に伝えるだけ**の印です。
     std::vector<std::uint8_t> vm;
+    /// 1 = その source の全 Poly が `sources[s].triangles[tag]` の部分集合（凸併合なし）。
+    /// 既定 0（未検証・凸併合あり・slice キャップ等）は安全側に倒れます。
+    std::vector<std::uint8_t> tag_exact;
     /// 指示関数（§5.2）。**表ではなく関数**
     Indicator indicator;
 
@@ -596,6 +599,7 @@ inline PolySoup from_mesh(const mesh::TriMesh& m, const FromMeshOptions& opt = {
     s.nsi.assign(s.sources.size(), 0);
     s.nnc.assign(s.sources.size(), 0);
     s.vm.assign(s.sources.size(), 0);
+    s.tag_exact.assign(s.sources.size(), (merges == 0) ? 1u : 0u);
     // **検査が通ったときだけ宣言します。** 検査は健全側に倒れる（自己交差の疑いが
     // あれば真を返す）ので、**通ったものは確実に非自己交差**です。
     if (opt.verify_nsi) {
