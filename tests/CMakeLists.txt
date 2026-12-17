@@ -44,6 +44,7 @@ endfunction()
 krisite_add_test(fixed_int      arith/test_fixed_int.cpp)
 krisite_add_test(bitwidth       arith/test_bitwidth.cpp)
 krisite_add_test(predicates     geom/test_predicates.cpp)
+krisite_add_test(insphere       geom/test_insphere.cpp)
 krisite_add_test(degenerate     geom/test_degenerate.cpp)
 krisite_add_test(plane_order    geom/test_plane_order.cpp)
 krisite_add_test(plane_box      geom/test_plane_box.cpp)
@@ -196,6 +197,8 @@ if(KRISITE_GMP_FOUND)
 
     krisite_add_test(radial_gmp     geom/test_radial_gmp.cpp 200000)
     target_link_libraries(radial_gmp PRIVATE krisite_gmp)
+    krisite_add_test(insphere_gmp   geom/test_insphere_gmp.cpp 200000)
+    target_link_libraries(insphere_gmp PRIVATE krisite_gmp)
 
     # §10.3 体積の恒等式。出力の頂点は有理数なので GMP が要る
     # DESIGN-phase5-vertex-level §12.1.1。**同じ .cpp を定義の有無で分ける**。
@@ -222,6 +225,7 @@ if(KRISITE_GMP_FOUND)
     add_test(NAME plane_order_gmp_quick COMMAND plane_order_gmp 3000)
     add_test(NAME plane_box_gmp_quick COMMAND plane_box_gmp 3000)
     add_test(NAME radial_gmp_quick COMMAND radial_gmp 3000)
+    add_test(NAME insphere_gmp_quick COMMAND insphere_gmp 3000)
 endif()
 
 # ---- Manifold 正解器（Apache-2.0、テスト専用）--------------------------------
@@ -741,3 +745,4 @@ endif()
 
 krisite_add_test(localized_oracle csg/test_localized_oracle.cpp)
 krisite_add_test(step3_hybrid csg/test_step3_hybrid.cpp)
+krisite_add_test(delaunay3d delaunay/test_delaunay3d.cpp)

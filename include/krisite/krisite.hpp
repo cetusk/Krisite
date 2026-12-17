@@ -21,6 +21,8 @@
 #include "krisite/csg/query.hpp"
 #include "krisite/csg/soup_boolean.hpp"
 #include "krisite/csg/to_mesh.hpp"
+#include "krisite/delaunay/delaunay3d.hpp"
+#include "krisite/geom/convex_hull.hpp"
 #include "krisite/geom/hybrid_point.hpp"
 #include "krisite/geom/plane.hpp"
 #include "krisite/geom/point.hpp"

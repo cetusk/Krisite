@@ -1,21 +1,23 @@
 # Krisite ロードマップ
 
-**現在地はここが唯一の情報源です。** 各フェーズの詳細仕様は `docs/SPEC-phase<N>.md`、実測値は [`docs/BENCH.md`](BENCH.md) を参照してください。
+**現在地はここが唯一の情報源です。** 各フェーズの詳細仕様は `docs/SPEC-phase<N>.md`、次世代アーキテクチャの形式証明・理論書は [`formal/lean/KrisiteNextGenProofs.lean`](../formal/lean/KrisiteNextGenProofs.lean) / [`docs/THEORY-nextgen-exact.md`](THEORY-nextgen-exact.md)、実測値は [`docs/BENCH.md`](BENCH.md) を参照してください。
 `v0.1.0`（Phase 0–5）までの全経過ログは [`docs/archive/ROADMAP-v0.1.0-history.md`](archive/ROADMAP-v0.1.0-history.md) に保全しています。
 
 ---
 
-## 現在地（2026-12-16）
+## 現在地（2026-12-17）
 
-> **`v0.1.0`〜`v0.3.0` 正式リリース済み、Phase 8（`v0.4.0` GWN）実装・検証完了。**
-> - **CI**: 全 **28/28 ジョブ PASS**（Linux GCC/Clang・macOS arm64 `macos-15`・Windows MSVC、`b=21 / b=26`、GMP 差分 55/55、Manifold 正解器、TSan 0 競合、UBSan/ASan、変異テスト、可搬経路、ベンチマーク基準線）。
-> - **Thingi10K 実データ検証**: CP1 全 500 対（500/500 成功・ビット一致・37.2 分［3.77× 短縮］）、CP2b/CP3 層化検証ビット一致、CP4 本番計測（`boolean` p50 `436.9 ms`、`to_mesh` p50 `153.3 ms`）。
-> - **[EMBER++](https://github.com/cetusk/ember-cpp) `v0.1.0` 同一 VM 比較（CPU `t=8`）**: 全 8/8 ケースで体積相対誤差 ≤ `2.0e-14`・全件厳密多様体出力（MANIFOLD）、スープ速度 **1.54×–7.71×**（`Torus100K` でスープ **6.37×** / 多様体合計 **3.70×**）。
-> - **方針**: 今後は Krisite 本体を主軸に開発を進め、旧「Phase 6+」に混在していた要素を **Krisite 本体（`v0.2.0`〜`v0.4.0`）** と **別プロジェクトへ分離する周辺領域** に再整理しました。
+> **`v0.1.0`〜`v0.4.1` 正式リリース済み。次世代厳密アーキテクチャ Step 1–3（PR #101・#102・#103 `140bc1a`）が全 28/28 CI PASS で `main` へマージ完了。**
+> - **CI**: 全 **28/28 ジョブ PASS**（Linux GCC/Clang・macOS arm64・Windows MSVC、`b=21 / b=26`、GMP 差分、Manifold 正解器、TSan 0 競合、ASan/UBSan、変異テスト、可搬経路、パッケージ配布スモーク、`clang-format 22.1.8` 0 違反）。
+> - **次世代厳密ブール（Step 1–3, `140bc1a`）**:
+>   - 衝突局所化厳密エンジン ＋ 3-Tier ハイブリッド厳密頂点（`IPoint` / 2-limb 128-bit `LPI` / `TPI`）＋ 適応型 `Auto` ルーター（`DenseLeaf` は `Octree+GPU` へ自動委譲）＋ VRAM 常駐 CUDA 3 カーネル。
+>   - **Tesla T4 実測（`b=26`・全件 `EX=1` / `MF=1`）**: `Torus100K` **`108.4 ms`**（Octree+T4 GPU 比 **36.56×**）、**`Torus500K`（51.2 万三角形）`493.3 ms`**。
+>   - **形式証明**: **Lean 4.37.0** にて全 **16/16 定理**を **0 `sorry`・0 独自公理・0 警告**で機械証明済み。
+> - **次期目標**: 厳密ブール核の完成を土台に、**「途中でメッシュが壊れない・処理落ちしない・フリーズしない」総合 3D 計算幾何エンジン**として **Phase 9〜12 を統合した `v0.5.0`**、続いて **Phase 13（圧縮コーデック・エコシステム）の `v0.6.0`** を開発します。
 
 ---
 
-## 完了済みフェーズ（`v0.1.0`〜`v0.4.0`）
+## 完了済みフェーズ（`v0.1.0`〜`v0.4.1` + 次世代 Step 1–3）
 
 | Phase | 内容 | 状態 |
 |---|---|---|
@@ -24,64 +26,96 @@
 | 2 | 適応分割・構成点の保持・意味論の確定 | 完了（2026-08-28） |
 | 3 | 中核の再設計（$n$ 項・WNV・局所 BSP・凸分割） | 完了（2026-08-29） |
 | 4 | 並列化（永続 `ThreadPool`・`t=1 == t=N` ビット完全決定性） | 完了（2026-08-29） |
-| 5 | Thingi10K 実データ検証・全体最適化（Step 2〜4）・性能目標 | **完了（2026-12-15、`v0.1.0`）** |
-| 6 準備 | オプション CUDA GPU バックエンド（`KRISITE_ENABLE_CUDA`、4 ステージ厳密 GPU 化 + Tesla T4 ベンチ） | **完了（2026-12-16）** |
-| 6 | 実用ライブラリ化・足場固め（`b=26` 既定・`quantize.hpp`・公開 API / `examples/` / 配布 CI・実用クエリ群） | **完了（2026-12-16、`v0.2.0` リリース済み）** |
-| 7 | 出力品質とエコシステム（共平面再併合・Snap rounding・C ABI/Python・DenseLeaf `to_mesh` 最適化） | **完了（2026-12-16、`v0.3.0` リリース済み）** |
-| 8 | 幾何核の応用派生（実数値一般化巻き数 `krisite/gwn/`：開曲面メッシュ・法線付き点群・2 次多重極展開・C/Python 露出） | **完了（2026-12-16、`v0.4.0` 準備完了）** |
+| 5 | Thingi10K 実データ検証・全体最適化（Step 2〜4）・性能目標 | **完了（`v0.1.0`）** |
+| 6 準備 | オプション CUDA GPU バックエンド（`KRISITE_ENABLE_CUDA`、4 ステージ厳密 GPU 化） | **完了（PR #95）** |
+| 6 | 実用ライブラリ化（`b=26` 既定・`quantize.hpp`・公開 API・`query.hpp`・配布 CI） | **完了（`v0.2.0`）** |
+| 7 | 出力品質とエコシステム（共平面再併合・Snap rounding・C11 ABI/Python・DenseLeaf 最適化） | **完了（`v0.3.0`）** |
+| 8 | 実数値一般化巻き数（`krisite/gwn/`: 開曲面メッシュ・法線付き点群・2 次多重極展開） | **完了（`v0.4.0`）** |
+| v0.4.1 | CPU + CUDA GPU 全体最適化（述語最大 10.32×・2 パス動的 GPU multicut・fb 0.00%） | **完了（`v0.4.1`, PR #100）** |
+| Next-Gen Step 1–3 | 位相巻き数伝播・衝突局所化・3-Tier LPI・適応 `Auto` ルータ・VRAM 常駐 CUDA・Lean 4 全 16 定理 | **完了（PR #101–#103, `140bc1a`）** |
 
 ---
 
-## 次期ロードマップ（Krisite 本体：`v0.2.0` 以降）
+## 3 層モジュール設計と品質保証憲章（`v0.5.0` 以降）
 
-Krisite 本体（`include/krisite/`）は **外部依存 0・MIT ライセンスの厳密 3D 幾何核** としての純度を維持しつつ、以下の 3 段階で拡張します。
+Krisite は機能を総合計算幾何エンジンへ拡張しても、**MIT ライセンス・外部依存ゼロ（純 CPU 時ヘッダオンリー）** の純度と、厳密核を土台とした **3 大品質保証** を貫きます。
 
-### Phase 6（Tier 1 / `v0.2.0`）：実用ライブラリ化・足場固め — **完了（2026-12-16）**
+### 3 層アーキテクチャ
+1. **Layer 1: Exact Core（厳密整数・形式証明対象）**
+   - `arith/`・`geom/`（+ `incircle`/`insphere`/`convex_hull`）・`csg/`・`delaunay/`（3D 厳密 Delaunay/Voronoi/CDT3D）・`tda/`（ホモロジー・パーシステントホモロジー）
+   - すべての述語・位相決定が固定幅厳密整数で閉じ、Lean 4 / GMP 差分テストで証明・検証される。
+2. **Layer 2: Exact-Certified Variational / Modeling（数値最適化 ＋ Layer 1 厳密検証）**
+   - `linalg/`（ゼロ依存疎線形ソルバ）・`ddg/`（離散微分幾何）・`gwn/`（既存）・`remesh/`・`repair/`・`reconstruct/`・`deform/`
+   - 連続最適化・FEM・再構成は高速な浮動小数点＋並列/GPU 計算で行いつつ、**Layer 1 の厳密トポロジー検査・自己交差検出・局所厳密ブール修復により「壊れない」出力を保証**する。
+3. **Layer 3: Ecosystem（`v0.6.0` / 別リポまたはオプションパッケージ）**
+   - `krisite-codec`（メッシュ/点群圧縮コーデック）・`krisite-io`（OBJ/STL/PLY/glTF 等）・Python wheel / WASM。
 
-外部プロジェクトから迷わず組み込める完成度まで、API・座標系・実用クエリを整備します。
-
-1. **`KRISITE_COORD_BITS`（$b=21$ vs $b=26$）の方針確定**（`SPEC-phase5.md` §1.6）
-   - 点群コーデック（64bit Morton 制約）を別プロジェクトへ分離する方針に伴い、メッシュ実データで有利な **`b=26`（量子化後の併合 8.6 倍減・非多様体 0）を既定にするか、`b` をテンプレート引数化するか** を決定する。
-2. **浮動小数点 ↔ 整数格子の公式アダプタ**（`krisite/geom/quantize.hpp`）
-   - データモデル規律 `origin(double3) + scale(double) + 符号付き整数` の公式実装（`quantize` / `dequantize`）と、構成点 `HPointD → double3` 変換ユーティリティ。
-3. **公開 API・配布導線の整理**
-   - `include/krisite/krisite.hpp` を Phase 3–5 構成（`soup_boolean` / `to_mesh` / `thread_pool` / `self_intersect`）へ刷新。
-   - Phase 1–2 の旧 `boolean.hpp`（正解器経路）と公開 API の境界整理・ヘッダ肥大の軽減。
-   - `examples/`（最小利用例）の追加、`KRISITE_INSTALL`（`find_package(Krisite)` / `FetchContent`）の CI スモークテスト追加。
-4. **既存幾何核を活かした実用クエリ・演算の露出**
-   - 厳密平面切断（`slice` / `clip`）
-   - 点の内外判定・巻き数クエリ（`contains` / `winding_number`）
-   - 連結成分（シェル）分離（`split_shells`）、`SoupMesh` 向け厳密体積・BBox
-   - 既存の由来タグ（`tri_src` / `tri_tag`）を用いた属性（法線・UV・マテリアル ID）引き継ぎヘルパー
-
-### Phase 7（Tier 2 / `v0.3.0`）：出力メッシュ品質とエコシステム — **完了（2026-12-16）**
-
-1. **共平面の再併合（`SPEC-phase3.md` §6.4）**
-   - 八分木・局所 BSP 分割で細分化された同一平面上の三角形を再併合し、出力面数を削減。
-2. **Snap rounding（`SPEC-phase3.md` §6.5）**
-   - 構成点 `HPointD` を整数格子・浮動小数点へ安全に丸め戻す（自己交差・面反転を抑止）。
-3. **C ABI（`krisite_c.h`）と他言語バインディング（Python 等）**
-   - C++20 以外の環境（Python / Rust / C# / DCC・CAD プラグイン）からの利用導線を整備。
-4. **高密度接触葉（`DenseLeaf`）の `to_mesh`・単一葉 GPU multicut 最適化**
-   - 高接触ケースにおける出口（`merge` / `split`）のボトルネック解消および単一高密度葉向け GPU multicut カーネルの検討。
-
-### Phase 8（Tier 3 / `v0.4.0`）：幾何核の応用派生（GWN） — **完了（2026-12-16）**
-
-- **GWN（実数値の一般化巻き数、`krisite/gwn/`）**
-  - 開曲面・微小欠損を含むメッシュや点群に対する内外判定。
-  - Phase 3 の WNV（PWN 閉メッシュ向けの厳密**整数**巻き数）とは別機構であり、八分木階層を共有しつつ独立モジュールとして実装する。
+### 3 大品質保証（厳密核があるからこそ実現できる強み）
+- **① メッシュが壊れない（Zero Topology Corruption）**: 変形・簡略化・穴埋め・再構成の全経路で `check_topology`（閉 2-多様体 `MF=1`）・`verify_nsi`（非自己交差）・Link Condition を厳密検証し、自己交差発生時は局所厳密ブールで自動外皮抽出・修復する。
+- **② 処理落ちしない（Predictable Complexity & GPU）**: BVH・局所更新・適応 `Auto` ルーター・永続スレッドプール・オプション CUDA GPU により、大規模データでも $O(N \log N)$ / 局所 $O(K)$ の予測可能な応答性を維持する。
+- **③ フリーズしない（Guaranteed Termination & Bounded Fallback）**: CDT3D・リメッシュ・線形ソルバ・弾塑性 FEM・TDA フィルトレーションのすべてに厳密停止条件・反復上限・単調収束・決定的フォールバックを設計し、退化入力や極薄スリバーで無限ループ・NaN 発散・ハングを一切起こさない。
 
 ---
 
-## 別プロジェクトへ分離する周辺領域
+## 次期ロードマップ：`v0.5.0`（Phase 9〜12 統合）＆ `v0.6.0`（Phase 13）
 
-当初のブレインストーミングで「Phase 6+」に並べていた以下 3 領域は、依存関係（外部パーサ・エントロピー符号化・サーフェス再構成）と開発粒度が Krisite 本体と大きく異なるため、**別リポジトリ／周辺パッケージとして分離**します（Krisite 本体の 0 依存・MIT 制約を汚染しないため）。
+### `v0.5.0`：総合 3D 計算幾何エンジン（Phase 9〜12 統合リリース）
 
-| 分離領域 | 内容 | Krisite との接続点 |
-|---|---|---|
-| **点群・メッシュ I/O**（例: `krisite-io`） | PLY / PCD / LAS（※LASzip 単体［Apache-2.0］のみ、LGPL の LASlib 不可）/ OBJ / STL | `TriMesh`・`origin + scale + int` 量子化型 |
-| **点群コーデック**（例: `krisite-codec`） | 独自フォーマット `.kris`（幅優先八分木 + rANS、マジック `"KRIS"`）、G-PCC エクスポータ | データモデル規律（`origin(double3) + scale(double) + int`、Morton 昇順、幅優先占有ビット列）を共有 |
-| **メッシュ化・サーフェス再構成** | SDF / GWN + Manifold Dual Contouring、スキャン融合、非多様体修復 | Krisite の GWN（Phase 8）および厳密 CSG を下請けライブラリとして利用 |
+#### Phase 9：共通土台の確立（幾何核の第 2 の柱 ＋ 数値基盤）
+- **Phase 9A（Layer 1: Exact Core）**:
+  - 厳密 `incircle` / `insphere` 述語（`geom/widths.hpp` でビット幅を先行導出、FP64 誤差上界フィルタ＋固定幅整数フォールバック＋GMP 差分テスト＋Lean 4 ビット幅証明）。
+  - **厳密 3D 凸包（`geom/convex_hull.hpp`）** および **厳密 3D Delaunay 三角形分割・ボロノイ図・制約付き四面体メッシュ生成（`delaunay/`）**（退化・共球・共平面入力で必ず終了し非反転四面体を保証）。
+- **Phase 9B（Layer 2: Numerical Backbone）**:
+  - **ゼロ依存疎線形ソルバ（`linalg/`）**: CSR 疎行列、Simplicial $LDL^T$ / Cholesky、前処理付き共役勾配法（PCG）、最小二乗、およびオプション CUDA SpMV/CG。有界反復・残差監視・NaN 防護を標準内蔵。
+  - **離散微分幾何（`ddg/`）**: Half-edge 隣接構造、Cotangent Laplacian・質量行列、ガウス/平均/主曲率、測地線距離（Heat Method）、Harmonic / LSCM パラメータ化。
+
+#### Phase 10：図形の補償（修復・補完）・点群面再構成・リメッシング
+- **点群からの面再構成（`reconstruct/`）**:
+  - 既存 Phase 8 `PointCloudGwn` を直結した **GWN 等値面抽出（Manifold Dual Contouring / Marching Tetrahedra）**（鋭利エッジ保持 QEF・ノイズ/欠損耐性）。
+  - **法線なし点群の向き付き法線推定**（Dipole GWN / iPSR 反復最適化）。
+  - **厳密 3D Delaunay ベース再構成**（Alpha Shapes / Restricted Delaunay — Phase 9A・Phase 11 と共有）。
+- **図形の補償・修復・簡略化（`repair/`, `remesh/`）**:
+  - **厳密自己交差解消＆外皮抽出**: `localized_boolean`（`nsi=0`）によるワンパス水密化。
+  - **穴埋め＆曲率連続補完**: 最小二面角三角形化 ＋ Biharmonic フェアリング。
+  - **欠損・開曲面のソリッド化**: `MeshGwn` $w(x)=0.5$ 等値面と非欠損面の厳密統合。
+  - **特徴稜線保持リメッシング**: 厳密ブール後の極薄スリバーを除去し、FEM / 変形向けに良質な三角形メッシュへ変換（鋭角特徴辺を保持）。
+  - **非自己交差・多様体保証付き QEM 簡略化**: Link Condition ＋ 局所 `verify_nsi` 検証により、簡略化による自己交差・位相破壊をゼロ保証。
+
+#### Phase 11：計算位相幾何（ホモロジー・トポロジー・パーシステントホモロジー）
+- **トポロジー不変量＆単体ホモロジー（`tda/`）**:
+  - ベッチ数 $(\beta_0, \beta_1, \beta_2)$・種数 $g$・向き付け可能性・ハンドル/トンネル基底ループ。
+  - $\mathbb{Z}_2$（ビットセット高速縮約）および $\mathbb{Z}_p$ / $\mathbb{Z}$ 係数での単体複体ホモロジー。
+- **パーシステントホモロジー（Persistent Homology）**:
+  - **Vietoris–Rips 複体**（clearing / cohomology / apparent pairs 最適化によるゼロ依存高速計算）。
+  - **厳密 3D Alpha Complex**（Phase 9A 厳密 Delaunay 上で構成、格子点・共球点など退化点群でも 100% 厳密）。
+  - **Sublevel-set Persistence**（メッシュ上の GWN・曲率・応力場等の臨界点解析）、Persistence Diagram・Bottleneck / Wasserstein 距離。
+  - **位相保証付きノイズ修復**: 低 persistence の微小トンネル・空洞を特定して自動手術・簡略化。
+
+#### Phase 12：3D モデリング & 変形（弾性・非弾性・CAD・空間距離）
+- **弾性変形（`deform/`）**:
+  - ARAP（As-Rigid-As-Possible）、Biharmonic / Cotangent Laplacian 変形、Cage 変形（Mean Value / Green Coordinates）、四面体弾性 FEM（Corotated Linear / Neo-Hookean、Phase 9A 四面体化＋9B 疎ソルバ直結）。
+- **非弾性変形＆スカルプト**:
+  - 塑性降伏（von Mises 降伏条件付き弾塑性 FEM）、Dynamic Topology 局所リメッシュ付きスカルプト。
+  - **非自己交差自動保証モード**: 大変形後に厳密 `verify_nsi` ＋ 局所厳密ブールで自己貫通を自動解消し、`MF=1` を常時維持。
+- **CAD モデリング＆空間クエリ**:
+  - Extrude / Sweep / Loft / Revolve、**厳密オフセット / 肉厚付け（Shelling）**、面取り・フィレット（Chamfer / Fillet）。
+  - **厳密符号付き距離場（Exact SDF）**（BVH ＋ 厳密巻き数符号）、最小距離・貫通深度クエリ、近似凸分解（ACD）。
+- **`v0.5.0` リリース完了条件**:
+  - Phase 9〜12 全モジュールの C++20 API・C11 ABI・Python バインディング・オプション CUDA GPU 化・Lean 4 形式証明追加・全プラットフォーム CI 緑・ベンチマーク記録を完了して **`v0.5.0`** を発行。
+
+---
+
+### `v0.6.0`：図形圧縮コーデック & エコシステム統合（Phase 13）
+
+#### Phase 13：圧縮（`krisite-codec`）・I/O（`krisite-io`）・配布エコシステム
+- **無損失・有損失メッシュ＆点群圧縮（`krisite-codec`）**:
+  - トポロジー圧縮: Edgebreaker / Touma–Gotsman 価数符号化（$\sim 1.5\text{–}2.5$ bit/tri）。
+  - 幾何座標圧縮: Krisite の `IPoint`（$b$-bit 固定幅整数格子）に対する Parallelogram 予測 ＋ rANS / 算術符号化。
+  - 点群コーデック: 独自 `.kris` フォーマット（幅優先八分木・Morton 昇順占有ビット列 ＋ rANS）および G-PCC 相互運用。
+- **標準フォーマット I/O（`krisite-io`）**:
+  - OBJ / STL / PLY / glTF / PCD / LAS（※Apache-2.0 の LASzip 単体のみ、LGPL 不可）の入出力アダプタ。
+- **エコシステム配布**:
+  - Python wheel 配布・ブラウザ WASM デモ・全機能ベンチマークスイートの整備をもって **`v0.6.0`** を発行。
 
 ---
 
