@@ -14,7 +14,7 @@ Verified with **Lean 4.37.0** (zero Mathlib, zero external dependencies, **0 `so
 lean formal/lean/KrisiteNextGenProofs.lean
 ```
 
-All 33 exported theorems (16 in `KrisiteNextGenProofs.lean` + 5 in `KrisiteDelaunayProofs.lean` + 4 in `KrisiteLinalgDdgProofs.lean` + 4 in `KrisitePhase10Proofs.lean` + 4 in `KrisitePhase11Proofs.lean`) pass with exit code `0` and zero warnings; `#print axioms` confirms every theorem depends exclusively on standard Lean 4 core axioms (`propext`, `Classical.choice`, `Quot.sound`) or zero axioms.
+All 37 exported theorems (16 in `KrisiteNextGenProofs.lean` + 5 in `KrisiteDelaunayProofs.lean` + 4 in `KrisiteLinalgDdgProofs.lean` + 4 in `KrisitePhase10Proofs.lean` + 4 in `KrisitePhase11Proofs.lean` + 4 in `KrisitePhase12Proofs.lean`) pass with exit code `0` and zero warnings; `#print axioms` confirms every theorem depends exclusively on standard Lean 4 core axioms (`propext`, `Classical.choice`, `Quot.sound`) or zero axioms.
 
 ## Theorem Traceability Matrix
 
