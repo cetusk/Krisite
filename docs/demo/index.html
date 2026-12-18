@@ -382,6 +382,74 @@
       color: #f8fafc;
       margin: 0 1px;
     }
+    .mouse-guide {
+      display: flex;
+      align-items: center;
+      gap: 10px;
+      padding: 8px 11px;
+      border-radius: 10px;
+      background: rgba(13, 17, 26, 0.82);
+      border: 1px solid rgba(51, 65, 85, 0.85);
+      backdrop-filter: blur(8px);
+      pointer-events: auto;
+      user-select: none;
+    }
+    .mouse-guide.compact .mg-body { display: none; }
+    .mg-svg { flex-shrink: 0; display: block; }
+    .mg-rows {
+      display: flex;
+      flex-direction: column;
+      gap: 4px;
+      font-size: 10.5px;
+      line-height: 1.25;
+      color: #cbd5e1;
+    }
+    .mg-row {
+      display: flex;
+      align-items: center;
+      gap: 6px;
+      white-space: nowrap;
+    }
+    .mg-dot {
+      width: 7px;
+      height: 7px;
+      border-radius: 50%;
+      flex-shrink: 0;
+    }
+    .mg-lbl { font-weight: 700; min-width: 40px; }
+    .mg-keys {
+      display: flex;
+      gap: 6px;
+      margin-top: 2px;
+      padding-top: 4px;
+      border-top: 1px solid rgba(51, 65, 85, 0.65);
+      font-size: 10px;
+      color: #94a3b8;
+    }
+    .mg-keys kbd, .mg-row kbd {
+      display: inline-block;
+      padding: 0px 4px;
+      font-size: 9.5px;
+      font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+      background: #1e293b;
+      border: 1px solid #334155;
+      border-radius: 3px;
+      color: #f1f5f9;
+    }
+    .mg-toggle {
+      align-self: flex-start;
+      appearance: none;
+      background: transparent;
+      border: 1px solid transparent;
+      color: #64748b;
+      font-size: 11px;
+      cursor: pointer;
+      padding: 0 3px;
+      border-radius: 4px;
+      line-height: 1.2;
+    }
+    .mg-toggle:hover { color: #e2e8f0; border-color: #334155; }
+    #mg-lmb, #mg-rmb, #mg-whl { transition: fill-opacity 0.1s ease, stroke-width 0.1s ease; }
     .hidden { display: none !important; }
   </style>
 </head>
@@ -416,13 +484,50 @@
         <button class="btn danger" id="tb-cancel" title="Shortcut: Esc">✕ Esc</button>
       </div>
 
-      <div class="hud-bottom">
+      <div class="hud-bottom" style="align-items:flex-end;">
         <div style="display:flex; flex-direction:column; gap:5px; align-items:flex-start;">
-          <div style="display:flex; gap:8px; align-items:center; flex-wrap:wrap;">
-            <div id="hud-nav" class="nav-bar"><kbd>Left</kbd> Obj (<kbd>Shift</kbd> Shift / <kbd>Ctrl</kbd> Rot) · <kbd>Right</kbd> View (<kbd>Ctrl</kbd> Orbit / <kbd>Shift</kbd> Pan) · <kbd>Shift+Ctrl</kbd> Pan · <kbd>Wheel</kbd> Zoom · <kbd>F</kbd> Focus</div>
-            <div id="hud-probe" class="pill info mono hidden" style="padding:4px 9px;"></div>
+          <div id="hud-probe" class="pill info mono hidden" style="padding:4px 9px;"></div>
+          <div id="mouse-guide" class="mouse-guide" title="Mouse &amp; Shortcut Guide">
+            <svg class="mg-svg" width="44" height="62" viewBox="0 0 44 62" fill="none" xmlns="http://www.w3.org/2000/svg">
+              <!-- Mouse outer body -->
+              <rect x="2" y="2" width="40" height="58" rx="19" fill="#0f172a" stroke="#475569" stroke-width="1.6"/>
+              <!-- Left Mouse Button (Cyan = Object) -->
+              <path id="mg-lmb" d="M21 3.5V27H3.5V21C3.5 11.3 11.3 3.5 21 3.5Z" fill="#38bdf8" fill-opacity="0.34" stroke="#38bdf8" stroke-width="1.2"/>
+              <!-- Right Mouse Button (Amber = Camera) -->
+              <path id="mg-rmb" d="M23 3.5C32.7 3.5 40.5 11.3 40.5 21V27H23V3.5Z" fill="#fbbf24" fill-opacity="0.34" stroke="#fbbf24" stroke-width="1.2"/>
+              <!-- Divider -->
+              <line x1="3.5" y1="27" x2="40.5" y2="27" stroke="#334155" stroke-width="1.2"/>
+              <!-- Scroll Wheel (Emerald = Zoom) -->
+              <rect id="mg-whl" x="18.5" y="9.5" width="7" height="13.5" rx="3.5" fill="#34d399" fill-opacity="0.88" stroke="#064e3b" stroke-width="1.1"/>
+              <!-- Subtle L / R labels -->
+              <text x="11.5" y="20" text-anchor="middle" fill="#e0f2fe" font-size="8" font-weight="700" font-family="ui-monospace,monospace">L</text>
+              <text x="32.5" y="20" text-anchor="middle" fill="#fef3c7" font-size="8" font-weight="700" font-family="ui-monospace,monospace">R</text>
+              <!-- Subtle palm arc -->
+              <path d="M12 43C15.5 46.5 28.5 46.5 32 43" stroke="#334155" stroke-width="1.2" stroke-linecap="round"/>
+            </svg>
+            <div class="mg-body">
+              <div class="mg-rows">
+                <div class="mg-row">
+                  <span class="mg-dot" style="background:#38bdf8;"></span>
+                  <span class="mg-lbl" style="color:#7dd3fc;">Object</span>
+                  <span><kbd>Shift</kbd> Shift · <kbd>Ctrl</kbd> Rotate</span>
+                </div>
+                <div class="mg-row">
+                  <span class="mg-dot" style="background:#fbbf24;"></span>
+                  <span class="mg-lbl" style="color:#fcd34d;">Camera</span>
+                  <span>Orbit · <kbd>Shift</kbd> Shift · <kbd>Shift+Ctrl</kbd> Pan</span>
+                </div>
+                <div class="mg-row">
+                  <span class="mg-dot" style="background:#34d399;"></span>
+                  <span class="mg-lbl" style="color:#6ee7b7;">Wheel</span>
+                  <span>Zoom</span>
+                  <span style="margin-left:8px; color:#94a3b8;"><kbd>F</kbd> Focus · <kbd>G</kbd><kbd>R</kbd><kbd>S</kbd></span>
+                </div>
+              </div>
+            </div>
+            <button id="mg-toggle" class="mg-toggle" title="Collapse/Expand Mouse Guide">−</button>
           </div>
-          <div id="hud-hint" class="hint-box" style="font-size:11px; padding:3px 8px;">Add an object (+ Sphere / + Cube), drag to position, then Apply Boolean.</div>
+          <div id="hud-hint" class="hint-box" style="font-size:10.5px; padding:3px 8px; opacity:0.86;">Click + Sphere / + Cube to place an object</div>
         </div>
         <div class="cam-btns">
           <button class="btn" id="btn-focus-cam" title="Center orbit pivot on active object (Shortcut: F)">Focus (F)</button>
@@ -491,9 +596,7 @@
               <button class="btn" id="btn-csg-undo">↶ Undo (Ctrl+Z)</button>
               <button class="btn" id="btn-csg-reset">↺ Reset Solid</button>
             </div>
-            <div style="font-size:11px; color:var(--info); background:rgba(56,189,248,0.1); border:1px solid rgba(56,189,248,0.28); border-radius:6px; padding:6px 8px; margin-top:4px; line-height:1.45;">
-              <strong>Controls:</strong> <b>Left-Drag</b> Object (<b>Shift</b>: Shift / <b>Ctrl</b>: Rotate) · <b>Right-Drag</b> View (<b>Ctrl</b>: Orbit / <b>Shift</b>: Shift) · <b>Shift+Ctrl</b>: Pan · <b>F</b>: Focus Pivot
-            </div>
+
           </div>
 
           <div id="csg-pair-box" class="hidden" style="display:flex; flex-direction:column; gap:10px;">
@@ -2395,6 +2498,27 @@
       e.target.textContent = `Auto-Spin: ${cam.spin ? 'On' : 'Off'}`;
     });
     document.getElementById('btn-focus-cam').addEventListener('click', focusCameraPivot);
+    // Compact Mouse Guide toggle + live active-button highlight
+    document.getElementById('mg-toggle').addEventListener('click', e => {
+      const box = document.getElementById('mouse-guide');
+      const compact = box.classList.toggle('compact');
+      e.target.textContent = compact ? '+' : '−';
+    });
+    const setMgActive = (btn, on) => {
+      const el = document.getElementById(btn === 0 ? 'mg-lmb' : (btn === 2 ? 'mg-rmb' : 'mg-whl'));
+      if (!el) return;
+      el.setAttribute('fill-opacity', on ? '0.88' : (btn === 1 ? '0.88' : '0.34'));
+      el.setAttribute('stroke-width', on ? '2.2' : '1.2');
+    };
+    canvas.addEventListener('pointerdown', e => setMgActive(e.button, true));
+    window.addEventListener('pointerup', () => { setMgActive(0, false); setMgActive(2, false); });
+    canvas.addEventListener('wheel', () => {
+      const w = document.getElementById('mg-whl');
+      if (!w) return;
+      w.setAttribute('fill', '#a7f3d0');
+      clearTimeout(w._t);
+      w._t = setTimeout(() => w.setAttribute('fill', '#34d399'), 180);
+    }, { passive: true });
     document.getElementById('btn-reset-cam').addEventListener('click', () => {
       cam.yaw = 0.65; cam.pitch = 0.42; cam.dist = 3.45; cam.target = [0, 0, 0];
     });
