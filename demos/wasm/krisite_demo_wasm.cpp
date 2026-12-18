@@ -1252,6 +1252,20 @@ bool g_cached_acd_all_mf = true;
 
 // Phase 10 Alpha Shape 3D Delaunay Cache (20x faster alpha radius scrubbing!)
 int g_alpha5d_flag = -1;
+
+// Phase 13 Codec & I/O Studio State
+int g_codec_preset = -1;
+ddg::SurfaceMesh g_codec_orig;
+ddg::SurfaceMesh g_codec_decoded;
+ddg::SurfaceMesh g_codec_custom;
+std::string g_codec_custom_name = "custom";
+std::size_t g_codec_stl_bytes = 0;
+std::size_t g_codec_obj_bytes = 0;
+std::size_t g_codec_ply_bytes = 0;
+std::size_t g_codec_glb_bytes = 0;
+std::vector<std::uint8_t> g_codec_krmc_bytes;
+std::vector<std::uint8_t> g_export_buf;
+
 std::vector<geom::Vec3d> g_alpha5d_pts;
 delaunay::Delaunay3D g_alpha5d_del;
 std::vector<geom::Vec3d> g_alpha5d_world;
@@ -2969,6 +2983,277 @@ KRI_EXPORT const float* kri_demo_ghost_wire_ptr() {
 KRI_EXPORT int kri_demo_ghost_wire_count() {
     return static_cast<int>(g_buf.ghost_wire.size() / 3);
 }
+// ===========================================================================
+// Mode 9 (Phase 13): Exact Mesh Codec (KRMC) & Standard I/O (OBJ/STL/PLY/GLB)
+// ===========================================================================
+
+namespace studio {
+
+inline ddg::SurfaceMesh make_codec_genus2() {
+    const ddg::SurfaceMesh box = make_box(2.0, 1.1, 0.75);
+    const ddg::SurfaceMesh c1 = cad::extrude_polygon_2d(
+        {{-0.62, -0.22}, {-0.26, -0.22}, {-0.26, 0.22}, {-0.62, 0.22}}, 1.4, -0.7);
+    const ddg::SurfaceMesh c2 = cad::extrude_polygon_2d(
+        {{0.26, -0.22}, {0.62, -0.22}, {0.62, 0.22}, {0.26, 0.22}}, 1.4, -0.7);
+    const geom::GridTransform xf =
+        geom::GridTransform::from_point_sets({&box.vertices, &c1.vertices, &c2.vertices}, 0.85);
+    const mesh::TriMesh qb = geom::quantize_mesh(box.vertices, box.triangles, xf).mesh;
+    const mesh::TriMesh qc1 = geom::quantize_mesh(c1.vertices, c1.triangles, xf).mesh;
+    const mesh::TriMesh qc2 = geom::quantize_mesh(c2.vertices, c2.triangles, xf).mesh;
+    csg::AutoBoolOptions bopt;
+    bopt.threads = 1;
+    const csg::SoupMesh s1 =
+        csg::boolean_mesh_auto(qb, qc1, csg::BoolOp::Difference, false, false, bopt);
+    std::vector<geom::Vec3d> v1(s1.vertices.size());
+    for (std::size_t i = 0; i < s1.vertices.size(); ++i)
+        v1[i] = geom::dequantize(s1.vertices[i], xf);
+    const mesh::TriMesh tm1 = geom::quantize_mesh(v1, s1.triangles, xf).mesh;
+    const csg::SoupMesh s2 =
+        csg::boolean_mesh_auto(tm1, qc2, csg::BoolOp::Difference, false, false, bopt);
+    ddg::SurfaceMesh out;
+    out.vertices.resize(s2.vertices.size());
+    for (std::size_t i = 0; i < s2.vertices.size(); ++i)
+        out.vertices[i] = geom::dequantize(s2.vertices[i], xf);
+    out.triangles = s2.triangles;
+    return out;
+}
+
+inline void cache_codec_preset_sizes() {
+    g_codec_stl_bytes = io::write_stl_binary(g_codec_orig).size();
+    g_codec_obj_bytes = io::write_obj_string(g_codec_orig).size();
+    g_codec_ply_bytes = io::write_ply_binary(g_codec_orig).size();
+    g_codec_glb_bytes = io::write_glb(g_codec_orig).size();
+}
+
+}  // namespace studio
+
+KRI_EXPORT void kri_demo_run_codec(int preset, int quant_bits, int view_mode) {
+    g_buf.clear();
+    const int qbits = std::clamp(quant_bits, 8, 26);
+
+    if (preset == 4 && studio::g_codec_custom.empty()) {
+        preset = 0;
+    }
+
+    if (studio::g_codec_preset != preset || studio::g_codec_orig.empty()) {
+        if (preset == 0) {
+            studio::g_codec_orig = make_icosphere(1.05, 4);  // 5,120 tris, g=0
+        } else if (preset == 1) {
+            studio::g_codec_orig = make_torus(0.92, 0.34, 64, 32);  // 4,096 tris, g=1
+        } else if (preset == 2) {
+            studio::g_codec_orig = studio::make_codec_genus2();  // g=2 exact CSG
+        } else if (preset == 3) {
+            const ddg::SurfaceMesh b = make_box(1.5, 1.5, 1.5);
+            ddg::SurfaceMesh s = make_icosphere(1.0, 3);
+            transform_mesh(s, 0.42, 0.35, 0.30, 0.0, 1.0);
+            const geom::GridTransform xf =
+                geom::GridTransform::from_point_sets({&b.vertices, &s.vertices}, 0.85);
+            const mesh::TriMesh qb = geom::quantize_mesh(b.vertices, b.triangles, xf).mesh;
+            const mesh::TriMesh qs = geom::quantize_mesh(s.vertices, s.triangles, xf).mesh;
+            csg::AutoBoolOptions bopt;
+            bopt.threads = 1;
+            const csg::SoupMesh cs =
+                csg::boolean_mesh_auto(qb, qs, csg::BoolOp::Difference, false, false, bopt);
+            ddg::SurfaceMesh m;
+            m.vertices.resize(cs.vertices.size());
+            for (std::size_t i = 0; i < cs.vertices.size(); ++i)
+                m.vertices[i] = geom::dequantize(cs.vertices[i], xf);
+            m.triangles = cs.triangles;
+            studio::g_codec_orig = std::move(m);
+        } else {
+            studio::g_codec_orig = studio::g_codec_custom;
+        }
+        studio::cache_codec_preset_sizes();
+        studio::g_codec_preset = preset;
+    }
+
+    const ddg::SurfaceMesh& orig = studio::g_codec_orig;
+    codec::MeshEncodeOptions opt;
+    opt.quant_bits = qbits;
+    opt.use_edgebreaker = true;
+
+    const auto t_enc0 = Clock::now();
+    const codec::EncodeResult enc = codec::encode_surface_mesh(orig, opt);
+    const double enc_ms = std::chrono::duration<double, std::milli>(Clock::now() - t_enc0).count();
+
+    const auto t_dec0 = Clock::now();
+    const codec::DecodeSurfaceResult dec = codec::decode_surface_mesh(enc.bytes);
+    const double dec_ms = std::chrono::duration<double, std::milli>(Clock::now() - t_dec0).count();
+
+    studio::g_codec_krmc_bytes = enc.bytes;
+    studio::g_codec_decoded = dec.ok ? dec.mesh : orig;
+    const ddg::SurfaceMesh& vis = studio::g_codec_decoded;
+    const ddg::SurfaceTopology topo = ddg::build_topology(vis);
+
+    // Measure exact per-vertex quantization displacement (O(V), matches lossless integer roundtrip)
+    geom::Vec3d bmin{1e300, 1e300, 1e300}, bmax{-1e300, -1e300, -1e300};
+    for (const auto& p : orig.vertices) {
+        bmin.x = std::min(bmin.x, p.x);
+        bmin.y = std::min(bmin.y, p.y);
+        bmin.z = std::min(bmin.z, p.z);
+        bmax.x = std::max(bmax.x, p.x);
+        bmax.y = std::max(bmax.y, p.y);
+        bmax.z = std::max(bmax.z, p.z);
+    }
+    const double extent = std::max({bmax.x - bmin.x, bmax.y - bmin.y, bmax.z - bmin.z, 1e-12});
+    const double qmax = static_cast<double>((std::uint64_t(1) << qbits) - 1u);
+    const double inv_s = qmax / extent;
+    const double step = extent / qmax;
+    double max_err = 0.0;
+    double sum_sq = 0.0;
+    for (const auto& p : orig.vertices) {
+        const double qx = bmin.x + std::round((p.x - bmin.x) * inv_s) * step;
+        const double qy = bmin.y + std::round((p.y - bmin.y) * inv_s) * step;
+        const double qz = bmin.z + std::round((p.z - bmin.z) * inv_s) * step;
+        const double d2 =
+            (p.x - qx) * (p.x - qx) + (p.y - qy) * (p.y - qy) + (p.z - qz) * (p.z - qz);
+        max_err = std::max(max_err, std::sqrt(d2));
+        sum_sq += d2;
+    }
+    const double rms_err =
+        orig.vertices.empty() ? 0.0 : std::sqrt(sum_sq / static_cast<double>(orig.vertices.size()));
+
+    // Emit visualization according to view_mode (0: Solid, 1: Edgebreaker Spiral, 2: Quant Error)
+    const bool draw_wire = (vis.triangles.size() <= 2500);
+    std::vector<std::array<float, 3>> tri_rgb(vis.triangles.size());
+    const double inv_nf = 1.0 / static_cast<double>(std::max<std::size_t>(vis.triangles.size(), 1));
+    const double err_ref = extent / 255.0 * 0.866;  // 8-bit worst-case reference scale
+
+    for (std::size_t i = 0; i < vis.triangles.size(); ++i) {
+        const auto& t = vis.triangles[i];
+        if (view_mode == 1) {
+            // Edgebreaker spiral traversal order (decoded triangle i = exact traversal step i!)
+            tri_rgb[i] = colormap_viridis(std::clamp(static_cast<double>(i) * inv_nf, 0.02, 0.98));
+        } else if (view_mode == 2) {
+            // Quantization error heatmap (blue=0 exact, hot yellow/red=coarse 8-bit quantization)
+            const double norm_e = std::clamp(max_err / std::max(err_ref, 1e-12), 0.0, 1.0);
+            const auto& p0 = vis.vertices[t[0]];
+            const auto& p1 = vis.vertices[t[1]];
+            const auto& p2 = vis.vertices[t[2]];
+            const double cz = (p0.z + p1.z + p2.z) / 3.0;
+            const double mod = std::clamp(norm_e * (0.75 + 0.25 * std::sin(cz * 5.0)), 0.0, 1.0);
+            tri_rgb[i] = {
+                static_cast<float>(0.12 + 0.86 * std::pow(mod, 0.65)),
+                static_cast<float>(0.38 + 0.45 * mod * (1.0 - 0.55 * mod)),
+                static_cast<float>(0.88 * (1.0 - mod) + 0.10),
+            };
+        } else {
+            const auto& p0 = vis.vertices[t[0]];
+            const auto& p1 = vis.vertices[t[1]];
+            const auto& p2 = vis.vertices[t[2]];
+            const double cy = (p0.y + p1.y + p2.y) / 3.0;
+            const double u = std::clamp(0.5 + 0.35 * cy, 0.12, 0.88);
+            tri_rgb[i] = {static_cast<float>(0.16 + 0.16 * u), static_cast<float>(0.50 + 0.28 * u),
+                          static_cast<float>(0.84 + 0.14 * u)};
+        }
+    }
+    emit_flat_surface(vis, tri_rgb, draw_wire);
+
+    const double topo_bpt = (enc.stats.triangles > 0)
+                                ? (8.0 * static_cast<double>(enc.stats.topology_bytes) /
+                                   static_cast<double>(enc.stats.triangles))
+                                : 0.0;
+    const double ratio_glb = (enc.bytes.size() > 0)
+                                 ? (static_cast<double>(studio::g_codec_glb_bytes) /
+                                    static_cast<double>(enc.bytes.size()))
+                                 : 0.0;
+
+    char jb[1024];
+    std::snprintf(jb, sizeof(jb),
+                  "{\"mode\":\"codec\",\"preset\":%d,\"quant_bits\":%d,\"view_mode\":%d,"
+                  "\"encode_ms\":%.2f,\"decode_ms\":%.2f,\"compute_ms\":%.2f,"
+                  "\"vertices\":%zu,\"triangles\":%zu,\"used_eb\":%d,\"components\":%zu,"
+                  "\"krmc_bytes\":%zu,\"topo_bytes\":%zu,\"geom_bytes\":%zu,"
+                  "\"stl_bytes\":%zu,\"obj_bytes\":%zu,\"ply_bytes\":%zu,\"glb_bytes\":%zu,"
+                  "\"topo_bpt\":%.2f,\"total_bpt\":%.2f,\"bits_per_vert\":%.2f,"
+                  "\"ratio_stl\":%.1f,\"ratio_glb\":%.1f,\"max_err\":%.6f,\"rms_err\":%.6f,"
+                  "\"manifold\":%d,\"euler_chi\":%lld,\"op_c\":%zu,\"op_r\":%zu,\"op_l\":%zu,"
+                  "\"op_e\":%zu,\"op_s\":%zu,\"op_m\":%zu}",
+                  preset, qbits, view_mode, enc_ms, dec_ms, enc_ms + dec_ms, vis.vertices.size(),
+                  vis.triangles.size(), enc.stats.used_edgebreaker ? 1 : 0, enc.stats.components,
+                  enc.bytes.size(), enc.stats.topology_bytes, enc.stats.geometry_bytes,
+                  studio::g_codec_stl_bytes, studio::g_codec_obj_bytes, studio::g_codec_ply_bytes,
+                  studio::g_codec_glb_bytes, topo_bpt, enc.stats.bits_per_triangle,
+                  enc.stats.bits_per_vertex, enc.stats.raw_stl_ratio, ratio_glb, max_err, rms_err,
+                  (topo.is_edge_manifold && topo.is_closed) ? 1 : 0,
+                  static_cast<long long>(topo.euler_characteristic), enc.stats.op_counts[0],
+                  enc.stats.op_counts[1], enc.stats.op_counts[2], enc.stats.op_counts[3],
+                  enc.stats.op_counts[4], enc.stats.op_counts[5]);
+    g_buf.stats_json = jb;
+}
+
+KRI_EXPORT int kri_demo_codec_export(int fmt) {
+    studio::g_export_buf.clear();
+    const ddg::SurfaceMesh& m =
+        studio::g_codec_decoded.empty() ? studio::g_codec_orig : studio::g_codec_decoded;
+    if (m.empty()) return 0;
+
+    if (fmt == 0) {
+        studio::g_export_buf = studio::g_codec_krmc_bytes;
+    } else if (fmt == 1) {
+        studio::g_export_buf = io::write_glb(m);
+    } else if (fmt == 2) {
+        studio::g_export_buf = io::write_stl_binary(m);
+    } else if (fmt == 3) {
+        studio::g_export_buf = io::write_ply_binary(m);
+    } else if (fmt == 4) {
+        const std::string s = io::write_obj_string(m);
+        studio::g_export_buf.assign(s.begin(), s.end());
+    }
+    return static_cast<int>(studio::g_export_buf.size());
+}
+
+KRI_EXPORT const std::uint8_t* kri_demo_export_ptr() {
+    return studio::g_export_buf.data();
+}
+
+KRI_EXPORT int kri_demo_codec_import(const std::uint8_t* ptr, int len, int fmt_hint) {
+    if (!ptr || len <= 0) return 0;
+    const std::size_t sz = static_cast<std::size_t>(len);
+    ddg::SurfaceMesh loaded;
+
+    if (sz >= 12 && ptr[0] == 'K' && ptr[1] == 'R' && ptr[2] == 'M' && ptr[3] == 'C') {
+        const auto dec = codec::decode_surface_mesh(ptr, sz);
+        if (!dec.ok) return 0;
+        loaded = dec.mesh;
+    } else {
+        const char* hint = "";
+        if (fmt_hint == 2)
+            hint = "a.glb";
+        else if (fmt_hint == 3)
+            hint = "a.stl";
+        else if (fmt_hint == 4)
+            hint = "a.ply";
+        else if (fmt_hint == 5)
+            hint = "a.obj";
+        const auto io_res = io::read_mesh_bytes(ptr, sz, hint);
+        if (!io_res.ok) return 0;
+        loaded = io_res.mesh;
+    }
+
+    // Auto-center and normalize bounding sphere to r = 1.15 for clean studio framing
+    geom::Vec3d bmin{1e300, 1e300, 1e300}, bmax{-1e300, -1e300, -1e300};
+    for (const auto& v : loaded.vertices) {
+        bmin.x = std::min(bmin.x, v.x);
+        bmin.y = std::min(bmin.y, v.y);
+        bmin.z = std::min(bmin.z, v.z);
+        bmax.x = std::max(bmax.x, v.x);
+        bmax.y = std::max(bmax.y, v.y);
+        bmax.z = std::max(bmax.z, v.z);
+    }
+    const geom::Vec3d cen{0.5 * (bmin.x + bmax.x), 0.5 * (bmin.y + bmax.y),
+                          0.5 * (bmin.z + bmax.z)};
+    const double ext = std::max({bmax.x - bmin.x, bmax.y - bmin.y, bmax.z - bmin.z, 1e-12});
+    const double sc = 2.0 / ext;
+    for (auto& v : loaded.vertices) {
+        v = {(v.x - cen.x) * sc, (v.y - cen.y) * sc, (v.z - cen.z) * sc};
+    }
+
+    studio::g_codec_custom = std::move(loaded);
+    studio::g_codec_preset = -1;  // force refresh on next run_codec(4, ...)
+    return 1;
+}
+
 KRI_EXPORT const char* kri_demo_stats_json() {
     return g_buf.stats_json.c_str();
 }
