@@ -15,6 +15,7 @@
 #include <cstdint>
 #include <cstdio>
 #include <map>
+#include <memory>
 #include <random>
 #include <string>
 #include <utility>
@@ -1193,6 +1194,133 @@ inline void ensure_tda_alpha_cache(int preset) {
     g_tda_cache.compute_ms = std::chrono::duration<double, std::milli>(Clock::now() - t0).count();
 }
 
+// ---------------------------------------------------------------------------
+// Persistent Interactive Direct-Manipulation States (CSG / ARAP / Sculpt / SDF)
+// ---------------------------------------------------------------------------
+
+struct CsgCanvasState {
+    ddg::SurfaceMesh mesh;
+    std::vector<std::uint8_t> face_kind;  // 0 = base, 1 = carved, 2 = stamped
+    std::vector<std::pair<ddg::SurfaceMesh, std::vector<std::uint8_t>>> history;
+    int ops_count = 0;
+};
+CsgCanvasState g_csg_canvas;
+
+struct ArapInteractiveState {
+    ddg::SurfaceMesh rest;
+    ddg::SurfaceMesh current;
+    std::vector<std::uint8_t> pinned;
+    std::vector<geom::Vec3d> handle_pos;
+    int mesh_id = -1;
+};
+ArapInteractiveState g_arap_state;
+
+struct SculptInteractiveState {
+    ddg::SurfaceMesh mesh;
+    std::vector<ddg::SurfaceMesh> history;
+    int stroke_count = 0;
+    int repair_count = 0;
+    int mesh_id = -1;
+};
+SculptInteractiveState g_sculpt_state;
+
+std::unique_ptr<sdf::ExactSdf> g_cached_sdf;
+std::string g_probe_json = "{}";
+
+inline void emit_csg_canvas(double compute_ms) {
+    g_buf.clear();
+    const auto& m = g_csg_canvas.mesh;
+    const mesh::TopologyReport topo = mesh::check_topology(m.triangles);
+    const ddg::SurfaceTopology stopo = ddg::build_topology(m);
+    std::vector<std::array<float, 3>> tri_rgb(m.triangles.size(), {0.25f, 0.65f, 0.98f});
+    for (std::size_t i = 0; i < m.triangles.size() && i < g_csg_canvas.face_kind.size(); ++i) {
+        if (g_csg_canvas.face_kind[i] == 1)
+            tri_rgb[i] = {0.96f, 0.45f, 0.28f};  // carved
+        else if (g_csg_canvas.face_kind[i] == 2)
+            tri_rgb[i] = {0.22f, 0.86f, 0.58f};  // stamped
+    }
+    emit_flat_surface(m, tri_rgb, true);
+    char jb[512];
+    std::snprintf(jb, sizeof(jb),
+                  "{\"mode\":\"csg\",\"interactive\":1,\"compute_ms\":%.2f,\"vertices\":%zu,"
+                  "\"triangles\":%zu,\"exact\":1,\"manifold\":%d,\"euler_chi\":%lld,"
+                  "\"boundary_edges\":%zu,\"engine\":\"Direct-Touch b=26\",\"coord_bits\":26,"
+                  "\"ops\":%d,\"undo_depth\":%zu}",
+                  compute_ms, m.vertices.size(), m.triangles.size(), topo.ok() ? 1 : 0,
+                  static_cast<long long>(stopo.euler_characteristic), stopo.boundary_loops.size(),
+                  g_csg_canvas.ops_count, g_csg_canvas.history.size());
+    g_buf.stats_json = jb;
+}
+
+inline void emit_arap_interactive(double compute_ms, int iters, int active_v) {
+    g_buf.clear();
+    const auto& rest = g_arap_state.rest;
+    const auto& curr = g_arap_state.current;
+    const std::size_t nv = curr.vertices.size();
+    const ddg::SurfaceTopology topo = ddg::build_topology(curr);
+
+    double max_disp = 0.0;
+    std::vector<double> disp(nv, 0.0);
+    for (std::size_t i = 0; i < nv; ++i) {
+        disp[i] = ddg::v_norm(ddg::v_sub(curr.vertices[i], rest.vertices[i]));
+        max_disp = std::max(max_disp, disp[i]);
+    }
+    const double dnorm = std::max(max_disp, 1e-4);
+    std::vector<std::array<float, 3>> vcol(nv);
+    std::vector<float> vsc(nv);
+    std::size_t pin_cnt = 0;
+    for (std::size_t i = 0; i < nv; ++i) {
+        const double t = disp[i] / dnorm;
+        vcol[i] = colormap_viridis(0.14 + 0.84 * t);
+        vsc[i] = static_cast<float>(t);
+        if (g_arap_state.pinned[i] || static_cast<int>(i) == active_v) {
+            ++pin_cnt;
+            const auto& p = curr.vertices[i];
+            g_buf.points.push_back(static_cast<float>(p.x));
+            g_buf.points.push_back(static_cast<float>(p.y));
+            g_buf.points.push_back(static_cast<float>(p.z));
+        }
+    }
+    emit_smooth_surface_colored(curr, vcol, vsc, true);
+
+    char jb[512];
+    std::snprintf(jb, sizeof(jb),
+                  "{\"mode\":\"deform\",\"sub\":\"arap\",\"interactive\":1,\"compute_ms\":%.2f,"
+                  "\"iterations\":%d,\"vertices\":%zu,\"triangles\":%zu,\"max_disp\":%.3f,"
+                  "\"manifold\":%d,\"handles\":%zu}",
+                  compute_ms, iters, curr.vertices.size(), curr.triangles.size(), max_disp,
+                  (topo.is_edge_manifold && topo.is_closed) ? 1 : 0, pin_cnt);
+    g_buf.stats_json = jb;
+}
+
+inline void emit_sculpt_interactive(double compute_ms, bool had_si, bool repaired) {
+    g_buf.clear();
+    const auto& m = g_sculpt_state.mesh;
+    const ddg::SurfaceTopology topo = ddg::build_topology(m);
+    const bool final_nsi = surface_is_self_intersecting(m);
+
+    std::vector<std::array<float, 3>> vcol(m.vertices.size());
+    for (std::size_t i = 0; i < m.vertices.size(); ++i) {
+        const double r = ddg::v_norm(m.vertices[i]);
+        const double t = std::clamp((r - 0.55) / 0.95, 0.08, 0.96);
+        vcol[i] = final_nsi ? std::array<float, 3>{0.94f, 0.34f, 0.32f} : colormap_viridis(t);
+    }
+    emit_smooth_surface_colored(m, vcol, {}, false);
+
+    char jb[512];
+    std::snprintf(jb, sizeof(jb),
+                  "{\"mode\":\"deform\",\"sub\":\"sculpt\",\"interactive\":1,\"compute_ms\":%.2f,"
+                  "\"vertices\":%zu,\"triangles\":%zu,\"had_self_int\":%d,\"repaired\":%d,"
+                  "\"final_nsi\":%d,\"manifold\":%d,\"euler_chi\":%lld,\"strokes\":%d,"
+                  "\"repairs_total\":%d,\"undo_depth\":%zu}",
+                  compute_ms, m.vertices.size(), m.triangles.size(), had_si ? 1 : 0,
+                  repaired ? 1 : 0, final_nsi ? 1 : 0,
+                  (topo.is_edge_manifold && topo.is_closed) ? 1 : 0,
+                  static_cast<long long>(topo.euler_characteristic), g_sculpt_state.stroke_count,
+                  g_sculpt_state.repair_count, g_sculpt_state.history.size());
+    g_buf.stats_json = jb;
+}
+
 }  // namespace studio
 
 // ===========================================================================
@@ -1983,7 +2111,8 @@ KRI_EXPORT void kri_demo_run_cad(int sub_mode, float param1, float param2, int f
         solid.triangles = cs.triangles;
     }
 
-    const sdf::ExactSdf esdf(solid);
+    studio::g_cached_sdf = std::make_unique<sdf::ExactSdf>(solid);
+    const sdf::ExactSdf& esdf = *studio::g_cached_sdf;
     const double z_plane = std::clamp(static_cast<double>(param1), -1.0, 1.0);
     const int n = 48;
     const double span = 1.45;
@@ -2062,6 +2191,263 @@ KRI_EXPORT void kri_demo_run_cad(int sub_mode, float param1, float param2, int f
         "\"z_plane\":%.2f,\"min_sd\":%.4f,\"max_sd\":%.4f,\"inside_pts\":%zu,\"exact\":1}",
         ms, qpts.size(), z_plane, min_sd, max_sd, inside_cnt);
     g_buf.stats_json = jb;
+}
+
+// ===========================================================================
+// Direct-Manipulation Interactive 3D Touch APIs (CSG / ARAP / Sculpt / SDF)
+// ===========================================================================
+
+KRI_EXPORT void kri_demo_csg_canvas_reset(int base_preset) {
+    const auto t0 = Clock::now();
+    studio::g_csg_canvas.history.clear();
+    studio::g_csg_canvas.ops_count = 0;
+    if (base_preset == 0) {
+        studio::g_csg_canvas.mesh = make_box(1.65, 1.65, 1.65);
+    } else if (base_preset == 1) {
+        studio::g_csg_canvas.mesh = make_icosphere(1.08, 2);
+    } else if (base_preset == 2) {
+        studio::g_csg_canvas.mesh = make_torus(0.92, 0.38, 24, 14);
+    } else {
+        studio::g_csg_canvas.mesh = make_cylinder(0.85, 1.85, 24, 2);
+    }
+    studio::g_csg_canvas.face_kind.assign(studio::g_csg_canvas.mesh.triangles.size(), 0);
+    g_last_csg_surface = studio::g_csg_canvas.mesh;
+    const double ms = std::chrono::duration<double, std::milli>(Clock::now() - t0).count();
+    studio::emit_csg_canvas(ms);
+}
+
+KRI_EXPORT void kri_demo_csg_canvas_brush(int op_id, int shape_id, float hx, float hy, float hz,
+                                          float radius) {
+    if (studio::g_csg_canvas.mesh.empty()) kri_demo_csg_canvas_reset(0);
+    const auto t0 = Clock::now();
+
+    const double r = std::clamp(static_cast<double>(radius), 0.14, 0.95);
+    ddg::SurfaceMesh brush;
+    if (shape_id == 0) {
+        brush = make_icosphere(r, 2);
+    } else if (shape_id == 1) {
+        brush = make_box(r * 1.65, r * 1.65, r * 1.65);
+    } else {
+        brush = make_cylinder(r * 0.72, r * 2.2, 18, 2);
+    }
+    transform_mesh(brush, hx, hy, hz, 12.0, 1.0);
+
+    const ddg::SurfaceMesh& ma = studio::g_csg_canvas.mesh;
+    const geom::GridTransform xf =
+        geom::GridTransform::from_point_sets({&ma.vertices, &brush.vertices}, 0.85);
+    const mesh::TriMesh q_a = geom::quantize_mesh(ma.vertices, ma.triangles, xf).mesh;
+    const mesh::TriMesh q_b = geom::quantize_mesh(brush.vertices, brush.triangles, xf).mesh;
+
+    csg::BoolOp op = csg::BoolOp::Difference;
+    if (op_id == 0)
+        op = csg::BoolOp::Union;
+    else if (op_id == 1)
+        op = csg::BoolOp::Intersection;
+
+    csg::AutoBoolOptions opts;
+    opts.threads = 1;
+    const csg::SoupMesh res = csg::boolean_mesh_auto(q_a, q_b, op, false, false, opts);
+    if (!res.triangles.empty()) {
+        if (studio::g_csg_canvas.history.size() >= 18) {
+            studio::g_csg_canvas.history.erase(studio::g_csg_canvas.history.begin());
+        }
+        studio::g_csg_canvas.history.emplace_back(studio::g_csg_canvas.mesh,
+                                                  studio::g_csg_canvas.face_kind);
+        ddg::SurfaceMesh out;
+        out.vertices.resize(res.vertices.size());
+        for (std::size_t i = 0; i < res.vertices.size(); ++i) {
+            out.vertices[i] = geom::dequantize(res.vertices[i], xf);
+        }
+        out.triangles = res.triangles;
+        std::vector<std::uint8_t> fk(out.triangles.size(), 0);
+        const std::uint8_t brush_tag = (op == csg::BoolOp::Union) ? 2 : 1;
+        for (std::size_t i = 0; i < res.tri_src.size() && i < fk.size(); ++i) {
+            if (res.tri_src[i] == 1) fk[i] = brush_tag;
+        }
+        studio::g_csg_canvas.mesh = std::move(out);
+        studio::g_csg_canvas.face_kind = std::move(fk);
+        ++studio::g_csg_canvas.ops_count;
+        g_last_csg_surface = studio::g_csg_canvas.mesh;
+    }
+    const double ms = std::chrono::duration<double, std::milli>(Clock::now() - t0).count();
+    studio::emit_csg_canvas(ms);
+}
+
+KRI_EXPORT void kri_demo_csg_canvas_undo() {
+    if (!studio::g_csg_canvas.history.empty()) {
+        auto [pm, pf] = std::move(studio::g_csg_canvas.history.back());
+        studio::g_csg_canvas.history.pop_back();
+        studio::g_csg_canvas.mesh = std::move(pm);
+        studio::g_csg_canvas.face_kind = std::move(pf);
+        if (studio::g_csg_canvas.ops_count > 0) --studio::g_csg_canvas.ops_count;
+        g_last_csg_surface = studio::g_csg_canvas.mesh;
+    }
+    studio::emit_csg_canvas(0.0);
+}
+
+KRI_EXPORT void kri_demo_arap_interactive_init(int mesh_id) {
+    const auto t0 = Clock::now();
+    studio::g_arap_state.mesh_id = mesh_id;
+    if (mesh_id == 0) {
+        studio::g_arap_state.rest = studio::make_subdivided_bar(2.2, 0.58, 0.58, 12, 4, 4);
+    } else if (mesh_id == 1) {
+        studio::g_arap_state.rest = make_torus(0.92, 0.35, 24, 14);
+    } else {
+        studio::g_arap_state.rest = make_icosphere(1.0, 2, true);
+    }
+    studio::g_arap_state.current = studio::g_arap_state.rest;
+    const std::size_t nv = studio::g_arap_state.rest.vertices.size();
+    studio::g_arap_state.pinned.assign(nv, 0);
+    studio::g_arap_state.handle_pos = studio::g_arap_state.rest.vertices;
+
+    // Pin a stable anchor region so grabbing any other part naturally bends/stretches!
+    for (std::size_t i = 0; i < nv; ++i) {
+        const auto& p = studio::g_arap_state.rest.vertices[i];
+        if (mesh_id == 0 && p.x < -0.92)
+            studio::g_arap_state.pinned[i] = 1;
+        else if (mesh_id == 1 && p.x < -0.95)
+            studio::g_arap_state.pinned[i] = 1;
+        else if (mesh_id == 2 && p.y < -0.78)
+            studio::g_arap_state.pinned[i] = 1;
+    }
+    const double ms = std::chrono::duration<double, std::milli>(Clock::now() - t0).count();
+    studio::emit_arap_interactive(ms, 0, -1);
+}
+
+KRI_EXPORT void kri_demo_arap_interactive_toggle_pin(int v_idx) {
+    if (studio::g_arap_state.rest.empty()) kri_demo_arap_interactive_init(0);
+    if (v_idx >= 0 && static_cast<std::size_t>(v_idx) < studio::g_arap_state.pinned.size()) {
+        const auto idx = static_cast<std::size_t>(v_idx);
+        studio::g_arap_state.pinned[idx] = studio::g_arap_state.pinned[idx] ? 0 : 1;
+        studio::g_arap_state.handle_pos[idx] = studio::g_arap_state.current.vertices[idx];
+    }
+    studio::emit_arap_interactive(0.0, 0, -1);
+}
+
+KRI_EXPORT void kri_demo_arap_interactive_drag(int grab_v, float gx, float gy, float gz,
+                                               float grab_radius, int commit_pin) {
+    if (studio::g_arap_state.rest.empty()) kri_demo_arap_interactive_init(0);
+    const std::size_t nv = studio::g_arap_state.rest.vertices.size();
+    if (grab_v < 0 || static_cast<std::size_t>(grab_v) >= nv) return;
+
+    const auto t0 = Clock::now();
+    std::vector<std::uint8_t> is_h = studio::g_arap_state.pinned;
+    std::vector<geom::Vec3d> hpos = studio::g_arap_state.handle_pos;
+
+    const geom::Vec3d target{gx, gy, gz};
+    const geom::Vec3d anchor0 =
+        studio::g_arap_state.current.vertices[static_cast<std::size_t>(grab_v)];
+    const geom::Vec3d delta = ddg::v_sub(target, anchor0);
+    const double r2 = static_cast<double>(grab_radius) * static_cast<double>(grab_radius);
+
+    is_h[static_cast<std::size_t>(grab_v)] = 1;
+    hpos[static_cast<std::size_t>(grab_v)] = target;
+    if (grab_radius > 1e-4f) {
+        for (std::size_t i = 0; i < nv; ++i) {
+            if (is_h[i]) continue;
+            const double d2 =
+                ddg::v_norm2(ddg::v_sub(studio::g_arap_state.current.vertices[i], anchor0));
+            if (d2 <= r2) {
+                is_h[i] = 1;
+                hpos[i] = ddg::v_add(studio::g_arap_state.current.vertices[i], delta);
+            }
+        }
+    }
+
+    deform::ArapOptions aopt;
+    aopt.max_iters = 8;
+    aopt.rel_tol = 1e-5;
+    const deform::DeformResult dres =
+        deform::deform_arap(studio::g_arap_state.rest, is_h, hpos, aopt);
+    studio::g_arap_state.current = dres.surface;
+    if (commit_pin != 0) {
+        studio::g_arap_state.pinned[static_cast<std::size_t>(grab_v)] = 1;
+        studio::g_arap_state.handle_pos[static_cast<std::size_t>(grab_v)] = target;
+    }
+    const double ms = std::chrono::duration<double, std::milli>(Clock::now() - t0).count();
+    studio::emit_arap_interactive(ms, dres.iterations, grab_v);
+}
+
+KRI_EXPORT void kri_demo_sculpt_interactive_init(int mesh_id) {
+    const auto t0 = Clock::now();
+    studio::g_sculpt_state.mesh_id = mesh_id;
+    studio::g_sculpt_state.history.clear();
+    studio::g_sculpt_state.stroke_count = 0;
+    studio::g_sculpt_state.repair_count = 0;
+    if (mesh_id == 0) {
+        studio::g_sculpt_state.mesh = make_icosphere(1.05, 3);
+    } else if (mesh_id == 1) {
+        studio::g_sculpt_state.mesh = studio::make_subdivided_bar(1.55, 1.55, 1.55, 6, 6, 6);
+    } else {
+        studio::g_sculpt_state.mesh = make_torus(0.92, 0.36, 30, 18);
+    }
+    const double ms = std::chrono::duration<double, std::milli>(Clock::now() - t0).count();
+    studio::emit_sculpt_interactive(ms, false, false);
+}
+
+KRI_EXPORT void kri_demo_sculpt_interactive_stroke(int brush_mode, float hx, float hy, float hz,
+                                                   float dx, float dy, float dz, float radius,
+                                                   float strength, int auto_repair, int save_undo) {
+    if (studio::g_sculpt_state.mesh.empty()) kri_demo_sculpt_interactive_init(0);
+    const auto t0 = Clock::now();
+    if (save_undo != 0) {
+        if (studio::g_sculpt_state.history.size() >= 18) {
+            studio::g_sculpt_state.history.erase(studio::g_sculpt_state.history.begin());
+        }
+        studio::g_sculpt_state.history.push_back(studio::g_sculpt_state.mesh);
+    }
+
+    deform::SculptBrushOptions sopt;
+    sopt.center = {hx, hy, hz};
+    sopt.radius = std::clamp(static_cast<double>(radius), 0.12, 1.20);
+    if (brush_mode == 0) {
+        sopt.type = deform::SculptBrushType::Inflate;
+        sopt.strength = std::clamp(static_cast<double>(strength), 0.02, 0.65);
+    } else if (brush_mode == 1) {
+        sopt.type = deform::SculptBrushType::Inflate;
+        sopt.strength = -std::clamp(static_cast<double>(strength), 0.02, 0.65);
+    } else if (brush_mode == 2) {
+        sopt.type = deform::SculptBrushType::Grab;
+        const geom::Vec3d dir{dx, dy, dz};
+        const double dl = ddg::v_norm(dir);
+        sopt.direction = (dl > 1e-8) ? ddg::v_scale(dir, 1.0 / dl) : geom::Vec3d{0, 0, 1};
+        sopt.strength = std::clamp(dl * 1.15, 0.0, 0.85);
+    } else {
+        sopt.type = deform::SculptBrushType::Smooth;
+        sopt.strength = std::clamp(static_cast<double>(strength), 0.05, 0.90);
+    }
+    sopt.dynamic_topology = (studio::g_sculpt_state.mesh.triangles.size() < 4200);
+    sopt.max_detail_edge = std::max(0.14, sopt.radius * 0.42);
+    sopt.auto_repair_self_intersection = (auto_repair != 0);
+
+    const deform::DeformResult res = deform::sculpt_brush_stroke(studio::g_sculpt_state.mesh, sopt);
+    studio::g_sculpt_state.mesh = res.surface;
+    ++studio::g_sculpt_state.stroke_count;
+    if (res.repaired_self_intersection) ++studio::g_sculpt_state.repair_count;
+    const double ms = std::chrono::duration<double, std::milli>(Clock::now() - t0).count();
+    studio::emit_sculpt_interactive(ms, res.had_self_intersection, res.repaired_self_intersection);
+}
+
+KRI_EXPORT void kri_demo_sculpt_interactive_undo() {
+    if (!studio::g_sculpt_state.history.empty()) {
+        studio::g_sculpt_state.mesh = std::move(studio::g_sculpt_state.history.back());
+        studio::g_sculpt_state.history.pop_back();
+    }
+    studio::emit_sculpt_interactive(0.0, false, false);
+}
+
+KRI_EXPORT const char* kri_demo_sdf_probe(float x, float y, float z) {
+    if (!studio::g_cached_sdf || studio::g_cached_sdf->empty()) {
+        studio::g_probe_json = "{}";
+        return studio::g_probe_json.c_str();
+    }
+    const sdf::SdfQueryResult q = studio::g_cached_sdf->query({x, y, z}, 2.0);
+    char jb[256];
+    std::snprintf(jb, sizeof(jb), "{\"sd\":%.4f,\"inside\":%d,\"cx\":%.4f,\"cy\":%.4f,\"cz\":%.4f}",
+                  q.signed_distance, q.inside ? 1 : 0, q.closest_point.x, q.closest_point.y,
+                  q.closest_point.z);
+    studio::g_probe_json = jb;
+    return studio::g_probe_json.c_str();
 }
 
 // Buffer accessors
