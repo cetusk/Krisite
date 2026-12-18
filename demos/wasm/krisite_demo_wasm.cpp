@@ -1,4 +1,4 @@
-// Krisite — Milestone Live Demo 1 WebAssembly Bridge (C++20 -> Emscripten WASM)
+// Krisite v0.5.0 — Live Demo Studio WebAssembly Bridge (Phase 1-12, C++20 -> Emscripten WASM)
 //
 // Zero-dependency browser interactive showcase of Krisite's Phase 0-9 engines:
 //   1. Exact 3D Boolean CSG (`boolean_mesh_auto`, b=26, EX=1 / MF=1 verified)
@@ -900,6 +900,1167 @@ KRI_EXPORT void kri_demo_ddg_query_multi_heat(const std::int32_t* sources, int c
         static_cast<long long>(g_ddg_topo.euler_characteristic),
         static_cast<long long>(g_ddg_topo.genus), g_ddg_topo.is_closed ? 1 : 0,
         g_ddg_topo.boundary_loops.size(), gb_err, min_s, max_s, srcs.size());
+    g_buf.stats_json = jb;
+}
+
+// ===========================================================================
+// Phase 10-12 Studio Helpers & Cached States
+// ===========================================================================
+
+namespace studio {
+
+using namespace krisite;
+
+inline double surface_signed_volume(const ddg::SurfaceMesh& m) noexcept {
+    double vol6 = 0.0;
+    for (const auto& t : m.triangles) {
+        const geom::Vec3d& a = m.vertices[t[0]];
+        const geom::Vec3d& b = m.vertices[t[1]];
+        const geom::Vec3d& c = m.vertices[t[2]];
+        vol6 += ddg::v_dot(a, ddg::v_cross(b, c));
+    }
+    return vol6 / 6.0;
+}
+
+inline bool surface_is_self_intersecting(const ddg::SurfaceMesh& m) {
+    if (m.empty()) return false;
+    const geom::GridTransform xf = geom::GridTransform::from_points(m.vertices, 0.85);
+    mesh::TriMesh tm;
+    tm.vertices.resize(m.vertices.size());
+    for (std::size_t i = 0; i < m.vertices.size(); ++i) {
+        tm.vertices[i] = geom::quantize(m.vertices[i], xf);
+    }
+    tm.triangles = m.triangles;
+    return mesh::is_self_intersecting(tm);
+}
+
+inline void emit_smooth_surface_colored(const ddg::SurfaceMesh& m,
+                                        const std::vector<std::array<float, 3>>& vert_rgb,
+                                        const std::vector<float>& scalars, bool emit_wire = false) {
+    const std::vector<geom::Vec3d> norms = ddg::compute_vertex_normals(m);
+    const std::size_t nv = m.vertices.size();
+    g_buf.vertices.reserve(g_buf.vertices.size() + nv * 3);
+    g_buf.normals.reserve(g_buf.normals.size() + nv * 3);
+    g_buf.colors.reserve(g_buf.colors.size() + nv * 3);
+    g_buf.scalars.reserve(g_buf.scalars.size() + nv);
+    const auto base = static_cast<std::uint32_t>(g_buf.vertices.size() / 3);
+    for (std::size_t i = 0; i < nv; ++i) {
+        const auto& v = m.vertices[i];
+        const auto& n = norms[i];
+        const std::array<float, 3> c =
+            (i < vert_rgb.size()) ? vert_rgb[i] : std::array<float, 3>{0.28f, 0.68f, 0.96f};
+        g_buf.vertices.push_back(static_cast<float>(v.x));
+        g_buf.vertices.push_back(static_cast<float>(v.y));
+        g_buf.vertices.push_back(static_cast<float>(v.z));
+        g_buf.normals.push_back(static_cast<float>(n.x));
+        g_buf.normals.push_back(static_cast<float>(n.y));
+        g_buf.normals.push_back(static_cast<float>(n.z));
+        g_buf.colors.push_back(c[0]);
+        g_buf.colors.push_back(c[1]);
+        g_buf.colors.push_back(c[2]);
+        g_buf.scalars.push_back(i < scalars.size() ? scalars[i] : 0.0f);
+    }
+    g_buf.indices.reserve(g_buf.indices.size() + m.triangles.size() * 3);
+    for (const auto& t : m.triangles) {
+        g_buf.indices.push_back(base + t[0]);
+        g_buf.indices.push_back(base + t[1]);
+        g_buf.indices.push_back(base + t[2]);
+        if (emit_wire) {
+            const std::array<geom::Vec3d, 3> p = {m.vertices[t[0]], m.vertices[t[1]],
+                                                  m.vertices[t[2]]};
+            for (int k = 0; k < 3; ++k) {
+                const auto& a = p[static_cast<std::size_t>(k)];
+                const auto& b = p[static_cast<std::size_t>((k + 1) % 3)];
+                g_buf.wire_segments.push_back(static_cast<float>(a.x));
+                g_buf.wire_segments.push_back(static_cast<float>(a.y));
+                g_buf.wire_segments.push_back(static_cast<float>(a.z));
+                g_buf.wire_segments.push_back(static_cast<float>(b.x));
+                g_buf.wire_segments.push_back(static_cast<float>(b.y));
+                g_buf.wire_segments.push_back(static_cast<float>(b.z));
+            }
+        }
+    }
+}
+
+inline ddg::SurfaceMesh make_subdivided_bar(double lx, double ly, double lz, int nx, int ny,
+                                            int nz) {
+    ddg::SurfaceMesh m;
+    std::map<std::array<int, 3>, std::uint32_t> vid;
+    auto get_v = [&](int ix, int iy, int iz) -> std::uint32_t {
+        const std::array<int, 3> key{ix, iy, iz};
+        auto it = vid.find(key);
+        if (it != vid.end()) return it->second;
+        const auto id = static_cast<std::uint32_t>(m.vertices.size());
+        const double x = lx * (static_cast<double>(ix) / static_cast<double>(nx) - 0.5);
+        const double y = ly * (static_cast<double>(iy) / static_cast<double>(ny) - 0.5);
+        const double z = lz * (static_cast<double>(iz) / static_cast<double>(nz) - 0.5);
+        m.vertices.push_back({x, y, z});
+        vid.emplace(key, id);
+        return id;
+    };
+    auto add_quad = [&](std::uint32_t a, std::uint32_t b, std::uint32_t c, std::uint32_t d) {
+        m.triangles.push_back({a, b, c});
+        m.triangles.push_back({a, c, d});
+    };
+    for (int ix = 0; ix < nx; ++ix) {
+        for (int iy = 0; iy < ny; ++iy) {
+            add_quad(get_v(ix, iy, nz), get_v(ix + 1, iy, nz), get_v(ix + 1, iy + 1, nz),
+                     get_v(ix, iy + 1, nz));
+            add_quad(get_v(ix, iy, 0), get_v(ix, iy + 1, 0), get_v(ix + 1, iy + 1, 0),
+                     get_v(ix + 1, iy, 0));
+        }
+    }
+    for (int ix = 0; ix < nx; ++ix) {
+        for (int iz = 0; iz < nz; ++iz) {
+            add_quad(get_v(ix, ny, iz), get_v(ix, ny, iz + 1), get_v(ix + 1, ny, iz + 1),
+                     get_v(ix + 1, ny, iz));
+            add_quad(get_v(ix, 0, iz), get_v(ix + 1, 0, iz), get_v(ix + 1, 0, iz + 1),
+                     get_v(ix, 0, iz + 1));
+        }
+    }
+    for (int iy = 0; iy < ny; ++iy) {
+        for (int iz = 0; iz < nz; ++iz) {
+            add_quad(get_v(nx, iy, iz), get_v(nx, iy + 1, iz), get_v(nx, iy + 1, iz + 1),
+                     get_v(nx, iy, iz + 1));
+            add_quad(get_v(0, iy, iz), get_v(0, iy, iz + 1), get_v(0, iy + 1, iz + 1),
+                     get_v(0, iy + 1, iz));
+        }
+    }
+    return m;
+}
+
+inline ddg::SurfaceMesh make_holed_bumpy_sphere() {
+    ddg::SurfaceMesh s = make_icosphere(1.05, 2, true);
+    ddg::SurfaceMesh out;
+    out.vertices = s.vertices;
+    for (const auto& t : s.triangles) {
+        const geom::Vec3d c = {
+            (s.vertices[t[0]].x + s.vertices[t[1]].x + s.vertices[t[2]].x) / 3.0,
+            (s.vertices[t[0]].y + s.vertices[t[1]].y + s.vertices[t[2]].y) / 3.0,
+            (s.vertices[t[0]].z + s.vertices[t[1]].z + s.vertices[t[2]].z) / 3.0,
+        };
+        const bool hole1 = (c.z > 0.78 && std::hypot(c.x, c.y) < 0.72);
+        const bool hole2 = (c.x > 0.78 && std::hypot(c.y, c.z) < 0.65);
+        if (!hole1 && !hole2) out.triangles.push_back(t);
+    }
+    std::vector<std::uint32_t> remap(out.vertices.size(),
+                                     std::numeric_limits<std::uint32_t>::max());
+    ddg::SurfaceMesh comp;
+    for (const auto& t : out.triangles) {
+        mesh::Tri nt{};
+        for (int k = 0; k < 3; ++k) {
+            const std::uint32_t u = t[static_cast<std::size_t>(k)];
+            if (remap[u] == std::numeric_limits<std::uint32_t>::max()) {
+                remap[u] = static_cast<std::uint32_t>(comp.vertices.size());
+                comp.vertices.push_back(out.vertices[u]);
+            }
+            nt[static_cast<std::size_t>(k)] = remap[u];
+        }
+        comp.triangles.push_back(nt);
+    }
+    return comp;
+}
+
+struct TdaAlphaCache {
+    int preset = -1;
+    std::vector<geom::Vec3d> pts;
+    std::vector<std::pair<std::array<std::uint32_t, 2>, double>> edges;
+    std::vector<std::pair<std::array<std::uint32_t, 3>, double>> tris;
+    std::vector<std::pair<std::array<std::uint32_t, 4>, double>> tets;
+    tda::PersistenceDiagram diagram;
+    double compute_ms = 0.0;
+    double max_alpha = 1.2;
+};
+TdaAlphaCache g_tda_cache;
+
+inline void ensure_tda_alpha_cache(int preset) {
+    if (g_tda_cache.preset == preset && !g_tda_cache.pts.empty()) return;
+    g_tda_cache = {};
+    g_tda_cache.preset = preset;
+
+    std::mt19937 rng(preset == 0 ? 101u : 202u);
+    std::uniform_real_distribution<double> jit(-0.015, 0.015);
+    if (preset == 0) {
+        const int nu = 16;
+        const int nv = 9;
+        const double R = 0.85;
+        const double r = 0.36;
+        for (int i = 0; i < nu; ++i) {
+            const double u = 2.0 * kPi * static_cast<double>(i) / static_cast<double>(nu);
+            for (int j = 0; j < nv; ++j) {
+                const double v = 2.0 * kPi * static_cast<double>(j) / static_cast<double>(nv);
+                const double rr = R + r * std::cos(v);
+                g_tda_cache.pts.push_back({rr * std::cos(u) + jit(rng), rr * std::sin(u) + jit(rng),
+                                           r * std::sin(v) + jit(rng)});
+            }
+        }
+        g_tda_cache.max_alpha = 1.15;
+    } else {
+        const int n = 110;
+        const double ga = kPi * (3.0 - std::sqrt(5.0));
+        for (int i = 0; i < n; ++i) {
+            const double y = 1.0 - 2.0 * (static_cast<double>(i) + 0.5) / static_cast<double>(n);
+            const double rad = std::sqrt(std::max(0.0, 1.0 - y * y));
+            const double th = ga * static_cast<double>(i);
+            g_tda_cache.pts.push_back(
+                {std::cos(th) * rad + jit(rng), y + jit(rng), std::sin(th) * rad + jit(rng)});
+        }
+        g_tda_cache.max_alpha = 1.15;
+    }
+
+    const auto t0 = Clock::now();
+    const geom::GridTransform xf = geom::GridTransform::from_points(g_tda_cache.pts, 0.85);
+    std::vector<geom::IPoint> ipts(g_tda_cache.pts.size());
+    for (std::size_t i = 0; i < g_tda_cache.pts.size(); ++i) {
+        ipts[i] = geom::quantize(g_tda_cache.pts[i], xf);
+    }
+    const delaunay::Delaunay3D del = delaunay::delaunay_3d(ipts);
+    const std::size_t nv = del.points.size();
+    std::vector<geom::Vec3d> wpts(nv);
+    for (std::size_t i = 0; i < nv; ++i) wpts[i] = geom::dequantize(del.points[i], xf);
+    g_tda_cache.pts = wpts;
+
+    const std::size_t nt = del.tets.size();
+    std::vector<double> tet_r(nt, 0.0);
+    for (std::size_t ti = 0; ti < nt; ++ti) {
+        tet_r[ti] = std::sqrt(std::max(0.0, del.circumradius_sq(static_cast<std::uint32_t>(ti)))) *
+                    xf.scale;
+        std::array<std::uint32_t, 4> tv = {del.tets[ti][0], del.tets[ti][1], del.tets[ti][2],
+                                           del.tets[ti][3]};
+        std::sort(tv.begin(), tv.end());
+        g_tda_cache.tets.emplace_back(tv, tet_r[ti]);
+    }
+
+    struct FaceInfo {
+        std::vector<std::pair<std::uint32_t, std::uint32_t>> tets_opp;
+        double birth = std::numeric_limits<double>::infinity();
+    };
+    std::unordered_map<std::array<std::uint32_t, 3>, FaceInfo, tda::detail::TriHash> faces;
+    faces.reserve(nt * 3 + 16);
+    for (std::uint32_t ti = 0; ti < static_cast<std::uint32_t>(nt); ++ti) {
+        const auto& t = del.tets[ti];
+        for (int skip = 0; skip < 4; ++skip) {
+            std::array<std::uint32_t, 3> fv{};
+            int pos = 0;
+            for (int k = 0; k < 4; ++k) {
+                if (k != skip) fv[static_cast<std::size_t>(pos++)] = t[static_cast<std::size_t>(k)];
+            }
+            std::sort(fv.begin(), fv.end());
+            faces[fv].tets_opp.emplace_back(ti, t[static_cast<std::size_t>(skip)]);
+        }
+    }
+
+    struct EdgeInfo {
+        std::vector<std::pair<double, std::uint32_t>> face_opp;
+        double birth = std::numeric_limits<double>::infinity();
+    };
+    std::unordered_map<std::uint64_t, EdgeInfo> edges;
+    edges.reserve(nt * 3 + 16);
+    for (auto& [fv, finfo] : faces) {
+        const auto [cc, r2] = tda::detail::tri_circumcircle(wpts[fv[0]], wpts[fv[1]], wpts[fv[2]]);
+        double min_tet_r = std::numeric_limits<double>::infinity();
+        bool is_gabriel = true;
+        for (const auto& [tid, opp] : finfo.tets_opp) {
+            min_tet_r = std::min(min_tet_r, tet_r[tid]);
+            const double d2 = ddg::v_norm2(ddg::v_sub(wpts[opp], cc));
+            if (d2 < r2 - 1e-12 * std::max(1.0, r2)) is_gabriel = false;
+        }
+        finfo.birth = is_gabriel ? std::min(std::sqrt(std::max(0.0, r2)), min_tet_r) : min_tet_r;
+        g_tda_cache.tris.emplace_back(fv, finfo.birth);
+        edges[tda::detail::pack_edge2(fv[0], fv[1])].face_opp.emplace_back(finfo.birth, fv[2]);
+        edges[tda::detail::pack_edge2(fv[0], fv[2])].face_opp.emplace_back(finfo.birth, fv[1]);
+        edges[tda::detail::pack_edge2(fv[1], fv[2])].face_opp.emplace_back(finfo.birth, fv[0]);
+    }
+
+    for (auto& [ek, einfo] : edges) {
+        const auto u = static_cast<std::uint32_t>(ek >> 32);
+        const auto v = static_cast<std::uint32_t>(ek & 0xffffffffu);
+        const geom::Vec3d mid = ddg::v_scale(ddg::v_add(wpts[u], wpts[v]), 0.5);
+        const double r2 = 0.25 * ddg::v_norm2(ddg::v_sub(wpts[u], wpts[v]));
+        double min_face_b = std::numeric_limits<double>::infinity();
+        bool is_gabriel = true;
+        for (const auto& [fb, opp] : einfo.face_opp) {
+            min_face_b = std::min(min_face_b, fb);
+            if (ddg::v_norm2(ddg::v_sub(wpts[opp], mid)) < r2 - 1e-12 * std::max(1.0, r2)) {
+                is_gabriel = false;
+            }
+        }
+        einfo.birth = is_gabriel ? std::min(std::sqrt(std::max(0.0, r2)), min_face_b) : min_face_b;
+        g_tda_cache.edges.emplace_back(std::array<std::uint32_t, 2>{u, v}, einfo.birth);
+    }
+
+    g_tda_cache.diagram = tda::alpha_complex_3d_persistence(g_tda_cache.pts);
+    g_tda_cache.compute_ms = std::chrono::duration<double, std::milli>(Clock::now() - t0).count();
+}
+
+}  // namespace studio
+
+// ===========================================================================
+// Mode 5 (Phase 10): Reconstruction / Repair / Certified QEM / Alpha Shape
+// ===========================================================================
+
+KRI_EXPORT void kri_demo_run_reconstruct(int sub_mode, int param1, float param2, int flag) {
+    g_buf.clear();
+    const auto t0 = Clock::now();
+
+    if (sub_mode == 0) {
+        const int grid_res = std::clamp(param1, 12, 26);
+        const double noise = std::clamp(static_cast<double>(param2), 0.0, 0.06);
+        std::mt19937 rng(77u);
+        std::normal_distribution<double> nd(0.0, noise);
+        std::vector<geom::Vec3d> cloud;
+        if (flag == 0) {
+            const int nu = 24;
+            const int nv = 12;
+            const double R = 0.85;
+            const double r = 0.36;
+            cloud.reserve(static_cast<std::size_t>(nu * nv));
+            for (int i = 0; i < nu; ++i) {
+                const double u = 2.0 * kPi * static_cast<double>(i) / static_cast<double>(nu);
+                for (int j = 0; j < nv; ++j) {
+                    const double v = 2.0 * kPi * static_cast<double>(j) / static_cast<double>(nv);
+                    const double rr = R + r * std::cos(v);
+                    cloud.push_back({rr * std::cos(u) + nd(rng), rr * std::sin(u) + nd(rng),
+                                     r * std::sin(v) + nd(rng)});
+                }
+            }
+        } else {
+            const int n = 320;
+            const double ga = kPi * (3.0 - std::sqrt(5.0));
+            cloud.reserve(static_cast<std::size_t>(n));
+            for (int i = 0; i < n; ++i) {
+                const double y =
+                    1.0 - 2.0 * (static_cast<double>(i) + 0.5) / static_cast<double>(n);
+                const double rad = std::sqrt(std::max(0.0, 1.0 - y * y));
+                const double th = ga * static_cast<double>(i);
+                const geom::Vec3d u = {std::cos(th) * rad, y, std::sin(th) * rad};
+                const double bump = 1.0 + 0.16 * std::sin(3.0 * u.x) * std::cos(3.0 * u.y) +
+                                    0.12 * std::sin(4.0 * u.z);
+                cloud.push_back({u.x * bump + nd(rng), u.y * bump + nd(rng), u.z * bump + nd(rng)});
+            }
+        }
+
+        reconstruct::NormalEstimationOptions nopt;
+        nopt.k_neighbors = 12;
+        reconstruct::GwnReconstructOptions ropt;
+        ropt.resolution = grid_res;
+        ropt.iso = 0.5;
+        ropt.gwn_beta = 2.0;
+        const ddg::SurfaceMesh surf =
+            reconstruct::reconstruct_unoriented_point_cloud(cloud, nopt, ropt);
+        const double ms = std::chrono::duration<double, std::milli>(Clock::now() - t0).count();
+        const ddg::SurfaceTopology topo = ddg::build_topology(surf);
+
+        std::vector<std::array<float, 3>> vcol(surf.vertices.size());
+        for (std::size_t i = 0; i < surf.vertices.size(); ++i) {
+            const double zn = std::clamp(0.5 + 0.4 * surf.vertices[i].z, 0.15, 0.92);
+            vcol[i] = colormap_viridis(zn);
+        }
+        studio::emit_smooth_surface_colored(surf, vcol, {}, false);
+        g_buf.points.reserve(cloud.size() * 3);
+        for (const auto& p : cloud) {
+            g_buf.points.push_back(static_cast<float>(p.x));
+            g_buf.points.push_back(static_cast<float>(p.y));
+            g_buf.points.push_back(static_cast<float>(p.z));
+        }
+
+        char jb[512];
+        std::snprintf(
+            jb, sizeof(jb),
+            "{\"mode\":\"reconstruct\",\"sub\":\"gwn_cloud\",\"compute_ms\":%.2f,"
+            "\"input_points\":%zu,\"vertices\":%zu,\"triangles\":%zu,\"euler_chi\":%lld,"
+            "\"genus\":%lld,\"manifold\":%d,\"closed\":%d,\"grid_res\":%d}",
+            ms, cloud.size(), surf.vertices.size(), surf.triangles.size(),
+            static_cast<long long>(topo.euler_characteristic), static_cast<long long>(topo.genus),
+            (topo.is_edge_manifold && topo.is_closed) ? 1 : 0, topo.is_closed ? 1 : 0, grid_res);
+        g_buf.stats_json = jb;
+        return;
+    }
+
+    if (sub_mode == 1) {
+        const ddg::SurfaceMesh holed = studio::make_holed_bumpy_sphere();
+        if (flag == 1) {
+            const ddg::SurfaceTopology topo = ddg::build_topology(holed);
+            const double ms = std::chrono::duration<double, std::milli>(Clock::now() - t0).count();
+            std::vector<std::array<float, 3>> vcol(holed.vertices.size(), {0.32f, 0.56f, 0.88f});
+            studio::emit_smooth_surface_colored(holed, vcol, {}, false);
+            for (const auto& loop : topo.boundary_loops) {
+                for (std::size_t i = 0; i < loop.size(); ++i) {
+                    const auto& a = holed.vertices[loop[i]];
+                    const auto& b = holed.vertices[loop[(i + 1) % loop.size()]];
+                    g_buf.wire_segments.push_back(static_cast<float>(a.x));
+                    g_buf.wire_segments.push_back(static_cast<float>(a.y));
+                    g_buf.wire_segments.push_back(static_cast<float>(a.z));
+                    g_buf.wire_segments.push_back(static_cast<float>(b.x));
+                    g_buf.wire_segments.push_back(static_cast<float>(b.y));
+                    g_buf.wire_segments.push_back(static_cast<float>(b.z));
+                    g_buf.points.push_back(static_cast<float>(a.x));
+                    g_buf.points.push_back(static_cast<float>(a.y));
+                    g_buf.points.push_back(static_cast<float>(a.z));
+                }
+            }
+            char jb[512];
+            std::snprintf(jb, sizeof(jb),
+                          "{\"mode\":\"reconstruct\",\"sub\":\"hole_before\",\"compute_ms\":%.2f,"
+                          "\"vertices\":%zu,\"triangles\":%zu,\"holes_detected\":%zu,"
+                          "\"holes_filled\":0,\"euler_chi\":%lld,\"manifold\":0,\"closed\":0}",
+                          ms, holed.vertices.size(), holed.triangles.size(),
+                          topo.boundary_loops.size(),
+                          static_cast<long long>(topo.euler_characteristic));
+            g_buf.stats_json = jb;
+            return;
+        }
+
+        repair::HoleFillOptions hopt;
+        hopt.subdivide_patch = true;
+        hopt.fair_biharmonic = (param1 != 0);
+        const repair::HoleFillResult res = repair::fill_holes_biharmonic(holed, hopt);
+        const double ms = std::chrono::duration<double, std::milli>(Clock::now() - t0).count();
+        const ddg::SurfaceTopology topo = ddg::build_topology(res.surface);
+
+        std::vector<std::array<float, 3>> tri_rgb(res.surface.triangles.size());
+        const std::size_t orig_tris = holed.triangles.size();
+        for (std::size_t i = 0; i < res.surface.triangles.size(); ++i) {
+            tri_rgb[i] = (i < orig_tris) ? std::array<float, 3>{0.30f, 0.58f, 0.90f}
+                                         : std::array<float, 3>{0.18f, 0.86f, 0.56f};
+        }
+        emit_flat_surface(res.surface, tri_rgb, true);
+
+        char jb[512];
+        std::snprintf(
+            jb, sizeof(jb),
+            "{\"mode\":\"reconstruct\",\"sub\":\"hole_fill\",\"compute_ms\":%.2f,"
+            "\"vertices\":%zu,\"triangles\":%zu,\"holes_detected\":%zu,\"holes_filled\":%zu,"
+            "\"added_tris\":%zu,\"euler_chi\":%lld,\"manifold\":%d,\"closed\":%d,\"faired\":%d}",
+            ms, res.surface.vertices.size(), res.surface.triangles.size(), res.holes_detected,
+            res.holes_filled, res.added_triangles,
+            static_cast<long long>(topo.euler_characteristic),
+            (topo.is_edge_manifold && topo.is_closed) ? 1 : 0, topo.is_closed ? 1 : 0,
+            hopt.fair_biharmonic ? 1 : 0);
+        g_buf.stats_json = jb;
+        return;
+    }
+
+    if (sub_mode == 2) {
+        const ddg::SurfaceMesh torus = make_torus(0.95, 0.38, 32, 18);
+        remesh::QemOptions qopt;
+        qopt.target_triangles = static_cast<std::size_t>(std::clamp(param1, 140, 1152));
+        qopt.prevent_self_intersection = (flag != 0);
+        const remesh::QemResult qres = remesh::simplify_qem_certified(torus, qopt);
+        const double ms = std::chrono::duration<double, std::milli>(Clock::now() - t0).count();
+        const ddg::SurfaceTopology topo = ddg::build_topology(qres.surface);
+        const bool nsi = studio::surface_is_self_intersecting(qres.surface);
+
+        std::vector<std::array<float, 3>> tri_rgb(qres.surface.triangles.size());
+        for (std::size_t i = 0; i < qres.surface.triangles.size(); ++i) {
+            const auto& t = qres.surface.triangles[i];
+            const double z = (qres.surface.vertices[t[0]].z + qres.surface.vertices[t[1]].z +
+                              qres.surface.vertices[t[2]].z) /
+                             3.0;
+            tri_rgb[i] = colormap_viridis(std::clamp(0.5 + 1.0 * z, 0.12, 0.92));
+        }
+        emit_flat_surface(qres.surface, tri_rgb, true);
+
+        char jb[512];
+        std::snprintf(
+            jb, sizeof(jb),
+            "{\"mode\":\"reconstruct\",\"sub\":\"qem\",\"compute_ms\":%.2f,"
+            "\"initial_tris\":%zu,\"triangles\":%zu,\"vertices\":%zu,\"collapses\":%zu,"
+            "\"rejected_link\":%zu,\"rejected_nsi\":%zu,\"euler_chi\":%lld,\"genus\":%lld,"
+            "\"manifold\":%d,\"self_int\":%d}",
+            ms, qres.initial_triangles, qres.final_triangles, qres.surface.vertices.size(),
+            qres.collapses_performed, qres.rejected_link, qres.rejected_self_intersect,
+            static_cast<long long>(topo.euler_characteristic), static_cast<long long>(topo.genus),
+            (topo.is_edge_manifold && topo.is_closed) ? 1 : 0, nsi ? 1 : 0);
+        g_buf.stats_json = jb;
+        return;
+    }
+
+    std::vector<geom::Vec3d> pts;
+    if (flag == 0) {
+        for (int x = 0; x < 4; ++x)
+            for (int y = 0; y < 4; ++y)
+                for (int z = 0; z < 4; ++z)
+                    pts.push_back({-0.9 + 0.6 * x, -0.9 + 0.6 * y, -0.9 + 0.6 * z});
+    } else {
+        for (int i = 0; i < 16; ++i) {
+            const double u = 2.0 * kPi * static_cast<double>(i) / 16.0;
+            for (int j = 0; j < 9; ++j) {
+                const double v = 2.0 * kPi * static_cast<double>(j) / 9.0;
+                const double rr = 0.85 + 0.35 * std::cos(v);
+                pts.push_back({rr * std::cos(u), rr * std::sin(u), 0.35 * std::sin(v)});
+            }
+        }
+    }
+    const double alpha = std::clamp(static_cast<double>(param2), 0.20, 2.00);
+    const reconstruct::AlphaShapeResult ares = reconstruct::reconstruct_alpha_shape(pts, alpha);
+    const double ms = std::chrono::duration<double, std::milli>(Clock::now() - t0).count();
+    const ddg::SurfaceTopology topo = ddg::build_topology(ares.surface);
+
+    std::vector<std::array<float, 3>> tri_rgb(ares.surface.triangles.size(), {0.95f, 0.62f, 0.20f});
+    emit_flat_surface(ares.surface, tri_rgb, true);
+    g_buf.points.reserve(pts.size() * 3);
+    for (const auto& p : pts) {
+        g_buf.points.push_back(static_cast<float>(p.x));
+        g_buf.points.push_back(static_cast<float>(p.y));
+        g_buf.points.push_back(static_cast<float>(p.z));
+    }
+    char jb[512];
+    std::snprintf(jb, sizeof(jb),
+                  "{\"mode\":\"reconstruct\",\"sub\":\"alpha\",\"compute_ms\":%.2f,\"alpha\":%.2f,"
+                  "\"kept_tets\":%zu,\"vertices\":%zu,\"triangles\":%zu,\"euler_chi\":%lld,"
+                  "\"manifold\":%d,\"closed\":%d}",
+                  ms, alpha, ares.kept_alpha_tets, ares.surface.vertices.size(),
+                  ares.surface.triangles.size(), static_cast<long long>(topo.euler_characteristic),
+                  (topo.is_edge_manifold && topo.is_closed) ? 1 : 0, topo.is_closed ? 1 : 0);
+    g_buf.stats_json = jb;
+}
+
+// ===========================================================================
+// Mode 6 (Phase 11): TDA — 3D Alpha Complex Persistence & Tree-Cotree Loops
+// ===========================================================================
+
+KRI_EXPORT void kri_demo_run_tda(int preset, float alpha_val, int show_wire) {
+    g_buf.clear();
+    const auto t0 = Clock::now();
+
+    if (preset == 2 || preset == 3) {
+        ddg::SurfaceMesh surf;
+        if (preset == 2) {
+            surf = make_torus(0.92, 0.36, 32, 18);
+        } else {
+            const ddg::SurfaceMesh box = make_box(2.1, 1.1, 0.72);
+            ddg::SurfaceMesh c1 = make_cylinder(0.28, 1.4, 20, 2);
+            ddg::SurfaceMesh c2 = make_cylinder(0.28, 1.4, 20, 2);
+            transform_mesh(c1, -0.48, 0.0, 0.0, 0.0, 1.0);
+            transform_mesh(c2, 0.48, 0.0, 0.0, 0.0, 1.0);
+            const geom::GridTransform xf = geom::GridTransform::from_point_sets(
+                {&box.vertices, &c1.vertices, &c2.vertices}, 0.85);
+            const mesh::TriMesh q_box = geom::quantize_mesh(box.vertices, box.triangles, xf).mesh;
+            const mesh::TriMesh q_c1 = geom::quantize_mesh(c1.vertices, c1.triangles, xf).mesh;
+            const mesh::TriMesh q_c2 = geom::quantize_mesh(c2.vertices, c2.triangles, xf).mesh;
+            csg::Indicator ind;
+            ind.nodes = {
+                {csg::Indicator::Kind::Source, 0, 0, 0}, {csg::Indicator::Kind::Source, 1, 0, 0},
+                {csg::Indicator::Kind::Source, 2, 0, 0}, {csg::Indicator::Kind::Or, 0, 1, 2},
+                {csg::Indicator::Kind::Not, 0, 3, 0},    {csg::Indicator::Kind::And, 0, 0, 4},
+            };
+            const csg::SoupMesh g2 =
+                csg::localized_boolean_nary({q_box, q_c1, q_c2}, {0, 0, 0}, ind);
+            surf.vertices.resize(g2.vertices.size());
+            for (std::size_t i = 0; i < g2.vertices.size(); ++i)
+                surf.vertices[i] = geom::dequantize(g2.vertices[i], xf);
+            surf.triangles = g2.triangles;
+        }
+
+        const tda::SurfaceHomologyReport rep = tda::analyze_surface_topology(surf);
+        const double ms = std::chrono::duration<double, std::milli>(Clock::now() - t0).count();
+
+        std::vector<std::array<float, 3>> vcol(surf.vertices.size(), {0.20f, 0.34f, 0.54f});
+        studio::emit_smooth_surface_colored(surf, vcol, {}, false);
+
+        const std::vector<geom::Vec3d> norms = ddg::compute_vertex_normals(surf);
+        for (const auto& loop : rep.generator_loops) {
+            const std::size_t klen = loop.size();
+            for (std::size_t i = 0; i < klen; ++i) {
+                const std::uint32_t u = loop[i];
+                const std::uint32_t v = loop[(i + 1) % klen];
+                const geom::Vec3d a = ddg::v_add(surf.vertices[u], ddg::v_scale(norms[u], 0.018));
+                const geom::Vec3d b = ddg::v_add(surf.vertices[v], ddg::v_scale(norms[v], 0.018));
+                g_buf.wire_segments.push_back(static_cast<float>(a.x));
+                g_buf.wire_segments.push_back(static_cast<float>(a.y));
+                g_buf.wire_segments.push_back(static_cast<float>(a.z));
+                g_buf.wire_segments.push_back(static_cast<float>(b.x));
+                g_buf.wire_segments.push_back(static_cast<float>(b.y));
+                g_buf.wire_segments.push_back(static_cast<float>(b.z));
+                g_buf.points.push_back(static_cast<float>(a.x));
+                g_buf.points.push_back(static_cast<float>(a.y));
+                g_buf.points.push_back(static_cast<float>(a.z));
+            }
+        }
+
+        char jb[640];
+        std::snprintf(
+            jb, sizeof(jb),
+            "{\"mode\":\"tda\",\"sub\":\"generators\",\"compute_ms\":%.2f,\"vertices\":%zu,"
+            "\"triangles\":%zu,\"beta0\":%zu,\"beta1\":%zu,\"beta2\":%zu,\"genus\":%lld,"
+            "\"orientable\":%d,\"loops\":%zu,\"euler_chi\":%lld,\"bars\":[]}",
+            ms, surf.vertices.size(), surf.triangles.size(), rep.z2.betti[0], rep.z2.betti[1],
+            rep.z2.betti[2], static_cast<long long>(rep.genus), rep.is_orientable ? 1 : 0,
+            rep.generator_loops.size(), static_cast<long long>(rep.euler_characteristic));
+        g_buf.stats_json = jb;
+        return;
+    }
+
+    studio::ensure_tda_alpha_cache(preset);
+    const double alpha =
+        std::clamp(static_cast<double>(alpha_val), 0.0, studio::g_tda_cache.max_alpha);
+    const auto& pts = studio::g_tda_cache.pts;
+
+    tda::SimplicialComplex sc;
+    sc.num_vertices = static_cast<std::uint32_t>(pts.size());
+    std::size_t active_edges = 0;
+    std::size_t active_tris = 0;
+    std::size_t active_tets = 0;
+
+    for (const auto& [e, b] : studio::g_tda_cache.edges) {
+        if (b <= alpha) {
+            sc.add_edge(e[0], e[1]);
+            ++active_edges;
+            if (show_wire != 0) {
+                const auto& p0 = pts[e[0]];
+                const auto& p1 = pts[e[1]];
+                g_buf.wire_segments.push_back(static_cast<float>(p0.x));
+                g_buf.wire_segments.push_back(static_cast<float>(p0.y));
+                g_buf.wire_segments.push_back(static_cast<float>(p0.z));
+                g_buf.wire_segments.push_back(static_cast<float>(p1.x));
+                g_buf.wire_segments.push_back(static_cast<float>(p1.y));
+                g_buf.wire_segments.push_back(static_cast<float>(p1.z));
+            }
+        }
+    }
+
+    std::uint32_t base = 0;
+    for (const auto& [t, b] : studio::g_tda_cache.tris) {
+        if (b <= alpha) {
+            sc.add_triangle(t[0], t[1], t[2]);
+            ++active_tris;
+            const auto& p0 = pts[t[0]];
+            const auto& p1 = pts[t[1]];
+            const auto& p2 = pts[t[2]];
+            const geom::Vec3d fn =
+                ddg::v_normalize_safe(ddg::v_cross(ddg::v_sub(p1, p0), ddg::v_sub(p2, p0)));
+            const auto col = colormap_viridis(
+                std::clamp(b / std::max(studio::g_tda_cache.max_alpha, 1e-6), 0.08, 0.96));
+            const std::array<geom::Vec3d, 3> tri_pts = {p0, p1, p2};
+            for (int k = 0; k < 3; ++k) {
+                const auto& q = tri_pts[static_cast<std::size_t>(k)];
+                g_buf.vertices.push_back(static_cast<float>(q.x));
+                g_buf.vertices.push_back(static_cast<float>(q.y));
+                g_buf.vertices.push_back(static_cast<float>(q.z));
+                g_buf.normals.push_back(static_cast<float>(fn.x));
+                g_buf.normals.push_back(static_cast<float>(fn.y));
+                g_buf.normals.push_back(static_cast<float>(fn.z));
+                g_buf.colors.push_back(col[0]);
+                g_buf.colors.push_back(col[1]);
+                g_buf.colors.push_back(col[2]);
+                g_buf.scalars.push_back(static_cast<float>(b));
+                g_buf.indices.push_back(base++);
+            }
+        }
+    }
+    for (const auto& [q, b] : studio::g_tda_cache.tets) {
+        if (b <= alpha) {
+            sc.add_tetrahedron(q[0], q[1], q[2], q[3]);
+            ++active_tets;
+        }
+    }
+    sc.finalize();
+    const tda::HomologyResult hres = tda::compute_homology_z2(sc);
+    const double filter_ms = std::chrono::duration<double, std::milli>(Clock::now() - t0).count();
+
+    g_buf.points.reserve(pts.size() * 3);
+    for (const auto& p : pts) {
+        g_buf.points.push_back(static_cast<float>(p.x));
+        g_buf.points.push_back(static_cast<float>(p.y));
+        g_buf.points.push_back(static_cast<float>(p.z));
+    }
+
+    std::vector<tda::PersistencePair> top_bars;
+    for (std::uint8_t d = 0; d <= 2; ++d) {
+        auto v = studio::g_tda_cache.diagram.by_dim(d, 0.02);
+        std::sort(v.begin(), v.end(), [](const auto& a, const auto& b) {
+            const double pa = a.is_essential() ? 1e9 : a.persistence();
+            const double pb = b.is_essential() ? 1e9 : b.persistence();
+            return pa > pb;
+        });
+        const std::size_t lim = (d == 0) ? 10 : 12;
+        for (std::size_t i = 0; i < std::min(v.size(), lim); ++i) top_bars.push_back(v[i]);
+    }
+
+    std::string bars_json = "[";
+    for (std::size_t i = 0; i < top_bars.size(); ++i) {
+        char bb[96];
+        const double dval =
+            top_bars[i].is_essential() ? studio::g_tda_cache.max_alpha * 1.05 : top_bars[i].death;
+        std::snprintf(bb, sizeof(bb), "%s[%u,%.4f,%.4f,%d]", (i > 0 ? "," : ""),
+                      static_cast<unsigned>(top_bars[i].dim), top_bars[i].birth, dval,
+                      top_bars[i].is_essential() ? 1 : 0);
+        bars_json += bb;
+    }
+    bars_json += "]";
+
+    char jb[512];
+    std::snprintf(
+        jb, sizeof(jb),
+        "{\"mode\":\"tda\",\"sub\":\"alpha_ph\",\"compute_ms\":%.2f,\"filter_ms\":%.2f,"
+        "\"alpha\":%.3f,\"max_alpha\":%.3f,\"points\":%zu,\"edges\":%zu,\"triangles\":%zu,"
+        "\"tets\":%zu,\"beta0\":%zu,\"beta1\":%zu,\"beta2\":%zu,\"bars\":",
+        studio::g_tda_cache.compute_ms, filter_ms, alpha, studio::g_tda_cache.max_alpha, pts.size(),
+        active_edges, active_tris, active_tets, hres.betti[0], hres.betti[1], hres.betti[2]);
+    g_buf.stats_json = std::string(jb) + bars_json + "}";
+}
+
+// ===========================================================================
+// Mode 7 (Phase 12A): ARAP Deformation / NSI Auto-Repair Sculpt / Elasto-Plastic FEM
+// ===========================================================================
+
+KRI_EXPORT void kri_demo_run_deform(int sub_mode, float param1, float param2, int flag) {
+    g_buf.clear();
+    const auto t0 = Clock::now();
+
+    if (sub_mode == 0) {
+        const ddg::SurfaceMesh rest = (flag == 0)
+                                          ? studio::make_subdivided_bar(2.2, 0.56, 0.56, 12, 4, 4)
+                                          : make_torus(0.92, 0.34, 24, 14);
+        const std::size_t nv = rest.vertices.size();
+        std::vector<std::uint8_t> is_handle(nv, 0);
+        std::vector<geom::Vec3d> handle_pos = rest.vertices;
+
+        const double twist_rad = static_cast<double>(param1) * kPi / 180.0;
+        const double bend_y = static_cast<double>(param2);
+        const double cs = std::cos(twist_rad);
+        const double sn = std::sin(twist_rad);
+
+        for (std::size_t i = 0; i < nv; ++i) {
+            const auto& p = rest.vertices[i];
+            if (p.x < -0.92) {
+                is_handle[i] = 1;
+                handle_pos[i] = p;
+            } else if (p.x > 0.92) {
+                is_handle[i] = 1;
+                const double y1 = cs * p.y - sn * p.z + bend_y;
+                const double z1 = sn * p.y + cs * p.z;
+                handle_pos[i] = {p.x, y1, z1};
+            }
+        }
+
+        deform::ArapOptions aopt;
+        aopt.max_iters = 10;
+        aopt.rel_tol = 1e-5;
+        const deform::DeformResult dres = deform::deform_arap(rest, is_handle, handle_pos, aopt);
+        const double ms = std::chrono::duration<double, std::milli>(Clock::now() - t0).count();
+        const ddg::SurfaceTopology topo = ddg::build_topology(dres.surface);
+
+        double max_disp = 0.0;
+        std::vector<double> disp(nv, 0.0);
+        for (std::size_t i = 0; i < nv; ++i) {
+            disp[i] = ddg::v_norm(ddg::v_sub(dres.surface.vertices[i], rest.vertices[i]));
+            max_disp = std::max(max_disp, disp[i]);
+        }
+        const double dnorm = std::max(max_disp, 1e-6);
+        std::vector<std::array<float, 3>> vcol(nv);
+        std::vector<float> vsc(nv);
+        for (std::size_t i = 0; i < nv; ++i) {
+            const double t = disp[i] / dnorm;
+            vcol[i] = colormap_viridis(0.12 + 0.85 * t);
+            vsc[i] = static_cast<float>(t);
+            if (is_handle[i]) {
+                const auto& hp = dres.surface.vertices[i];
+                g_buf.points.push_back(static_cast<float>(hp.x));
+                g_buf.points.push_back(static_cast<float>(hp.y));
+                g_buf.points.push_back(static_cast<float>(hp.z));
+            }
+        }
+        studio::emit_smooth_surface_colored(dres.surface, vcol, vsc, true);
+
+        char jb[512];
+        std::snprintf(jb, sizeof(jb),
+                      "{\"mode\":\"deform\",\"sub\":\"arap\",\"compute_ms\":%.2f,\"iterations\":%d,"
+                      "\"vertices\":%zu,\"triangles\":%zu,\"max_disp\":%.3f,\"manifold\":%d}",
+                      ms, dres.iterations, dres.surface.vertices.size(),
+                      dres.surface.triangles.size(), max_disp,
+                      (topo.is_edge_manifold && topo.is_closed) ? 1 : 0);
+        g_buf.stats_json = jb;
+        return;
+    }
+
+    if (sub_mode == 1) {
+        const ddg::SurfaceMesh sphere = make_icosphere(1.0, 2);
+        deform::SculptBrushOptions sopt;
+        sopt.type = deform::SculptBrushType::Grab;
+        sopt.center = {0.0, 0.0, 1.0};
+        sopt.direction = {0.0, 0.0, -1.0};
+        sopt.radius = std::clamp(static_cast<double>(param2), 0.45, 1.25);
+        sopt.strength = std::clamp(static_cast<double>(param1), 0.20, 2.40);
+        sopt.dynamic_topology = true;
+        sopt.max_detail_edge = 0.28;
+        sopt.auto_repair_self_intersection = (flag != 0);
+
+        const deform::DeformResult sres = deform::sculpt_brush_stroke(sphere, sopt);
+        const double ms = std::chrono::duration<double, std::milli>(Clock::now() - t0).count();
+        const ddg::SurfaceTopology topo = ddg::build_topology(sres.surface);
+        const bool final_nsi = studio::surface_is_self_intersecting(sres.surface);
+
+        std::vector<std::array<float, 3>> tri_rgb(sres.surface.triangles.size());
+        for (std::size_t i = 0; i < sres.surface.triangles.size(); ++i) {
+            const auto& t = sres.surface.triangles[i];
+            const double z = (sres.surface.vertices[t[0]].z + sres.surface.vertices[t[1]].z +
+                              sres.surface.vertices[t[2]].z) /
+                             3.0;
+            tri_rgb[i] = final_nsi ? std::array<float, 3>{0.94f, 0.34f, 0.32f}
+                                   : colormap_viridis(std::clamp(0.5 + 0.45 * z, 0.14, 0.92));
+        }
+        emit_flat_surface(sres.surface, tri_rgb, true);
+
+        char jb[512];
+        std::snprintf(
+            jb, sizeof(jb),
+            "{\"mode\":\"deform\",\"sub\":\"sculpt\",\"compute_ms\":%.2f,\"vertices\":%zu,"
+            "\"triangles\":%zu,\"had_self_int\":%d,\"repaired\":%d,\"final_nsi\":%d,"
+            "\"manifold\":%d,\"euler_chi\":%lld}",
+            ms, sres.surface.vertices.size(), sres.surface.triangles.size(),
+            sres.had_self_intersection ? 1 : 0, sres.repaired_self_intersection ? 1 : 0,
+            final_nsi ? 1 : 0, (topo.is_edge_manifold && topo.is_closed) ? 1 : 0,
+            static_cast<long long>(topo.euler_characteristic));
+        g_buf.stats_json = jb;
+        return;
+    }
+
+    const int nx = 3;
+    const int ny = 3;
+    const int nz = 3;
+    deform::TetFemMesh fem;
+    std::vector<std::uint8_t> is_fixed;
+    auto vid = [&](int ix, int iy, int iz) {
+        return static_cast<std::uint32_t>((iz * (ny + 1) + iy) * (nx + 1) + ix);
+    };
+    for (int iz = 0; iz <= nz; ++iz)
+        for (int iy = 0; iy <= ny; ++iy)
+            for (int ix = 0; ix <= nx; ++ix) {
+                const geom::Vec3d p = {-0.75 + 0.5 * ix, -0.75 + 0.5 * iy, -0.75 + 0.5 * iz};
+                fem.rest_positions.push_back(p);
+                fem.positions.push_back(p);
+                fem.velocities.push_back({0, 0, 0});
+                is_fixed.push_back(iy == 0 ? 1 : 0);
+            }
+    static constexpr int kKuhn[6][4] = {{0, 1, 3, 7}, {0, 1, 5, 7}, {0, 4, 5, 7},
+                                        {0, 4, 6, 7}, {0, 2, 6, 7}, {0, 2, 3, 7}};
+    for (int iz = 0; iz < nz; ++iz)
+        for (int iy = 0; iy < ny; ++iy)
+            for (int ix = 0; ix < nx; ++ix) {
+                const std::array<std::uint32_t, 8> c = {
+                    vid(ix, iy, iz),         vid(ix + 1, iy, iz),        vid(ix, iy + 1, iz),
+                    vid(ix + 1, iy + 1, iz), vid(ix, iy, iz + 1),        vid(ix + 1, iy, iz + 1),
+                    vid(ix, iy + 1, iz + 1), vid(ix + 1, iy + 1, iz + 1)};
+                for (int k = 0; k < 6; ++k) {
+                    delaunay::Tet t{c[kKuhn[k][0]], c[kKuhn[k][1]], c[kKuhn[k][2]], c[kKuhn[k][3]]};
+                    const auto& a = fem.rest_positions[t[0]];
+                    const auto& b = fem.rest_positions[t[1]];
+                    const auto& d = fem.rest_positions[t[2]];
+                    const auto& e = fem.rest_positions[t[3]];
+                    if (ddg::v_dot(ddg::v_sub(b, a),
+                                   ddg::v_cross(ddg::v_sub(d, a), ddg::v_sub(e, a))) < 0.0) {
+                        std::swap(t[2], t[3]);
+                    }
+                    fem.tets.push_back(t);
+                }
+            }
+    fem.fp_inv.assign(fem.tets.size(), deform::Mat3::identity());
+
+    deform::TetFemMaterial mat;
+    mat.young_modulus = 1e4;
+    mat.poisson_ratio = 0.30;
+    mat.density = 500.0;
+    mat.enable_plasticity = (flag == 1);
+    mat.yield_strain = 0.05;
+    mat.plastic_flow_rate = 0.90;
+    const double load_f = std::clamp(static_cast<double>(param1), 0.2, 2.0) * 420.0;
+
+    std::vector<geom::Vec3d> ext(fem.positions.size(), {0, 0, 0});
+    for (std::size_t i = 0; i < fem.positions.size(); ++i) {
+        if (fem.rest_positions[i].y > 0.70) ext[i] = {load_f * 0.65, -load_f, 0.0};
+    }
+    std::size_t peak_yielded = 0;
+    for (int s = 0; s < 55; ++s) {
+        deform::step_tet_fem(fem, mat, is_fixed, ext, 0.0025, 0.94);
+        peak_yielded = std::max(peak_yielded, fem.yielded_tets);
+    }
+    std::fill(ext.begin(), ext.end(), geom::Vec3d{0, 0, 0});
+    for (int s = 0; s < 180; ++s) deform::step_tet_fem(fem, mat, is_fixed, ext, 0.0025, 0.96);
+
+    const double ms = std::chrono::duration<double, std::milli>(Clock::now() - t0).count();
+
+    ddg::SurfaceMesh bsurf;
+    bsurf.vertices = fem.positions;
+    auto push_q = [&](std::uint32_t a, std::uint32_t b, std::uint32_t c, std::uint32_t d) {
+        bsurf.triangles.push_back({a, b, c});
+        bsurf.triangles.push_back({a, c, d});
+    };
+    for (int i = 0; i < nx; ++i)
+        for (int j = 0; j < ny; ++j) {
+            push_q(vid(i, j, nz), vid(i + 1, j, nz), vid(i + 1, j + 1, nz), vid(i, j + 1, nz));
+            push_q(vid(i, j, 0), vid(i, j + 1, 0), vid(i + 1, j + 1, 0), vid(i + 1, j, 0));
+        }
+    for (int i = 0; i < nx; ++i)
+        for (int k = 0; k < nz; ++k) {
+            push_q(vid(i, ny, k), vid(i, ny, k + 1), vid(i + 1, ny, k + 1), vid(i + 1, ny, k));
+            push_q(vid(i, 0, k), vid(i + 1, 0, k), vid(i + 1, 0, k + 1), vid(i, 0, k + 1));
+        }
+    for (int j = 0; j < ny; ++j)
+        for (int k = 0; k < nz; ++k) {
+            push_q(vid(nx, j, k), vid(nx, j + 1, k), vid(nx, j + 1, k + 1), vid(nx, j, k + 1));
+            push_q(vid(0, j, k), vid(0, j, k + 1), vid(0, j + 1, k + 1), vid(0, j + 1, k));
+        }
+
+    double max_resid = 0.0;
+    std::vector<double> rdisp(fem.positions.size(), 0.0);
+    for (std::size_t i = 0; i < fem.positions.size(); ++i) {
+        rdisp[i] = ddg::v_norm(ddg::v_sub(fem.positions[i], fem.rest_positions[i]));
+        max_resid = std::max(max_resid, rdisp[i]);
+    }
+    std::vector<std::array<float, 3>> tri_rgb(bsurf.triangles.size());
+    for (std::size_t i = 0; i < bsurf.triangles.size(); ++i) {
+        const auto& t = bsurf.triangles[i];
+        const double d = (rdisp[t[0]] + rdisp[t[1]] + rdisp[t[2]]) / 3.0;
+        tri_rgb[i] = colormap_viridis(std::clamp(d / 0.45, 0.12, 0.96));
+    }
+    emit_flat_surface(bsurf, tri_rgb, true);
+
+    char jb[512];
+    std::snprintf(
+        jb, sizeof(jb),
+        "{\"mode\":\"deform\",\"sub\":\"fem\",\"compute_ms\":%.2f,\"plastic\":%d,"
+        "\"tets\":%zu,\"yield_tets\":%zu,\"max_resid\":%.4f,\"vertices\":%zu,\"triangles\":%zu}",
+        ms, flag == 1 ? 1 : 0, fem.tets.size(), peak_yielded, max_resid, bsurf.vertices.size(),
+        bsurf.triangles.size());
+    g_buf.stats_json = jb;
+}
+
+// ===========================================================================
+// Mode 8 (Phase 12B/C): Exact CAD Modeling / Exact SDF / Convex Decomposition
+// ===========================================================================
+
+KRI_EXPORT void kri_demo_run_cad(int sub_mode, float param1, float param2, int flag) {
+    g_buf.clear();
+    const auto t0 = Clock::now();
+
+    if (sub_mode == 0) {
+        const ddg::SurfaceMesh cube = make_box(1.7, 1.7, 1.7);
+        const double bevel = std::clamp(static_cast<double>(param1), 0.05, 0.42);
+        const ddg::SurfaceMesh res = cad::chamfer_sharp_edges_exact(cube, bevel, 45.0);
+        const double ms = std::chrono::duration<double, std::milli>(Clock::now() - t0).count();
+        const ddg::SurfaceTopology topo = ddg::build_topology(res);
+        const double vol = studio::surface_signed_volume(res);
+
+        std::vector<std::array<float, 3>> tri_rgb(res.triangles.size());
+        for (std::size_t i = 0; i < res.triangles.size(); ++i) {
+            const auto& t = res.triangles[i];
+            const geom::Vec3d fn = ddg::v_normalize_safe(
+                ddg::v_cross(ddg::v_sub(res.vertices[t[1]], res.vertices[t[0]]),
+                             ddg::v_sub(res.vertices[t[2]], res.vertices[t[0]])));
+            const double ax = std::max({std::abs(fn.x), std::abs(fn.y), std::abs(fn.z)});
+            tri_rgb[i] = (ax > 0.95) ? std::array<float, 3>{0.28f, 0.62f, 0.96f}
+                                     : std::array<float, 3>{0.98f, 0.72f, 0.24f};
+        }
+        emit_flat_surface(res, tri_rgb, true);
+
+        char jb[512];
+        std::snprintf(jb, sizeof(jb),
+                      "{\"mode\":\"cad\",\"sub\":\"chamfer\",\"compute_ms\":%.2f,\"bevel\":%.2f,"
+                      "\"vertices\":%zu,\"triangles\":%zu,\"volume\":%.4f,\"euler_chi\":%lld,"
+                      "\"manifold\":%d,\"exact\":1}",
+                      ms, bevel, res.vertices.size(), res.triangles.size(), vol,
+                      static_cast<long long>(topo.euler_characteristic),
+                      (topo.is_edge_manifold && topo.is_closed) ? 1 : 0);
+        g_buf.stats_json = jb;
+        return;
+    }
+
+    if (sub_mode == 1) {
+        const ddg::SurfaceMesh base = make_box(1.7, 1.7, 1.7);
+        const double wall = std::clamp(static_cast<double>(param1), 0.10, 0.42);
+        const ddg::SurfaceMesh shell = cad::shell_solid_exact(base, wall);
+        const double ms = std::chrono::duration<double, std::milli>(Clock::now() - t0).count();
+        const ddg::SurfaceTopology topo = ddg::build_topology(shell);
+        const double vol = studio::surface_signed_volume(shell);
+
+        const double z_cut = std::clamp(static_cast<double>(param2), -0.75, 0.95);
+        ddg::SurfaceMesh vis;
+        vis.vertices = shell.vertices;
+        std::vector<std::array<float, 3>> tri_rgb;
+        for (const auto& t : shell.triangles) {
+            const geom::Vec3d c = {
+                (shell.vertices[t[0]].x + shell.vertices[t[1]].x + shell.vertices[t[2]].x) / 3.0,
+                (shell.vertices[t[0]].y + shell.vertices[t[1]].y + shell.vertices[t[2]].y) / 3.0,
+                (shell.vertices[t[0]].z + shell.vertices[t[1]].z + shell.vertices[t[2]].z) / 3.0};
+            if (c.z > z_cut) continue;
+            vis.triangles.push_back(t);
+            const double r_inf = std::max({std::abs(c.x), std::abs(c.y), std::abs(c.z)});
+            tri_rgb.push_back((r_inf > 0.80) ? std::array<float, 3>{0.26f, 0.62f, 0.95f}
+                                             : std::array<float, 3>{0.96f, 0.48f, 0.30f});
+        }
+        emit_flat_surface(vis, tri_rgb, true);
+
+        char jb[512];
+        std::snprintf(jb, sizeof(jb),
+                      "{\"mode\":\"cad\",\"sub\":\"shell\",\"compute_ms\":%.2f,\"wall\":%.2f,"
+                      "\"vertices\":%zu,\"triangles\":%zu,\"volume\":%.4f,\"euler_chi\":%lld,"
+                      "\"manifold\":%d,\"exact\":1}",
+                      ms, wall, shell.vertices.size(), shell.triangles.size(), vol,
+                      static_cast<long long>(topo.euler_characteristic),
+                      (topo.is_edge_manifold && topo.is_closed) ? 1 : 0);
+        g_buf.stats_json = jb;
+        return;
+    }
+
+    if (sub_mode == 2) {
+        std::vector<cad::Vec2d> poly;
+        if (flag == 0) {
+            poly = {{-0.9, -0.9}, {0.9, -0.9}, {0.9, -0.2}, {-0.2, -0.2}, {-0.2, 0.9}, {-0.9, 0.9}};
+        } else {
+            poly = {{-0.95, -0.8}, {0.95, -0.8},   {0.95, 0.8},  {0.42, 0.8},
+                    {0.42, -0.22}, {-0.42, -0.22}, {-0.42, 0.8}, {-0.95, 0.8}};
+        }
+        const ddg::SurfaceMesh solid = cad::extrude_polygon_2d(poly, 1.0, -0.5);
+        sdf::AcdOptions aopt;
+        aopt.max_concavity_ratio = 0.05;
+        aopt.max_depth = 4;
+        const sdf::AcdResult acd = sdf::approximate_convex_decomposition(solid, aopt);
+        const double ms = std::chrono::duration<double, std::milli>(Clock::now() - t0).count();
+
+        const double explode = std::clamp(static_cast<double>(param1), 0.0, 0.55);
+        static constexpr std::array<std::array<float, 3>, 6> kPalette = {{
+            {0.25f, 0.72f, 0.96f},
+            {0.96f, 0.48f, 0.32f},
+            {0.22f, 0.86f, 0.58f},
+            {0.98f, 0.76f, 0.24f},
+            {0.78f, 0.48f, 0.96f},
+            {0.96f, 0.42f, 0.70f},
+        }};
+
+        bool all_mf = true;
+        std::size_t total_tris = 0;
+        for (std::size_t pi = 0; pi < acd.convex_hulls.size(); ++pi) {
+            ddg::SurfaceMesh part = acd.convex_hulls[pi];
+            const ddg::SurfaceTopology pt = ddg::build_topology(part);
+            if (!pt.is_edge_manifold || !pt.is_closed) all_mf = false;
+            total_tris += part.triangles.size();
+
+            geom::Vec3d cen{0, 0, 0};
+            for (const auto& v : part.vertices) cen = ddg::v_add(cen, v);
+            if (!part.vertices.empty())
+                cen = ddg::v_scale(cen, 1.0 / static_cast<double>(part.vertices.size()));
+            const geom::Vec3d shift = ddg::v_scale(ddg::v_normalize_safe(cen), explode);
+            for (auto& v : part.vertices) v = ddg::v_add(v, shift);
+
+            std::vector<std::array<float, 3>> tri_rgb(part.triangles.size(),
+                                                      kPalette[pi % kPalette.size()]);
+            emit_flat_surface(part, tri_rgb, true);
+        }
+
+        char jb[512];
+        std::snprintf(jb, sizeof(jb),
+                      "{\"mode\":\"cad\",\"sub\":\"acd\",\"compute_ms\":%.2f,\"parts\":%zu,"
+                      "\"init_concavity\":%.4f,\"final_concavity\":%.4f,\"triangles\":%zu,"
+                      "\"all_manifold\":%d}",
+                      ms, acd.convex_hulls.size(), acd.initial_concavity, acd.max_part_concavity,
+                      total_tris, all_mf ? 1 : 0);
+        g_buf.stats_json = jb;
+        return;
+    }
+
+    ddg::SurfaceMesh solid;
+    if (flag == 0) {
+        solid = cad::extrude_polygon_2d(
+            {{-0.9, -0.9}, {0.9, -0.9}, {0.9, -0.15}, {-0.15, -0.15}, {-0.15, 0.9}, {-0.9, 0.9}},
+            1.2, -0.6);
+    } else {
+        const ddg::SurfaceMesh b = make_box(1.5, 1.5, 1.5);
+        ddg::SurfaceMesh s = make_icosphere(1.0, 2);
+        transform_mesh(s, 0.42, 0.35, 0.30, 0.0, 1.0);
+        const geom::GridTransform xf =
+            geom::GridTransform::from_point_sets({&b.vertices, &s.vertices}, 0.85);
+        const mesh::TriMesh q_b = geom::quantize_mesh(b.vertices, b.triangles, xf).mesh;
+        const mesh::TriMesh q_s = geom::quantize_mesh(s.vertices, s.triangles, xf).mesh;
+        csg::AutoBoolOptions bopt;
+        bopt.threads = 1;
+        const csg::SoupMesh cs =
+            csg::boolean_mesh_auto(q_b, q_s, csg::BoolOp::Difference, false, false, bopt);
+        solid.vertices.resize(cs.vertices.size());
+        for (std::size_t i = 0; i < cs.vertices.size(); ++i)
+            solid.vertices[i] = geom::dequantize(cs.vertices[i], xf);
+        solid.triangles = cs.triangles;
+    }
+
+    const sdf::ExactSdf esdf(solid);
+    const double z_plane = std::clamp(static_cast<double>(param1), -1.0, 1.0);
+    const int n = 48;
+    const double span = 1.45;
+    std::vector<geom::Vec3d> qpts;
+    qpts.reserve(static_cast<std::size_t>((n + 1) * (n + 1)));
+    for (int iy = 0; iy <= n; ++iy) {
+        const double y = -span + 2.0 * span * static_cast<double>(iy) / static_cast<double>(n);
+        for (int ix = 0; ix <= n; ++ix) {
+            const double x = -span + 2.0 * span * static_cast<double>(ix) / static_cast<double>(n);
+            qpts.push_back({x, y, z_plane});
+        }
+    }
+    const std::vector<double> sd = esdf.eval_batch(qpts, 1);
+    const double ms = std::chrono::duration<double, std::milli>(Clock::now() - t0).count();
+
+    double min_sd = 1e9;
+    double max_sd = -1e9;
+    std::size_t inside_cnt = 0;
+    for (double v : sd) {
+        min_sd = std::min(min_sd, v);
+        max_sd = std::max(max_sd, v);
+        if (v < 0.0) ++inside_cnt;
+    }
+
+    const std::size_t nv = qpts.size();
+    g_buf.vertices.reserve(nv * 3);
+    g_buf.normals.reserve(nv * 3);
+    g_buf.colors.reserve(nv * 3);
+    g_buf.scalars.reserve(nv);
+    for (std::size_t i = 0; i < nv; ++i) {
+        g_buf.vertices.push_back(static_cast<float>(qpts[i].x));
+        g_buf.vertices.push_back(static_cast<float>(qpts[i].y));
+        g_buf.vertices.push_back(static_cast<float>(qpts[i].z));
+        g_buf.normals.push_back(0.0f);
+        g_buf.normals.push_back(0.0f);
+        g_buf.normals.push_back(1.0f);
+        const double v = sd[i];
+        std::array<float, 3> col = colormap_coolwarm(std::clamp(v / 0.85, -1.0, 1.0));
+        if (std::abs(v) < 0.035) col = {1.0f, 1.0f, 1.0f};
+        g_buf.colors.push_back(col[0]);
+        g_buf.colors.push_back(col[1]);
+        g_buf.colors.push_back(col[2]);
+        g_buf.scalars.push_back(static_cast<float>(v * 0.65));
+    }
+    g_buf.indices.reserve(static_cast<std::size_t>(n * n * 6));
+    auto gid = [](int ix, int iy) { return static_cast<std::uint32_t>(iy * (n + 1) + ix); };
+    for (int iy = 0; iy < n; ++iy) {
+        for (int ix = 0; ix < n; ++ix) {
+            g_buf.indices.push_back(gid(ix, iy));
+            g_buf.indices.push_back(gid(ix + 1, iy));
+            g_buf.indices.push_back(gid(ix + 1, iy + 1));
+            g_buf.indices.push_back(gid(ix, iy));
+            g_buf.indices.push_back(gid(ix + 1, iy + 1));
+            g_buf.indices.push_back(gid(ix, iy + 1));
+        }
+    }
+    for (const auto& t : solid.triangles) {
+        const std::array<geom::Vec3d, 3> p = {solid.vertices[t[0]], solid.vertices[t[1]],
+                                              solid.vertices[t[2]]};
+        for (int k = 0; k < 3; ++k) {
+            const auto& a = p[static_cast<std::size_t>(k)];
+            const auto& b = p[static_cast<std::size_t>((k + 1) % 3)];
+            g_buf.wire_segments.push_back(static_cast<float>(a.x));
+            g_buf.wire_segments.push_back(static_cast<float>(a.y));
+            g_buf.wire_segments.push_back(static_cast<float>(a.z));
+            g_buf.wire_segments.push_back(static_cast<float>(b.x));
+            g_buf.wire_segments.push_back(static_cast<float>(b.y));
+            g_buf.wire_segments.push_back(static_cast<float>(b.z));
+        }
+    }
+
+    char jb[512];
+    std::snprintf(
+        jb, sizeof(jb),
+        "{\"mode\":\"cad\",\"sub\":\"sdf\",\"compute_ms\":%.2f,\"queries\":%zu,"
+        "\"z_plane\":%.2f,\"min_sd\":%.4f,\"max_sd\":%.4f,\"inside_pts\":%zu,\"exact\":1}",
+        ms, qpts.size(), z_plane, min_sd, max_sd, inside_cnt);
     g_buf.stats_json = jb;
 }
 

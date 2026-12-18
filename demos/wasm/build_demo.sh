@@ -19,6 +19,6 @@ em++ -std=c++20 -O3 -Wall -Wextra -Werror \
   -sSTACK_SIZE=4194304 \
   -sENVIRONMENT=web,node \
   -sEXPORTED_RUNTIME_METHODS='["UTF8ToString","HEAPF32","HEAPU32","HEAP32"]' \
-  -sEXPORTED_FUNCTIONS='["_malloc","_free","_kri_demo_run_csg","_kri_demo_run_hull","_kri_demo_run_delaunay","_kri_demo_ddg_init","_kri_demo_ddg_query_multi_heat","_kri_demo_vert_ptr","_kri_demo_vert_count","_kri_demo_norm_ptr","_kri_demo_color_ptr","_kri_demo_scalar_ptr","_kri_demo_index_ptr","_kri_demo_index_count","_kri_demo_point_ptr","_kri_demo_point_count","_kri_demo_wire_ptr","_kri_demo_wire_count","_kri_demo_stats_json"]'
+  -sEXPORTED_FUNCTIONS='["_malloc","_free","_kri_demo_run_csg","_kri_demo_run_hull","_kri_demo_run_delaunay","_kri_demo_ddg_init","_kri_demo_ddg_query_multi_heat","_kri_demo_run_reconstruct","_kri_demo_run_tda","_kri_demo_run_deform","_kri_demo_run_cad","_kri_demo_vert_ptr","_kri_demo_vert_count","_kri_demo_norm_ptr","_kri_demo_color_ptr","_kri_demo_scalar_ptr","_kri_demo_index_ptr","_kri_demo_index_count","_kri_demo_point_ptr","_kri_demo_point_count","_kri_demo_wire_ptr","_kri_demo_wire_count","_kri_demo_stats_json"]'
 
 ls -lh "${OUT_DIR}/krisite_demo.js" "${OUT_DIR}/krisite_demo.wasm"

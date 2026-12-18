@@ -12,6 +12,7 @@
 #include "krisite/arith/fixed_int.hpp"
 #include "krisite/arith/intrinsics.hpp"
 #include "krisite/arith/ops.hpp"
+#include "krisite/cad/cad_modeling.hpp"
 #include "krisite/config.hpp"
 #include "krisite/csg/engine_router.hpp"
 #include "krisite/csg/localized_boolean.hpp"
@@ -22,6 +23,7 @@
 #include "krisite/csg/soup_boolean.hpp"
 #include "krisite/csg/to_mesh.hpp"
 #include "krisite/ddg/surface_ddg.hpp"
+#include "krisite/deform/mesh_deform.hpp"
 #include "krisite/delaunay/delaunay3d.hpp"
 #include "krisite/geom/convex_hull.hpp"
 #include "krisite/geom/hybrid_point.hpp"
@@ -39,6 +41,12 @@
 #include "krisite/mesh/topology.hpp"
 #include "krisite/mesh/tri_mesh.hpp"
 #include "krisite/par/thread_pool.hpp"
+#include "krisite/reconstruct/surface_reconstruct.hpp"
+#include "krisite/remesh/remesh_simplify.hpp"
+#include "krisite/repair/mesh_repair.hpp"
+#include "krisite/sdf/exact_sdf_acd.hpp"
+#include "krisite/tda/homology.hpp"
+#include "krisite/tda/persistent_homology.hpp"
 
 namespace kri = krisite;
 

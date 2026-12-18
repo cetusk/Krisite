@@ -3,7 +3,7 @@
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>Krisite — Live WebAssembly 3D Exact Geometry Playground (Demo 1)</title>
+  <title>Krisite v0.5.0 — Live WebAssembly 3D Exact Geometry Studio (Phase 1–12)</title>
   <style>
     :root {
       --bg: #090b10;
@@ -148,6 +148,25 @@
       padding: 10px;
       border-bottom: 1px solid var(--border);
       background: #0d1017;
+    }
+    .barcode-box {
+      background: #090c12;
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      padding: 6px;
+    }
+    .barcode-box canvas {
+      width: 100%;
+      height: 148px;
+      display: block;
+    }
+    .barcode-legend {
+      display: flex;
+      gap: 8px;
+      font-size: 10.5px;
+      color: var(--muted);
+      margin-top: 4px;
+      justify-content: space-between;
     }
     .tab {
       appearance: none;
@@ -311,8 +330,8 @@
 
       <div class="hud-top">
         <div class="hud-brand">
-          <h1>Krisite <span class="pill info mono" style="padding:2px 7px;">Demo 1 · WASM</span></h1>
-          <div class="sub">Zero-Dep MIT C++20 Exact 3D Geometry · Phase 0–9 Live Playground</div>
+          <h1>Krisite <span class="pill info mono" style="padding:2px 7px;">v0.5.0 Studio · WASM</span></h1>
+          <div class="sub">Zero-Dep MIT C++20 Exact 3D Geometry · Phase 1–12 Live Playground</div>
         </div>
         <div id="hud-badges" class="hud-badges"></div>
       </div>
@@ -332,6 +351,10 @@
         <button class="tab" data-mode="hull">2. 3D Hull</button>
         <button class="tab" data-mode="delaunay">3. Delaunay</button>
         <button class="tab" data-mode="ddg">4. DDG / Heat</button>
+        <button class="tab" data-mode="reconstruct">5. Recon</button>
+        <button class="tab" data-mode="tda">6. TDA / PH</button>
+        <button class="tab" data-mode="deform">7. Deform</button>
+        <button class="tab" data-mode="cad">8. CAD / SDF</button>
       </div>
 
       <div class="panel-body">
@@ -454,6 +477,201 @@
             </div>
             <div style="font-size:11.5px; color:var(--info); background:rgba(56,189,248,0.1); border:1px solid rgba(56,189,248,0.3); border-radius:6px; padding:7px 8px;">
               <strong>Interactive Heat Method:</strong> Click anywhere on the mesh to place a geodesic source (<strong>Shift+Click</strong> for multi-source!). Solved in &lt; 2 ms via prefactored LDL^T.
+            </div>
+          </div>
+        </div>
+
+        <!-- MODE 5: PHASE 10 RECONSTRUCT / REPAIR / QEM -->
+        <div id="ctrl-reconstruct" class="mode-pane hidden" style="display:flex; flex-direction:column; gap:10px;">
+          <div class="section">
+            <div class="sec-title"><span>Phase 10 Engine</span><span class="mono">MF=1 Certified</span></div>
+            <div class="btn-row" id="rec-sub">
+              <button class="btn active" data-v="0">Point-Cloud GWN</button>
+              <button class="btn" data-v="1">Hole Fill &amp; Fair</button>
+              <button class="btn" data-v="2">Certified QEM</button>
+              <button class="btn" data-v="3">3D Alpha Shape</button>
+            </div>
+          </div>
+          <div class="section" id="rec-p0">
+            <div class="sec-title"><span>Unoriented Cloud → MT6 Isosurface</span></div>
+            <div class="btn-row" id="rec-shape">
+              <button class="btn active" data-v="0">Torus Cloud</button>
+              <button class="btn" data-v="1">Bumpy Sphere</button>
+            </div>
+            <div class="slider-row" style="margin-top:4px;">
+              <div class="slider-head"><span>Grid Resolution</span><span class="mono" id="val-rres">18</span></div>
+              <input type="range" id="sl-rres" min="12" max="24" step="2" value="18" />
+            </div>
+            <div class="slider-row">
+              <div class="slider-head"><span>Point Noise σ</span><span class="mono" id="val-rnoise">0.015</span></div>
+              <input type="range" id="sl-rnoise" min="0" max="0.05" step="0.005" value="0.015" />
+            </div>
+          </div>
+          <div class="section hidden" id="rec-p1">
+            <div class="sec-title"><span>Liepa DP + Biharmonic C¹ Patch</span></div>
+            <div class="btn-row" id="rec-hole-view">
+              <button class="btn active" data-v="0">After (Repaired)</button>
+              <button class="btn" data-v="1">Before (2 Holes)</button>
+            </div>
+            <div class="btn-row" id="rec-hole-fair" style="margin-top:4px;">
+              <button class="btn active" data-v="1">Biharmonic C¹</button>
+              <button class="btn" data-v="0">Flat DP Patch</button>
+            </div>
+          </div>
+          <div class="section hidden" id="rec-p2">
+            <div class="sec-title"><span>Link Condition + Local 3D NSI Guard</span></div>
+            <div class="slider-row">
+              <div class="slider-head"><span>Target Triangles</span><span class="mono" id="val-qtarget">280</span></div>
+              <input type="range" id="sl-qtarget" min="160" max="1000" step="20" value="280" />
+            </div>
+            <div class="btn-row" id="rec-qnsi" style="margin-top:4px;">
+              <button class="btn active" data-v="1">NSI Guard: ON</button>
+              <button class="btn" data-v="0">NSI Guard: OFF</button>
+            </div>
+          </div>
+          <div class="section hidden" id="rec-p3">
+            <div class="sec-title"><span>Exact 3D Delaunay Alpha Shape</span></div>
+            <div class="btn-row" id="rec-ashape">
+              <button class="btn active" data-v="0">4×4×4 Cospherical</button>
+              <button class="btn" data-v="1">Torus Shell</button>
+            </div>
+            <div class="slider-row" style="margin-top:4px;">
+              <div class="slider-head"><span>Alpha Radius α</span><span class="mono" id="val-ralpha">0.60</span></div>
+              <input type="range" id="sl-ralpha" min="0.25" max="1.60" step="0.05" value="0.60" />
+            </div>
+          </div>
+        </div>
+
+        <!-- MODE 6: PHASE 11 TDA / PERSISTENT HOMOLOGY -->
+        <div id="ctrl-tda" class="mode-pane hidden" style="display:flex; flex-direction:column; gap:10px;">
+          <div class="section">
+            <div class="sec-title"><span>Phase 11 TDA Dataset</span><span class="mono">Exact Z₂ / Z₃</span></div>
+            <div class="btn-row" id="tda-presets">
+              <button class="btn active" data-v="0">Torus Alpha PH</button>
+              <button class="btn" data-v="1">Sphere Cavity H₂</button>
+              <button class="btn" data-v="2">Tree-Cotree g=1</button>
+              <button class="btn" data-v="3">Tree-Cotree g=2</button>
+            </div>
+          </div>
+          <div class="section" id="tda-alpha-box">
+            <div class="sec-title"><span>Live 3D Alpha Complex Filtration</span><span class="mono" id="val-talpha">0.34</span></div>
+            <div class="slider-row">
+              <input type="range" id="sl-talpha" min="0.02" max="1.15" step="0.01" value="0.34" />
+            </div>
+            <div class="barcode-box" style="margin-top:4px;">
+              <canvas id="tda-barcode" width="320" height="148"></canvas>
+              <div class="barcode-legend mono">
+                <span style="color:#38bdf8;">■ H₀ Comp</span>
+                <span style="color:#fbbf24;">■ H₁ Loops</span>
+                <span style="color:#e879f9;">■ H₂ Voids</span>
+                <span style="color:#f87171;">│ α Cursor</span>
+              </div>
+            </div>
+          </div>
+        </div>
+
+        <!-- MODE 7: PHASE 12A DEFORM / SCULPT / FEM -->
+        <div id="ctrl-deform" class="mode-pane hidden" style="display:flex; flex-direction:column; gap:10px;">
+          <div class="section">
+            <div class="sec-title"><span>Phase 12A Deformation Engine</span><span class="mono">LDLT + SO(3)</span></div>
+            <div class="btn-row" id="def-sub">
+              <button class="btn active" data-v="0">Live ARAP</button>
+              <button class="btn" data-v="1">NSI Auto-Sculpt</button>
+              <button class="btn" data-v="2">Elasto-Plastic FEM</button>
+            </div>
+          </div>
+          <div class="section" id="def-p0">
+            <div class="sec-title"><span>ARAP Handle Transform</span></div>
+            <div class="btn-row" id="def-mesh">
+              <button class="btn active" data-v="0">Elastic Bar</button>
+              <button class="btn" data-v="1">Torus Ring</button>
+            </div>
+            <div class="slider-row" style="margin-top:4px;">
+              <div class="slider-head"><span>Handle Twist</span><span class="mono" id="val-dtwist">75°</span></div>
+              <input type="range" id="sl-dtwist" min="-150" max="150" step="5" value="75" />
+            </div>
+            <div class="slider-row">
+              <div class="slider-head"><span>Handle Bend Y</span><span class="mono" id="val-dbend">0.45</span></div>
+              <input type="range" id="sl-dbend" min="-0.75" max="0.75" step="0.05" value="0.45" />
+            </div>
+          </div>
+          <div class="section hidden" id="def-p1">
+            <div class="sec-title"><span>Dynamic Topology + Layer 1 NSI Repair</span></div>
+            <div class="slider-row">
+              <div class="slider-head"><span>Push Depth (Collision!)</span><span class="mono" id="val-sstr">2.10</span></div>
+              <input type="range" id="sl-sstr" min="0.40" max="2.35" step="0.05" value="2.10" />
+            </div>
+            <div class="slider-row">
+              <div class="slider-head"><span>Brush Radius</span><span class="mono" id="val-srad">0.85</span></div>
+              <input type="range" id="sl-srad" min="0.50" max="1.20" step="0.05" value="0.85" />
+            </div>
+            <div class="btn-row" id="def-srep" style="margin-top:4px;">
+              <button class="btn active" data-v="1">Auto-Repair: ON</button>
+              <button class="btn" data-v="0">Auto-Repair: OFF</button>
+            </div>
+          </div>
+          <div class="section hidden" id="def-p2">
+            <div class="sec-title"><span>Corotated Elastic vs von Mises Plastic</span></div>
+            <div class="btn-row" id="def-fmode">
+              <button class="btn active" data-v="1">von Mises Plastic</button>
+              <button class="btn" data-v="0">Pure Elastic</button>
+            </div>
+            <div class="slider-row" style="margin-top:4px;">
+              <div class="slider-head"><span>Impact Load Factor</span><span class="mono" id="val-fload">1.35×</span></div>
+              <input type="range" id="sl-fload" min="0.30" max="1.90" step="0.05" value="1.35" />
+            </div>
+          </div>
+        </div>
+
+        <!-- MODE 8: PHASE 12B/C EXACT CAD / SDF / ACD -->
+        <div id="ctrl-cad" class="mode-pane hidden" style="display:flex; flex-direction:column; gap:10px;">
+          <div class="section">
+            <div class="sec-title"><span>Phase 12B/C Solid &amp; SDF</span><span class="mono">Layer 1 Exact</span></div>
+            <div class="btn-row" id="cad-sub">
+              <button class="btn active" data-v="0">Exact Chamfer</button>
+              <button class="btn" data-v="1">Hollow Shell</button>
+              <button class="btn" data-v="2">Extrude + ACD</button>
+              <button class="btn" data-v="3">Exact SDF Slice</button>
+            </div>
+          </div>
+          <div class="section" id="cad-p0">
+            <div class="sec-title"><span>Single-Pass N-ary Edge Chamfer</span></div>
+            <div class="slider-row">
+              <div class="slider-head"><span>Bevel Width</span><span class="mono" id="val-cbevel">0.24</span></div>
+              <input type="range" id="sl-cbevel" min="0.06" max="0.40" step="0.02" value="0.24" />
+            </div>
+          </div>
+          <div class="section hidden" id="cad-p1">
+            <div class="sec-title"><span>Exact Offset + Boolean Shell Cutaway</span></div>
+            <div class="slider-row">
+              <div class="slider-head"><span>Wall Thickness</span><span class="mono" id="val-cwall">0.24</span></div>
+              <input type="range" id="sl-cwall" min="0.10" max="0.40" step="0.02" value="0.24" />
+            </div>
+            <div class="slider-row">
+              <div class="slider-head"><span>Cutaway Z Plane</span><span class="mono" id="val-czcut">0.20</span></div>
+              <input type="range" id="sl-czcut" min="-0.60" max="0.95" step="0.05" value="0.20" />
+            </div>
+          </div>
+          <div class="section hidden" id="cad-p2">
+            <div class="sec-title"><span>Ear-Clipping Extrude → Exact Convex Parts</span></div>
+            <div class="btn-row" id="cad-ashape">
+              <button class="btn active" data-v="0">L-Bracket</button>
+              <button class="btn" data-v="1">U-Channel</button>
+            </div>
+            <div class="slider-row" style="margin-top:4px;">
+              <div class="slider-head"><span>Part Explode</span><span class="mono" id="val-cexplode">0.26</span></div>
+              <input type="range" id="sl-cexplode" min="0.0" max="0.50" step="0.02" value="0.26" />
+            </div>
+          </div>
+          <div class="section hidden" id="cad-p3">
+            <div class="sec-title"><span>BVH + MeshGwn Exact Signed Distance</span></div>
+            <div class="btn-row" id="cad-sdfshape">
+              <button class="btn active" data-v="0">L-Bracket Solid</button>
+              <button class="btn" data-v="1">CSG Box \ Sphere</button>
+            </div>
+            <div class="slider-row" style="margin-top:4px;">
+              <div class="slider-head"><span>Slice Plane Z</span><span class="mono" id="val-csdfz">0.05</span></div>
+              <input type="range" id="sl-csdfz" min="-0.90" max="0.90" step="0.05" value="0.05" />
             </div>
           </div>
         </div>
@@ -716,11 +934,15 @@
       csg: { preset: 0, op: 2, tx: 0.45, ty: 0.35, tz: 0.30, rot: 18, sc: 1.0 },
       hull: { preset: 0, n: 400, seed: 42 },
       del: { preset: 0, param: 5, seed: 42, slice: 0.65, shrink: 0.88 },
-      ddg: { preset: 0, field: 0, sources: [0], isoFreq: 18 }
+      ddg: { preset: 0, field: 0, sources: [0], isoFreq: 18 },
+      rec: { sub: 0, res: 18, noise: 0.015, shape: 0, holeView: 0, holeFair: 1, qTarget: 280, qNsi: 1, alpha: 0.60, aShape: 0 },
+      tda: { preset: 0, alpha: 0.34 },
+      def: { sub: 0, mesh: 0, twist: 75, bend: 0.45, sStr: 2.10, sRad: 0.85, sRep: 1, fPlastic: 1, fLoad: 1.35 },
+      cad: { sub: 0, bevel: 0.24, wall: 0.24, zCut: 0.20, aShape: 0, explode: 0.26, sdfShape: 0, sdfZ: 0.05 }
     };
 
     const cam = {
-      yaw: 0.65, pitch: 0.42, dist: 3.45,
+      yaw: 0.65, pitch: 0.42, dist: 3.85,
       target: [0, 0, 0], spin: false,
       lastVP: null
     };
@@ -836,11 +1058,211 @@
         cells.push(['Gauss-Bonnet Err', Number(s.gb_err).toExponential(2), 'ok']);
         cells.push(['Field Range', `[${Number(s.min_val).toFixed(2)}, ${Number(s.max_val).toFixed(2)}]`, '']);
         hint.textContent = 'Click ANYWHERE on mesh to place Heat Geodesic source · Shift+Click: multi-source!';
+      } else if (s.mode === 'reconstruct') {
+        const mfOk = s.manifold ? 'ok' : 'warn';
+        bHtml = `
+          <span class="pill ok mono">Phase 10</span>
+          <span class="pill ${mfOk} mono">MF=${s.manifold} (χ=${s.euler_chi})</span>
+          <span class="pill info mono">${s.compute_ms.toFixed(1)} ms</span>`;
+        if (s.sub === 'gwn_cloud') {
+          cells.push(['Pipeline', 'PCA+MST → GWN → MT6', 'info']);
+          cells.push(['Compute Time', `${s.compute_ms.toFixed(1)} ms`, 'ok']);
+          cells.push(['Input Points', `${s.input_points} (unoriented)`, '']);
+          cells.push(['Output Mesh', `${s.vertices}v / ${s.triangles}t`, '']);
+          cells.push(['Topology', `MF=${s.manifold}, χ=${s.euler_chi}, g=${s.genus}`, 'ok']);
+          cells.push(['MT6 Grid', `${s.grid_res}³ voxels`, 'info']);
+          hint.textContent = 'Unoriented noisy point cloud → watertight 2-manifold surface (golden dots = input points)';
+        } else if (s.sub === 'hole_fill' || s.sub === 'hole_before') {
+          cells.push(['Stage', s.sub === 'hole_before' ? 'Input (2 Holes)' : (s.faired ? 'Biharmonic C¹ Filled' : 'Flat DP Filled'), s.sub === 'hole_before' ? '' : 'ok']);
+          cells.push(['Compute Time', `${s.compute_ms.toFixed(2)} ms`, 'ok']);
+          cells.push(['Holes Detected', `${s.holes_detected}`, 'info']);
+          cells.push(['Holes Filled', `${s.holes_filled}`, s.holes_filled > 0 ? 'ok' : '']);
+          cells.push(['Topology', `MF=${s.manifold} (χ=${s.euler_chi})`, s.manifold ? 'ok' : '']);
+          cells.push(['Mesh Size', `${s.vertices}v / ${s.triangles}t`, '']);
+          hint.textContent = 'Emerald patches show Liepa DP triangulation + Phase 9B Biharmonic C¹ fairing';
+        } else if (s.sub === 'qem') {
+          cells.push(['Triangles', `${s.initial_tris} → ${s.triangles}`, 'info']);
+          cells.push(['Compute Time', `${s.compute_ms.toFixed(1)} ms`, 'ok']);
+          cells.push(['Collapses', `${s.collapses}`, '']);
+          cells.push(['Rejected Link/NSI', `${s.rejected_link} / ${s.rejected_nsi}`, 'info']);
+          cells.push(['Self-Intersection', s.self_int ? 'DETECTED' : '0 (NSI Certified)', s.self_int ? '' : 'ok']);
+          cells.push(['Topology', `MF=${s.manifold}, g=${s.genus} (χ=${s.euler_chi})`, 'ok']);
+          hint.textContent = 'Certified QEM preserves genus-1 topology & rejects self-intersecting collapses';
+        } else {
+          cells.push(['Alpha Radius', `α = ${Number(s.alpha).toFixed(2)}`, 'info']);
+          cells.push(['Compute Time', `${s.compute_ms.toFixed(2)} ms`, 'ok']);
+          cells.push(['Kept Alpha Tets', `${s.kept_tets}`, '']);
+          cells.push(['Boundary Faces', `${s.triangles}`, '']);
+          cells.push(['Topology', `MF=${s.manifold}, χ=${s.euler_chi}`, s.manifold ? 'ok' : '']);
+          cells.push(['Degeneracy', 'insphere_sos Exact', 'ok']);
+          hint.textContent = 'Exact 3D Alpha Shape via Phase 9A Delaunay (handles 100% cospherical grids)';
+        }
+      } else if (s.mode === 'tda') {
+        if (s.sub === 'generators') {
+          bHtml = `
+            <span class="pill ok mono">Tree-Cotree 2g=${s.loops}</span>
+            <span class="pill info mono">β=(${s.beta0},${s.beta1},${s.beta2})</span>
+            <span class="pill info mono">${s.compute_ms.toFixed(1)} ms</span>`;
+          cells.push(['Homology Z₂', `β₀=${s.beta0}, β₁=${s.beta1}, β₂=${s.beta2}`, 'ok']);
+          cells.push(['Genus / Loops', `g=${s.genus} (${s.loops} generators)`, 'info']);
+          cells.push(['Orientable', s.orientable ? 'Yes (Z₂=Z₃)' : 'No (2-torsion)', 'ok']);
+          cells.push(['Euler χ', `${s.euler_chi}`, '']);
+          cells.push(['Compute Time', `${s.compute_ms.toFixed(1)} ms`, 'ok']);
+          cells.push(['Mesh', `${s.vertices}v / ${s.triangles}t`, '']);
+          hint.textContent = 'Bright golden loops = exact Tree-Cotree independent handle/tunnel basis cycles';
+        } else {
+          bHtml = `
+            <span class="pill ok mono">β(α)=(${s.beta0},${s.beta1},${s.beta2})</span>
+            <span class="pill info mono">α=${Number(s.alpha).toFixed(2)}</span>
+            <span class="pill info mono">${s.filter_ms.toFixed(1)} ms</span>`;
+          cells.push(['Live Betti(α)', `(${s.beta0}, ${s.beta1}, ${s.beta2})`, 'ok']);
+          cells.push(['Filtration α', `${Number(s.alpha).toFixed(2)} / ${Number(s.max_alpha).toFixed(2)}`, 'info']);
+          cells.push(['Active Simplices', `${s.edges}e / ${s.triangles}f / ${s.tets}t`, '']);
+          cells.push(['PH Precompute', `${s.compute_ms.toFixed(1)} ms`, '']);
+          cells.push(['Live Filter+Z₂', `${s.filter_ms.toFixed(1)} ms`, 'ok']);
+          cells.push(['Points', `${s.points}`, '']);
+          hint.textContent = 'Scrub α slider to watch H₀ components merge, H₁ loops & H₂ cavity form in real time!';
+          drawTdaBarcode(s.bars || [], s.alpha, s.max_alpha || 1.15);
+        }
+      } else if (s.mode === 'deform') {
+        if (s.sub === 'arap') {
+          bHtml = `
+            <span class="pill ok mono">ARAP SO(3) · ${s.iterations} iters</span>
+            <span class="pill ok mono">MF=${s.manifold}</span>
+            <span class="pill info mono">${s.compute_ms.toFixed(1)} ms</span>`;
+          cells.push(['Solver', 'Prefactored LDL^T', 'info']);
+          cells.push(['Solve Time', `${s.compute_ms.toFixed(1)} ms`, 'ok']);
+          cells.push(['Iterations', `${s.iterations}`, '']);
+          cells.push(['Max Displacement', `${Number(s.max_disp).toFixed(3)}`, 'info']);
+          cells.push(['Mesh', `${s.vertices}v / ${s.triangles}t`, '']);
+          cells.push(['Manifold', `MF=${s.manifold}`, 'ok']);
+          hint.textContent = 'Drag Twist / Bend sliders for live ARAP deformation (golden dots = handle constraints)';
+        } else if (s.sub === 'sculpt') {
+          const ok = s.final_nsi === 0 && s.manifold === 1;
+          bHtml = `
+            <span class="pill ${ok ? 'ok' : 'warn'} mono">${s.final_nsi ? 'NSI DETECTED' : 'NSI=0 REPAIRED'}</span>
+            <span class="pill ${s.manifold ? 'ok' : 'warn'} mono">MF=${s.manifold} (χ=${s.euler_chi})</span>
+            <span class="pill info mono">${s.compute_ms.toFixed(1)} ms</span>`;
+          cells.push(['Stroke Self-Int', s.had_self_int ? 'Triggered!' : 'None', s.had_self_int ? 'info' : '']);
+          cells.push(['Layer 1 Repair', s.repaired ? 'Auto-Repaired!' : 'Off / Not Needed', s.repaired ? 'ok' : '']);
+          cells.push(['Final NSI Check', s.final_nsi ? 'Self-Intersecting' : 'Clean (NSI=0)', ok ? 'ok' : '']);
+          cells.push(['Topology', `MF=${s.manifold} (χ=${s.euler_chi})`, ok ? 'ok' : '']);
+          cells.push(['Compute Time', `${s.compute_ms.toFixed(1)} ms`, 'info']);
+          cells.push(['Output Mesh', `${s.vertices}v / ${s.triangles}t`, '']);
+          hint.textContent = 'Push brush deep through opposite wall, then toggle Auto-Repair ON/OFF to verify Layer 1 NSI fix!';
+        } else {
+          bHtml = `
+            <span class="pill ${s.plastic ? 'warn' : 'ok'} mono">${s.plastic ? 'von Mises Plastic' : 'Corotated Elastic'}</span>
+            <span class="pill info mono">Yielded ${s.yield_tets}/${s.tets}</span>
+            <span class="pill info mono">${s.compute_ms.toFixed(1)} ms</span>`;
+          cells.push(['Material Model', s.plastic ? 'Elasto-Plastic' : 'Pure Elastic', 'info']);
+          cells.push(['Yielded Tets', `${s.yield_tets} / ${s.tets}`, s.yield_tets > 0 ? 'info' : 'ok']);
+          cells.push(['Residual Dent', `${Number(s.max_resid).toFixed(4)}`, 'ok']);
+          cells.push(['Sim Time (145 steps)', `${s.compute_ms.toFixed(1)} ms`, 'ok']);
+          cells.push(['Tet Elements', `${s.tets}`, '']);
+          cells.push(['Stability', 'NaN-free / Bounded', 'ok']);
+          hint.textContent = 'Compare Pure Elastic rebound vs von Mises Elasto-Plastic permanent deformation after unloading';
+        }
+      } else if (s.mode === 'cad') {
+        if (s.sub === 'chamfer' || s.sub === 'shell') {
+          bHtml = `
+            <span class="pill ok mono">EX=1 Layer 1</span>
+            <span class="pill ok mono">MF=${s.manifold} (χ=${s.euler_chi})</span>
+            <span class="pill info mono">${s.compute_ms.toFixed(1)} ms</span>`;
+          cells.push(['Operation', s.sub === 'chamfer' ? 'N-ary Edge Chamfer' : 'Exact Hollow Shell', 'info']);
+          cells.push(['Compute Time', `${s.compute_ms.toFixed(1)} ms`, 'ok']);
+          cells.push(['Exact Volume', `${Number(s.volume).toFixed(4)}`, 'info']);
+          cells.push(['Topology', `MF=${s.manifold} (χ=${s.euler_chi})`, 'ok']);
+          cells.push(['Mesh', `${s.vertices}v / ${s.triangles}t`, '']);
+          cells.push([s.sub === 'chamfer' ? 'Bevel Width' : 'Wall Thickness', `${Number(s.bevel ?? s.wall).toFixed(2)}`, '']);
+          hint.textContent = s.sub === 'chamfer'
+            ? 'Gold bevels = single-pass Layer 1 N-ary Boolean exact edge chamfer (MF=1)'
+            : 'Scrub Cutaway Z Plane to inspect the watertight hollow shell wall cavity';
+        } else if (s.sub === 'acd') {
+          bHtml = `
+            <span class="pill ok mono">${s.parts} Convex Parts</span>
+            <span class="pill ok mono">Concavity ${Number(s.init_concavity).toFixed(3)}→${Number(s.final_concavity).toFixed(4)}</span>
+            <span class="pill info mono">${s.compute_ms.toFixed(1)} ms</span>`;
+          cells.push(['Convex Parts', `${s.parts} (all MF=${s.all_manifold})`, 'ok']);
+          cells.push(['Init Concavity', `${(Number(s.init_concavity)*100).toFixed(1)}%`, 'info']);
+          cells.push(['Final Concavity', `${(Number(s.final_concavity)*100).toFixed(2)}%`, 'ok']);
+          cells.push(['Compute Time', `${s.compute_ms.toFixed(1)} ms`, 'ok']);
+          cells.push(['Total Triangles', `${s.triangles}`, '']);
+          cells.push(['Engine', 'csg::slice + Hull3D', 'info']);
+          hint.textContent = 'Drag Part Explode slider to inspect exact convex MF=1 decomposition pieces';
+        } else {
+          bHtml = `
+            <span class="pill ok mono">Exact SDF · ${s.queries} pts</span>
+            <span class="pill info mono">Z=${Number(s.z_plane).toFixed(2)}</span>
+            <span class="pill info mono">${s.compute_ms.toFixed(1)} ms</span>`;
+          cells.push(['SDF Queries', `${s.queries} (49×49 grid)`, 'info']);
+          cells.push(['Eval Time', `${s.compute_ms.toFixed(1)} ms`, 'ok']);
+          cells.push(['Min / Max SD', `[${Number(s.min_sd).toFixed(2)}, ${Number(s.max_sd).toFixed(2)}]`, 'info']);
+          cells.push(['Inside Samples', `${s.inside_pts}`, 'ok']);
+          cells.push(['Sign Oracle', 'BVH + MeshGwn Exact', 'ok']);
+          cells.push(['Zero Contour', 'White band (d=0)', '']);
+          hint.textContent = 'Blue = Inside (d<0) · White = Exact Zero Surface · Coral = Outside (d>0) + concentric isolines';
+        }
       }
       badges.innerHTML = bHtml;
       grid.innerHTML = cells.map(([k, v, cls]) =>
         `<div class="stat-cell"><div class="stat-k">${k}</div><div class="stat-v mono ${cls}">${v}</div></div>`
       ).join('');
+    }
+
+    function drawTdaBarcode(bars, curAlpha, maxAlpha) {
+      const cv = document.getElementById('tda-barcode');
+      if (!cv) return;
+      const ctx = cv.getContext('2d');
+      const W = cv.width, H = cv.height;
+      ctx.clearRect(0, 0, W, H);
+      ctx.fillStyle = '#090c12';
+      ctx.fillRect(0, 0, W, H);
+
+      const padL = 10, padR = 10, padT = 8, padB = 18;
+      const plotW = W - padL - padR;
+      const plotH = H - padT - padB;
+      const mx = Math.max(maxAlpha, 0.1);
+
+      // Subtle vertical grid lines
+      ctx.strokeStyle = '#1b2233';
+      ctx.lineWidth = 1;
+      for (let i = 0; i <= 4; ++i) {
+        const x = padL + (plotW * i) / 4;
+        ctx.beginPath(); ctx.moveTo(x, padT); ctx.lineTo(x, padT + plotH); ctx.stroke();
+        ctx.fillStyle = '#64748b';
+        ctx.font = '10px ui-monospace, monospace';
+        ctx.fillText(((mx * i) / 4).toFixed(2), x - 10, H - 4);
+      }
+
+      const cols = ['#38bdf8', '#fbbf24', '#e879f9'];
+      const n = Math.max(bars.length, 1);
+      const rowH = Math.max(2.5, Math.min(7, plotH / n));
+      for (let i = 0; i < bars.length; ++i) {
+        const [dim, b, d, ess] = bars[i];
+        const x0 = padL + Math.min(1, b / mx) * plotW;
+        const x1 = padL + Math.min(1, d / mx) * plotW;
+        const y = padT + i * rowH + rowH * 0.5;
+        ctx.strokeStyle = cols[dim % 3];
+        ctx.lineWidth = Math.max(1.8, rowH * 0.62);
+        ctx.beginPath();
+        ctx.moveTo(x0, y);
+        ctx.lineTo(Math.max(x0 + 2, x1), y);
+        ctx.stroke();
+        if (ess) {
+          ctx.fillStyle = cols[dim % 3];
+          ctx.fillRect(padL + plotW - 3, y - 2, 3, 4);
+        }
+      }
+
+      // Live vertical red alpha cursor
+      const cx = padL + Math.min(1, Math.max(0, curAlpha / mx)) * plotW;
+      ctx.strokeStyle = '#f87171';
+      ctx.lineWidth = 1.8;
+      ctx.beginPath();
+      ctx.moveTo(cx, padT - 2);
+      ctx.lineTo(cx, padT + plotH + 2);
+      ctx.stroke();
     }
 
     function runCurrentMode() {
@@ -865,6 +1287,26 @@
         } else {
           M._kri_demo_ddg_init(g.preset, g.field, g.sources[0] || 0);
         }
+      } else if (currentMode === 'reconstruct') {
+        const r = state.rec;
+        if (r.sub === 0) M._kri_demo_run_reconstruct(0, r.res, r.noise, r.shape);
+        else if (r.sub === 1) M._kri_demo_run_reconstruct(1, r.holeFair, 0.0, r.holeView);
+        else if (r.sub === 2) M._kri_demo_run_reconstruct(2, r.qTarget, 0.0, r.qNsi);
+        else M._kri_demo_run_reconstruct(3, 0, r.alpha, r.aShape);
+      } else if (currentMode === 'tda') {
+        const t = state.tda;
+        M._kri_demo_run_tda(t.preset, t.alpha, 1);
+      } else if (currentMode === 'deform') {
+        const d = state.def;
+        if (d.sub === 0) M._kri_demo_run_deform(0, d.twist, d.bend, d.mesh);
+        else if (d.sub === 1) M._kri_demo_run_deform(1, d.sStr, d.sRad, d.sRep);
+        else M._kri_demo_run_deform(2, d.fLoad, 0.0, d.fPlastic);
+      } else if (currentMode === 'cad') {
+        const c = state.cad;
+        if (c.sub === 0) M._kri_demo_run_cad(0, c.bevel, 0.0, 0);
+        else if (c.sub === 1) M._kri_demo_run_cad(1, c.wall, c.zCut, 0);
+        else if (c.sub === 2) M._kri_demo_run_cad(2, c.explode, 0.0, c.aShape);
+        else M._kri_demo_run_cad(3, c.sdfZ, 0.0, c.sdfShape);
       }
       uploadBuffers();
     }
@@ -1027,6 +1469,56 @@
     bindButtonGroup('ddg-fields', v => { state.ddg.field = v; runCurrentMode(); });
     bindSl('sl-iso', 'val-iso', v => `${v}`, v => { state.ddg.isoFreq = v; });
 
+    // Mode 5: Phase 10 Reconstruct / Repair / QEM / Alpha
+    function syncRecPanes() {
+      for (let i = 0; i < 4; ++i) document.getElementById(`rec-p${i}`).classList.toggle('hidden', state.rec.sub !== i);
+    }
+    bindButtonGroup('rec-sub', v => { state.rec.sub = v; syncRecPanes(); runCurrentMode(); });
+    bindButtonGroup('rec-shape', v => { state.rec.shape = v; runCurrentMode(); });
+    bindSl('sl-rres', 'val-rres', v => `${v}`, v => { state.rec.res = v; runCurrentMode(); });
+    bindSl('sl-rnoise', 'val-rnoise', v => v.toFixed(3), v => { state.rec.noise = v; runCurrentMode(); });
+    bindButtonGroup('rec-hole-view', v => { state.rec.holeView = v; runCurrentMode(); });
+    bindButtonGroup('rec-hole-fair', v => { state.rec.holeFair = v; runCurrentMode(); });
+    bindSl('sl-qtarget', 'val-qtarget', v => `${v}`, v => { state.rec.qTarget = v; runCurrentMode(); });
+    bindButtonGroup('rec-qnsi', v => { state.rec.qNsi = v; runCurrentMode(); });
+    bindButtonGroup('rec-ashape', v => { state.rec.aShape = v; runCurrentMode(); });
+    bindSl('sl-ralpha', 'val-ralpha', v => v.toFixed(2), v => { state.rec.alpha = v; runCurrentMode(); });
+
+    // Mode 6: Phase 11 TDA / PH
+    bindButtonGroup('tda-presets', v => {
+      state.tda.preset = v;
+      document.getElementById('tda-alpha-box').classList.toggle('hidden', v >= 2);
+      runCurrentMode();
+    });
+    bindSl('sl-talpha', 'val-talpha', v => v.toFixed(2), v => { state.tda.alpha = v; runCurrentMode(); });
+
+    // Mode 7: Phase 12A Deform / Sculpt / FEM
+    function syncDefPanes() {
+      for (let i = 0; i < 3; ++i) document.getElementById(`def-p${i}`).classList.toggle('hidden', state.def.sub !== i);
+    }
+    bindButtonGroup('def-sub', v => { state.def.sub = v; syncDefPanes(); runCurrentMode(); });
+    bindButtonGroup('def-mesh', v => { state.def.mesh = v; runCurrentMode(); });
+    bindSl('sl-dtwist', 'val-dtwist', v => `${v}°`, v => { state.def.twist = v; runCurrentMode(); });
+    bindSl('sl-dbend', 'val-dbend', v => v.toFixed(2), v => { state.def.bend = v; runCurrentMode(); });
+    bindSl('sl-sstr', 'val-sstr', v => v.toFixed(2), v => { state.def.sStr = v; runCurrentMode(); });
+    bindSl('sl-srad', 'val-srad', v => v.toFixed(2), v => { state.def.sRad = v; runCurrentMode(); });
+    bindButtonGroup('def-srep', v => { state.def.sRep = v; runCurrentMode(); });
+    bindButtonGroup('def-fmode', v => { state.def.fPlastic = v; runCurrentMode(); });
+    bindSl('sl-fload', 'val-fload', v => `${v.toFixed(2)}×`, v => { state.def.fLoad = v; runCurrentMode(); });
+
+    // Mode 8: Phase 12B/C CAD / SDF / ACD
+    function syncCadPanes() {
+      for (let i = 0; i < 4; ++i) document.getElementById(`cad-p${i}`).classList.toggle('hidden', state.cad.sub !== i);
+    }
+    bindButtonGroup('cad-sub', v => { state.cad.sub = v; syncCadPanes(); runCurrentMode(); });
+    bindSl('sl-cbevel', 'val-cbevel', v => v.toFixed(2), v => { state.cad.bevel = v; runCurrentMode(); });
+    bindSl('sl-cwall', 'val-cwall', v => v.toFixed(2), v => { state.cad.wall = v; runCurrentMode(); });
+    bindSl('sl-czcut', 'val-czcut', v => v.toFixed(2), v => { state.cad.zCut = v; runCurrentMode(); });
+    bindButtonGroup('cad-ashape', v => { state.cad.aShape = v; runCurrentMode(); });
+    bindSl('sl-cexplode', 'val-cexplode', v => v.toFixed(2), v => { state.cad.explode = v; runCurrentMode(); });
+    bindButtonGroup('cad-sdfshape', v => { state.cad.sdfShape = v; runCurrentMode(); });
+    bindSl('sl-csdfz', 'val-csdfz', v => v.toFixed(2), v => { state.cad.sdfZ = v; runCurrentMode(); });
+
     document.getElementById('btn-spin').addEventListener('click', e => {
       cam.spin = !cam.spin;
       e.target.textContent = `Auto-Spin: ${cam.spin ? 'On' : 'Off'}`;
@@ -1062,10 +1554,11 @@
         gl.useProgram(meshProg);
         gl.uniformMatrix4fv(gl.getUniformLocation(meshProg, 'uVP'), false, vp);
         gl.uniform3fv(gl.getUniformLocation(meshProg, 'uEye'), eye);
-        const showIso = currentMode === 'ddg' && (state.ddg.field === 0 || state.ddg.field === 3) && document.getElementById('chk-iso').checked;
-        gl.uniform1f(gl.getUniformLocation(meshProg, 'uIsoFreq'), showIso ? state.ddg.isoFreq : 0.0);
-        gl.uniform1f(gl.getUniformLocation(meshProg, 'uIsoMin'), Number(lastStats.min_val || 0));
-        gl.uniform1f(gl.getUniformLocation(meshProg, 'uIsoSpan'), Math.max(Number((lastStats.max_val || 1) - (lastStats.min_val || 0)), 1e-6));
+        const isSdf = currentMode === 'cad' && state.cad.sub === 3;
+        const showIso = ((currentMode === 'ddg' && (state.ddg.field === 0 || state.ddg.field === 3)) || isSdf) && document.getElementById('chk-iso').checked;
+        gl.uniform1f(gl.getUniformLocation(meshProg, 'uIsoFreq'), showIso ? (isSdf ? 20.0 : state.ddg.isoFreq) : 0.0);
+        gl.uniform1f(gl.getUniformLocation(meshProg, 'uIsoMin'), isSdf ? -1.0 : Number(lastStats.min_val || 0));
+        gl.uniform1f(gl.getUniformLocation(meshProg, 'uIsoSpan'), isSdf ? 2.0 : Math.max(Number((lastStats.max_val || 1) - (lastStats.min_val || 0)), 1e-6));
         gl.bindVertexArray(meshVao);
         gl.drawElements(gl.TRIANGLES, indexCount, gl.UNSIGNED_INT, 0);
       }
@@ -1073,7 +1566,11 @@
       if (wireCount > 0 && document.getElementById('chk-wire').checked) {
         gl.useProgram(lineProg);
         gl.uniformMatrix4fv(gl.getUniformLocation(lineProg, 'uVP'), false, vp);
-        gl.uniform4f(gl.getUniformLocation(lineProg, 'uColor'), 0.08, 0.11, 0.17, 0.72);
+        const isHighlightWire = (currentMode === 'tda' && state.tda.preset >= 2) || (currentMode === 'reconstruct' && state.rec.sub === 1 && state.rec.holeView === 1);
+        const isLightWire = (currentMode === 'tda' && state.tda.preset < 2) || (currentMode === 'cad' && state.cad.sub === 3);
+        if (isHighlightWire) gl.uniform4f(gl.getUniformLocation(lineProg, 'uColor'), 1.0, 0.78, 0.22, 0.96);
+        else if (isLightWire) gl.uniform4f(gl.getUniformLocation(lineProg, 'uColor'), 0.45, 0.78, 0.98, 0.72);
+        else gl.uniform4f(gl.getUniformLocation(lineProg, 'uColor'), 0.08, 0.11, 0.17, 0.72);
         gl.enable(gl.BLEND);
         gl.blendFunc(gl.SRC_ALPHA, gl.ONE_MINUS_SRC_ALPHA);
         gl.bindVertexArray(wireVao);
@@ -1095,9 +1592,41 @@
       requestAnimationFrame(render);
     }
 
+    // Optional deep-link query params (?mode=tda&sub=2&yaw=0.7&pitch=0.45&dist=3.2)
+    function applyUrlParams() {
+      const qs = new URLSearchParams(window.location.search);
+      const m = qs.get('mode');
+      const sub = qs.has('sub') ? Number(qs.get('sub')) : null;
+      if (m && document.querySelector(`.tab[data-mode="${m}"]`)) {
+        currentMode = m;
+        document.querySelectorAll('.tab').forEach(t => t.classList.toggle('active', t.dataset.mode === m));
+        document.querySelectorAll('.mode-pane').forEach(p => p.classList.toggle('hidden', p.id !== 'ctrl-' + m));
+      }
+      if (sub !== null && Number.isFinite(sub)) {
+        if (currentMode === 'reconstruct') {
+          state.rec.sub = sub; syncRecPanes();
+          document.querySelectorAll('#rec-sub button').forEach(b => b.classList.toggle('active', Number(b.dataset.v) === sub));
+        } else if (currentMode === 'tda') {
+          state.tda.preset = sub;
+          document.getElementById('tda-alpha-box').classList.toggle('hidden', sub >= 2);
+          document.querySelectorAll('#tda-presets button').forEach(b => b.classList.toggle('active', Number(b.dataset.v) === sub));
+        } else if (currentMode === 'deform') {
+          state.def.sub = sub; syncDefPanes();
+          document.querySelectorAll('#def-sub button').forEach(b => b.classList.toggle('active', Number(b.dataset.v) === sub));
+        } else if (currentMode === 'cad') {
+          state.cad.sub = sub; syncCadPanes();
+          document.querySelectorAll('#cad-sub button').forEach(b => b.classList.toggle('active', Number(b.dataset.v) === sub));
+        }
+      }
+      if (qs.has('yaw')) cam.yaw = Number(qs.get('yaw'));
+      if (qs.has('pitch')) cam.pitch = Number(qs.get('pitch'));
+      if (qs.has('dist')) cam.dist = Number(qs.get('dist'));
+    }
+
     // Boot WASM
     createKrisiteDemo().then(mod => {
       M = mod;
+      applyUrlParams();
       document.getElementById('loading').classList.add('hidden');
       runCurrentMode();
       requestAnimationFrame(render);
