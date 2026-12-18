@@ -47,8 +47,11 @@ struct DemoBuffers {
     std::vector<float> colors;    // 3 * num_verts (RGB in [0, 1])
     std::vector<float> scalars;   // 1 * num_verts (geodesic / curvature / 0)
     std::vector<std::uint32_t> indices;
-    std::vector<float> points;         // 3 * num_points (point cloud overlay)
-    std::vector<float> wire_segments;  // 6 * num_segs (x0,y0,z0,x1,y1,z1)
+    std::vector<float> points;          // 3 * num_points (point cloud overlay)
+    std::vector<float> wire_segments;   // 6 * num_segs (x0,y0,z0,x1,y1,z1)
+    std::vector<float> ghost_vertices;  // 3 * num_ghost_verts (translucent tool overlay)
+    std::vector<float> ghost_normals;   // 3 * num_ghost_verts
+    std::vector<float> ghost_wire;      // 6 * num_ghost_segs
     std::string stats_json = "{}";
 
     void clear() {
@@ -59,6 +62,9 @@ struct DemoBuffers {
         indices.clear();
         points.clear();
         wire_segments.clear();
+        ghost_vertices.clear();
+        ghost_normals.clear();
+        ghost_wire.clear();
         stats_json = "{}";
     }
 };
@@ -1227,9 +1233,8 @@ SculptInteractiveState g_sculpt_state;
 std::unique_ptr<sdf::ExactSdf> g_cached_sdf;
 std::string g_probe_json = "{}";
 
-inline ddg::SurfaceMesh make_transformed_tool(int shape_id, float tx, float ty, float tz,
-                                              float rx_deg, float ry_deg, float rz_deg,
-                                              float scale) {
+inline ddg::SurfaceMesh make_transformed_tool(int shape_id, float tx, float ty, float tz, float qx,
+                                              float qy, float qz, float qw, float scale) {
     const double sc = std::clamp(static_cast<double>(scale), 0.12, 1.80);
     ddg::SurfaceMesh m;
     if (shape_id == 0) {
@@ -1241,28 +1246,69 @@ inline ddg::SurfaceMesh make_transformed_tool(int shape_id, float tx, float ty, 
     } else {
         m = make_torus(0.52, 0.20, 22, 14);
     }
-    const double rx = static_cast<double>(rx_deg) * kPi / 180.0;
-    const double ry = static_cast<double>(ry_deg) * kPi / 180.0;
-    const double rz = static_cast<double>(rz_deg) * kPi / 180.0;
-    const double cx = std::cos(rx), sx = std::sin(rx);
-    const double cy = std::cos(ry), sy = std::sin(ry);
-    const double cz = std::cos(rz), sz = std::sin(rz);
+    double x = qx, y = qy, z = qz, w = qw;
+    const double n = std::sqrt(x * x + y * y + z * z + w * w);
+    if (n > 1e-12) {
+        x /= n;
+        y /= n;
+        z /= n;
+        w /= n;
+    } else {
+        x = y = z = 0.0;
+        w = 1.0;
+    }
+    // Quaternion -> 3x3 rotation matrix
+    const double r00 = 1.0 - 2.0 * (y * y + z * z);
+    const double r01 = 2.0 * (x * y - z * w);
+    const double r02 = 2.0 * (x * z + y * w);
+    const double r10 = 2.0 * (x * y + z * w);
+    const double r11 = 1.0 - 2.0 * (x * x + z * z);
+    const double r12 = 2.0 * (y * z - x * w);
+    const double r20 = 2.0 * (x * z - y * w);
+    const double r21 = 2.0 * (y * z + x * w);
+    const double r22 = 1.0 - 2.0 * (x * x + y * y);
+
     for (auto& v : m.vertices) {
-        double x = v.x * sc;
-        double y = v.y * sc;
-        double z = v.z * sc;
-        // Rx
-        const double y1 = cx * y - sx * z;
-        const double z1 = sx * y + cx * z;
-        // Ry
-        const double x2 = cy * x + sy * z1;
-        const double z2 = -sy * x + cy * z1;
-        // Rz
-        const double x3 = cz * x2 - sz * y1;
-        const double y3 = sz * x2 + cz * y1;
-        v = {x3 + tx, y3 + ty, z2 + tz};
+        const double px = v.x * sc;
+        const double py = v.y * sc;
+        const double pz = v.z * sc;
+        v = {r00 * px + r01 * py + r02 * pz + tx, r10 * px + r11 * py + r12 * pz + ty,
+             r20 * px + r21 * py + r22 * pz + tz};
     }
     return m;
+}
+
+inline void emit_ghost_mesh(const ddg::SurfaceMesh& m) {
+    g_buf.ghost_vertices.clear();
+    g_buf.ghost_normals.clear();
+    g_buf.ghost_wire.clear();
+    g_buf.ghost_vertices.reserve(m.triangles.size() * 9);
+    g_buf.ghost_normals.reserve(m.triangles.size() * 9);
+    g_buf.ghost_wire.reserve(m.triangles.size() * 18);
+    for (const auto& t : m.triangles) {
+        const geom::Vec3d& p0 = m.vertices[t[0]];
+        const geom::Vec3d& p1 = m.vertices[t[1]];
+        const geom::Vec3d& p2 = m.vertices[t[2]];
+        const geom::Vec3d fn =
+            ddg::v_normalize_safe(ddg::v_cross(ddg::v_sub(p1, p0), ddg::v_sub(p2, p0)));
+        const std::array<geom::Vec3d, 3> pts = {p0, p1, p2};
+        for (int k = 0; k < 3; ++k) {
+            const auto& q = pts[static_cast<std::size_t>(k)];
+            g_buf.ghost_vertices.push_back(static_cast<float>(q.x));
+            g_buf.ghost_vertices.push_back(static_cast<float>(q.y));
+            g_buf.ghost_vertices.push_back(static_cast<float>(q.z));
+            g_buf.ghost_normals.push_back(static_cast<float>(fn.x));
+            g_buf.ghost_normals.push_back(static_cast<float>(fn.y));
+            g_buf.ghost_normals.push_back(static_cast<float>(fn.z));
+            const auto& nxt = pts[static_cast<std::size_t>((k + 1) % 3)];
+            g_buf.ghost_wire.push_back(static_cast<float>(q.x));
+            g_buf.ghost_wire.push_back(static_cast<float>(q.y));
+            g_buf.ghost_wire.push_back(static_cast<float>(q.z));
+            g_buf.ghost_wire.push_back(static_cast<float>(nxt.x));
+            g_buf.ghost_wire.push_back(static_cast<float>(nxt.y));
+            g_buf.ghost_wire.push_back(static_cast<float>(nxt.z));
+        }
+    }
 }
 
 inline void append_wire_edges(const ddg::SurfaceMesh& m) {
@@ -2347,15 +2393,14 @@ KRI_EXPORT void kri_demo_csg_canvas_emit() {
 }
 
 KRI_EXPORT void kri_demo_csg_preview_tool(int op_id, int shape_id, float tx, float ty, float tz,
-                                          float rx_deg, float ry_deg, float rz_deg, float scale,
+                                          float qx, float qy, float qz, float qw, float scale,
                                           int live_bool) {
     if (studio::g_csg_canvas.mesh.empty()) kri_demo_csg_canvas_reset(0);
     const auto t0 = Clock::now();
     const ddg::SurfaceMesh tool =
-        studio::make_transformed_tool(shape_id, tx, ty, tz, rx_deg, ry_deg, rz_deg, scale);
+        studio::make_transformed_tool(shape_id, tx, ty, tz, qx, qy, qz, qw, scale);
 
     if (live_bool == 0) {
-        // Ultra-fast placement/transform preview: show base solid + placed tool object
         g_buf.clear();
         const auto& base = studio::g_csg_canvas.mesh;
         std::vector<std::array<float, 3>> base_rgb(base.triangles.size(), {0.25f, 0.65f, 0.98f});
@@ -2367,38 +2412,9 @@ KRI_EXPORT void kri_demo_csg_preview_tool(int op_id, int shape_id, float tx, flo
                 base_rgb[i] = {0.22f, 0.86f, 0.58f};
         }
         emit_flat_surface(base, base_rgb, true);
-
-        const std::array<float, 3> tcol =
-            (op_id == 0) ? std::array<float, 3>{0.22f, 0.88f, 0.58f}
-                         : ((op_id == 1) ? std::array<float, 3>{0.74f, 0.52f, 0.98f}
-                                         : std::array<float, 3>{0.98f, 0.64f, 0.22f});
-        std::vector<std::array<float, 3>> tool_rgb(tool.triangles.size(), tcol);
-        // Append tool triangles onto g_buf
-        const std::size_t nt = tool.triangles.size();
-        auto base_idx = static_cast<std::uint32_t>(g_buf.vertices.size() / 3);
-        for (std::size_t ti = 0; ti < nt; ++ti) {
-            const mesh::Tri& t = tool.triangles[ti];
-            const geom::Vec3d& p0 = tool.vertices[t[0]];
-            const geom::Vec3d& p1 = tool.vertices[t[1]];
-            const geom::Vec3d& p2 = tool.vertices[t[2]];
-            const geom::Vec3d fn =
-                ddg::v_normalize_safe(ddg::v_cross(ddg::v_sub(p1, p0), ddg::v_sub(p2, p0)));
-            const std::array<geom::Vec3d, 3> pts = {p0, p1, p2};
-            for (int k = 0; k < 3; ++k) {
-                g_buf.vertices.push_back(static_cast<float>(pts[static_cast<std::size_t>(k)].x));
-                g_buf.vertices.push_back(static_cast<float>(pts[static_cast<std::size_t>(k)].y));
-                g_buf.vertices.push_back(static_cast<float>(pts[static_cast<std::size_t>(k)].z));
-                g_buf.normals.push_back(static_cast<float>(fn.x));
-                g_buf.normals.push_back(static_cast<float>(fn.y));
-                g_buf.normals.push_back(static_cast<float>(fn.z));
-                g_buf.colors.push_back(tcol[0]);
-                g_buf.colors.push_back(tcol[1]);
-                g_buf.colors.push_back(tcol[2]);
-                g_buf.scalars.push_back(0.0f);
-                g_buf.indices.push_back(base_idx++);
-            }
-        }
-        studio::append_wire_edges(tool);
+        // Emit placed tool in translucent ghost buffer so it's visibly distinct even when Live Bool
+        // is OFF
+        studio::emit_ghost_mesh(tool);
 
         const double ms = std::chrono::duration<double, std::milli>(Clock::now() - t0).count();
         const ddg::SurfaceTopology stopo = ddg::build_topology(base);
@@ -2407,7 +2423,7 @@ KRI_EXPORT void kri_demo_csg_preview_tool(int op_id, int shape_id, float tx, flo
             jb, sizeof(jb),
             "{\"mode\":\"csg\",\"interactive\":1,\"tool_active\":1,\"live_bool\":0,"
             "\"compute_ms\":%.2f,\"vertices\":%zu,\"triangles\":%zu,\"exact\":1,\"manifold\":1,"
-            "\"euler_chi\":%lld,\"boundary_edges\":0,\"engine\":\"Object Transform Preview\","
+            "\"euler_chi\":%lld,\"boundary_edges\":0,\"engine\":\"Ghost Transform Preview\","
             "\"coord_bits\":26,\"ops\":%d,\"undo_depth\":%zu}",
             ms, base.vertices.size(), base.triangles.size(),
             static_cast<long long>(stopo.euler_characteristic), studio::g_csg_canvas.ops_count,
@@ -2416,7 +2432,6 @@ KRI_EXPORT void kri_demo_csg_preview_tool(int op_id, int shape_id, float tx, flo
         return;
     }
 
-    // Live exact b=26 Boolean preview without mutating canvas history yet
     const ddg::SurfaceMesh& ma = studio::g_csg_canvas.mesh;
     const geom::GridTransform xf =
         geom::GridTransform::from_point_sets({&ma.vertices, &tool.vertices}, 0.85);
@@ -2453,13 +2468,15 @@ KRI_EXPORT void kri_demo_csg_preview_tool(int op_id, int shape_id, float tx, flo
         if (res.tri_src[i] == 1) tri_rgb[i] = tcol;
     }
     emit_flat_surface(out, tri_rgb, true);
+    // Keep translucent ghost of the added tool visible until Apply Boolean!
+    studio::emit_ghost_mesh(tool);
 
     char jb[512];
     std::snprintf(
         jb, sizeof(jb),
         "{\"mode\":\"csg\",\"interactive\":1,\"tool_active\":1,\"live_bool\":1,"
         "\"compute_ms\":%.2f,\"vertices\":%zu,\"triangles\":%zu,\"exact\":1,\"manifold\":%d,"
-        "\"euler_chi\":%lld,\"boundary_edges\":%zu,\"engine\":\"Live Exact Preview b=26\","
+        "\"euler_chi\":%lld,\"boundary_edges\":%zu,\"engine\":\"Live Bool b=26\","
         "\"coord_bits\":26,\"ops\":%d,\"undo_depth\":%zu}",
         ms, out.vertices.size(), out.triangles.size(), topo.ok() ? 1 : 0,
         static_cast<long long>(stopo.euler_characteristic), stopo.boundary_loops.size(),
@@ -2468,11 +2485,11 @@ KRI_EXPORT void kri_demo_csg_preview_tool(int op_id, int shape_id, float tx, flo
 }
 
 KRI_EXPORT void kri_demo_csg_commit_tool(int op_id, int shape_id, float tx, float ty, float tz,
-                                         float rx_deg, float ry_deg, float rz_deg, float scale) {
+                                         float qx, float qy, float qz, float qw, float scale) {
     if (studio::g_csg_canvas.mesh.empty()) kri_demo_csg_canvas_reset(0);
     const auto t0 = Clock::now();
     const ddg::SurfaceMesh tool =
-        studio::make_transformed_tool(shape_id, tx, ty, tz, rx_deg, ry_deg, rz_deg, scale);
+        studio::make_transformed_tool(shape_id, tx, ty, tz, qx, qy, qz, qw, scale);
 
     const ddg::SurfaceMesh& ma = studio::g_csg_canvas.mesh;
     const geom::GridTransform xf =
@@ -2713,6 +2730,21 @@ KRI_EXPORT const float* kri_demo_wire_ptr() {
 }
 KRI_EXPORT int kri_demo_wire_count() {
     return static_cast<int>(g_buf.wire_segments.size() / 3);
+}
+KRI_EXPORT const float* kri_demo_ghost_vert_ptr() {
+    return g_buf.ghost_vertices.data();
+}
+KRI_EXPORT const float* kri_demo_ghost_norm_ptr() {
+    return g_buf.ghost_normals.data();
+}
+KRI_EXPORT int kri_demo_ghost_vert_count() {
+    return static_cast<int>(g_buf.ghost_vertices.size() / 3);
+}
+KRI_EXPORT const float* kri_demo_ghost_wire_ptr() {
+    return g_buf.ghost_wire.data();
+}
+KRI_EXPORT int kri_demo_ghost_wire_count() {
+    return static_cast<int>(g_buf.ghost_wire.size() / 3);
 }
 KRI_EXPORT const char* kri_demo_stats_json() {
     return g_buf.stats_json.c_str();
