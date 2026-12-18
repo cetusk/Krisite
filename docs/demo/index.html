@@ -4,6 +4,7 @@
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <title>Krisite v0.5.0 — Live WebAssembly 3D Exact Geometry Studio (Phase 1–12)</title>
+  <link rel="preload" href="./krisite_demo.wasm" as="fetch" crossorigin />
   <style>
     :root {
       --bg: #080a0f;
@@ -41,8 +42,14 @@
       height: 100vh;
       width: 100vw;
     }
+    @media (max-width: 1120px) {
+      .app { grid-template-columns: 1fr 336px; }
+      .obj-toolbar { gap: 4px; padding: 5px 8px; font-size: 11px; }
+      .mouse-guide { transform: scale(0.92); transform-origin: bottom left; }
+    }
     @media (max-width: 900px) {
       .app { grid-template-columns: 1fr; grid-template-rows: 56vh 44vh; }
+      .mouse-guide { display: none; }
     }
     .viewport {
       position: relative;
@@ -1021,6 +1028,7 @@
             <label><input type="checkbox" id="chk-wire" checked /> Wireframe</label>
             <label><input type="checkbox" id="chk-pts" checked /> Points / Sources</label>
             <label><input type="checkbox" id="chk-iso" checked /> Isolines</label>
+            <label><input type="checkbox" id="chk-grid" checked /> Grid</label>
           </div>
         </div>
 
@@ -1312,7 +1320,31 @@
     const pivotVao = gl.createVertexArray(), vboPivot = gl.createBuffer();
     gl.bindVertexArray(pivotVao);
     gl.bindBuffer(gl.ARRAY_BUFFER, vboPivot); gl.enableVertexAttribArray(0); gl.vertexAttribPointer(0, 3, gl.FLOAT, false, 0, 0);
+
+    // Pre-baked 3D Studio CAD Reference Floor Grid (y = -1.25, zero per-frame CPU cost)
+    const gridVao = gl.createVertexArray(), vboGrid = gl.createBuffer();
+    const gridVerts = [];
+    const gY = -1.25, gSpan = 3.0, gStep = 0.5;
+    for (let v = -gSpan; v <= gSpan + 1e-6; v += gStep) {
+      if (Math.abs(v) < 1e-4) continue;
+      gridVerts.push(v, gY, -gSpan, v, gY, gSpan);
+      gridVerts.push(-gSpan, gY, v, gSpan, gY, v);
+    }
+    const gridMinorVerts = gridVerts.length / 3;
+    gridVerts.push(-gSpan, gY, 0, gSpan, gY, 0); // X center axis (2 verts)
+    gridVerts.push(0, gY, -gSpan, 0, gY, gSpan); // Z center axis (2 verts)
+    gl.bindVertexArray(gridVao);
+    gl.bindBuffer(gl.ARRAY_BUFFER, vboGrid);
+    gl.bufferData(gl.ARRAY_BUFFER, new Float32Array(gridVerts), gl.STATIC_DRAW);
+    gl.enableVertexAttribArray(0); gl.vertexAttribPointer(0, 3, gl.FLOAT, false, 0, 0);
     gl.bindVertexArray(null);
+
+    // Zero-GC reusable scratch buffers for interactive overlays (0 allocations on mousemove!)
+    const pivotScratch = new Float32Array(18);
+    const gizmoScratch = new Float32Array(18);
+    const cursorRingScratch = new Float32Array(32 * 6);
+    const cursorSegScratch = new Float32Array(6);
+
     let ghostVertCount = 0, ghostWireCount = 0;
     let gizmoActive = false, showPivot = false;
 
@@ -1418,13 +1450,20 @@
     function updatePivotCrosshair() {
       const [cx, cy, cz] = cam.target;
       const s = 0.08 * cam.dist;
-      const arr = new Float32Array([
-        cx - s, cy, cz, cx + s, cy, cz,
-        cx, cy - s, cz, cx, cy + s, cz,
-        cx, cy, cz - s, cx, cy, cz + s
-      ]);
+      const a = pivotScratch;
+      a[0]=cx-s; a[1]=cy;   a[2]=cz;   a[3]=cx+s; a[4]=cy;   a[5]=cz;
+      a[6]=cx;   a[7]=cy-s; a[8]=cz;   a[9]=cx;   a[10]=cy+s;a[11]=cz;
+      a[12]=cx;  a[13]=cy;  a[14]=cz-s;a[15]=cx;  a[16]=cy;  a[17]=cz+s;
       gl.bindBuffer(gl.ARRAY_BUFFER, vboPivot);
-      gl.bufferData(gl.ARRAY_BUFFER, arr, gl.DYNAMIC_DRAW);
+      gl.bufferData(gl.ARRAY_BUFFER, a, gl.DYNAMIC_DRAW);
+    }
+
+    function needsCpuPick() {
+      if (currentMode === 'csg' && state.csg.interactive) return true;
+      if (currentMode === 'ddg') return true;
+      if (currentMode === 'deform' && ((state.def.sub === 0 && state.def.arapTouch) || (state.def.sub === 1 && state.def.sculptTouch))) return true;
+      if (currentMode === 'cad' && state.cad.sub === 3) return true;
+      return false;
     }
 
     function uploadBuffers() {
@@ -1448,18 +1487,23 @@
       const sArr = M.HEAPF32.subarray(sPtr, sPtr + vc);
       const iArr = M.HEAPU32.subarray(iPtr, iPtr + ic);
 
-      // Keep CPU copy + precomputed AABB for ultra-fast ray early-reject
-      cpuVerts = new Float32Array(vArr);
-      cpuIndices = new Uint32Array(iArr);
-      if (vc > 0) {
-        let x0 = 1e30, x1 = -1e30, y0 = 1e30, y1 = -1e30, z0 = 1e30, z1 = -1e30;
-        for (let i = 0; i < vc * 3; i += 3) {
-          const x = vArr[i], y = vArr[i+1], z = vArr[i+2];
-          if (x < x0) x0 = x; if (x > x1) x1 = x;
-          if (y < y0) y0 = y; if (y > y1) y1 = y;
-          if (z < z0) z0 = z; if (z > z1) z1 = z;
+      // Keep CPU copy + precomputed AABB ONLY when the active mode uses CPU ray picking!
+      if (needsCpuPick()) {
+        cpuVerts = new Float32Array(vArr);
+        cpuIndices = new Uint32Array(iArr);
+        if (vc > 0) {
+          let x0 = 1e30, x1 = -1e30, y0 = 1e30, y1 = -1e30, z0 = 1e30, z1 = -1e30;
+          for (let i = 0; i < vc * 3; i += 3) {
+            const x = vArr[i], y = vArr[i+1], z = vArr[i+2];
+            if (x < x0) x0 = x; if (x > x1) x1 = x;
+            if (y < y0) y0 = y; if (y > y1) y1 = y;
+            if (z < z0) z0 = z; if (z > z1) z1 = z;
+          }
+          meshAabb = [x0 - 0.02, x1 + 0.02, y0 - 0.02, y1 + 0.02, z0 - 0.02, z1 + 0.02];
         }
-        meshAabb = [x0 - 0.02, x1 + 0.02, y0 - 0.02, y1 + 0.02, z0 - 0.02, z1 + 0.02];
+      } else {
+        cpuVerts = null;
+        cpuIndices = null;
       }
 
       gl.bindBuffer(gl.ARRAY_BUFFER, vboPos); gl.bufferData(gl.ARRAY_BUFFER, vArr, gl.DYNAMIC_DRAW);
@@ -1910,7 +1954,7 @@
       ux /= ul; uy /= ul; uz /= ul;
       const vx = n[1]*uz - n[2]*uy, vy = n[2]*ux - n[0]*uz, vz = n[0]*uy - n[1]*ux;
       const segs = 32;
-      const arr = new Float32Array(segs * 6);
+      const arr = cursorRingScratch;
       const lift = 0.015;
       for (let i = 0; i < segs; ++i) {
         const a0 = (2 * Math.PI * i) / segs, a1 = (2 * Math.PI * (i + 1)) / segs;
@@ -1931,7 +1975,9 @@
     }
 
     function setCursorSegment(p0, p1, rgba) {
-      const arr = new Float32Array([p0[0], p0[1], p0[2], p1[0], p1[1], p1[2]]);
+      const arr = cursorSegScratch;
+      arr[0]=p0[0]; arr[1]=p0[1]; arr[2]=p0[2];
+      arr[3]=p1[0]; arr[4]=p1[1]; arr[5]=p1[2];
       gl.bindBuffer(gl.ARRAY_BUFFER, vboCursor);
       gl.bufferData(gl.ARRAY_BUFFER, arr, gl.DYNAMIC_DRAW);
       cursorVertCount = 2;
@@ -1949,13 +1995,12 @@
     // 3D Gizmo + Toolbar Helpers
     // =========================================================================
     function updateGizmo(cx, cy, cz, len) {
-      const arr = new Float32Array([
-        cx, cy, cz, cx + len, cy, cz,   // X axis (Red)
-        cx, cy, cz, cx, cy + len, cz,   // Y axis (Green)
-        cx, cy, cz, cx, cy, cz + len    // Z axis (Blue)
-      ]);
+      const a = gizmoScratch;
+      a[0]=cx; a[1]=cy; a[2]=cz; a[3]=cx+len; a[4]=cy;     a[5]=cz;
+      a[6]=cx; a[7]=cy; a[8]=cz; a[9]=cx;     a[10]=cy+len;a[11]=cz;
+      a[12]=cx;a[13]=cy;a[14]=cz;a[15]=cx;    a[16]=cy;    a[17]=cz+len;
       gl.bindBuffer(gl.ARRAY_BUFFER, vboGizmo);
-      gl.bufferData(gl.ARRAY_BUFFER, arr, gl.DYNAMIC_DRAW);
+      gl.bufferData(gl.ARRAY_BUFFER, a, gl.DYNAMIC_DRAW);
       gizmoActive = true;
     }
 
@@ -2409,9 +2454,26 @@
     window.addEventListener('keydown', e => {
       if (e.target.tagName === 'INPUT') return;
       const k = e.key.toLowerCase();
-      if (k === 'f' && !e.ctrlKey && !e.metaKey) {
-        focusCameraPivot();
-        return;
+      if (!e.ctrlKey && !e.metaKey && !e.altKey) {
+        if (k >= '1' && k <= '8') {
+          const tabs = document.querySelectorAll('.tab');
+          const idx = Number(k) - 1;
+          if (tabs[idx]) tabs[idx].click();
+          return;
+        }
+        if (e.code === 'Space') {
+          e.preventDefault();
+          document.getElementById('btn-spin').click();
+          return;
+        }
+        if (k === '0') {
+          document.getElementById('btn-reset-cam').click();
+          return;
+        }
+        if (k === 'f') {
+          focusCameraPivot();
+          return;
+        }
       }
       if ((e.ctrlKey || e.metaKey) && k === 'z') {
         e.preventDefault();
@@ -2643,7 +2705,7 @@
     // =========================================================================
     // Demand-Driven WebGL2 Render Loop (0% Idle CPU/GPU, Cached Uniforms)
     // =========================================================================
-    ['chk-wire', 'chk-pts', 'chk-iso'].forEach(id => {
+    ['chk-wire', 'chk-pts', 'chk-iso', 'chk-grid'].forEach(id => {
       document.getElementById(id).addEventListener('change', requestRender);
     });
     if (typeof ResizeObserver !== 'undefined') {
@@ -2679,6 +2741,23 @@
       const view = m4.lookAt(eye, cam.target, [0, 1, 0]);
       const vp = m4.mul(proj, view);
       cam.lastVP = vp;
+
+      if (document.getElementById('chk-grid').checked) {
+        gl.useProgram(lineProg);
+        gl.uniformMatrix4fv(loc.lineVP, false, vp);
+        gl.enable(gl.BLEND);
+        gl.blendFunc(gl.SRC_ALPHA, gl.ONE_MINUS_SRC_ALPHA);
+        gl.depthMask(false);
+        gl.bindVertexArray(gridVao);
+        gl.uniform4f(loc.lineCol, 0.34, 0.44, 0.62, 0.16);
+        gl.drawArrays(gl.LINES, 0, gridMinorVerts);
+        gl.uniform4f(loc.lineCol, 0.90, 0.32, 0.32, 0.34);
+        gl.drawArrays(gl.LINES, gridMinorVerts, 2);
+        gl.uniform4f(loc.lineCol, 0.30, 0.54, 0.96, 0.34);
+        gl.drawArrays(gl.LINES, gridMinorVerts + 2, 2);
+        gl.depthMask(true);
+        gl.disable(gl.BLEND);
+      }
 
       if (indexCount > 0) {
         gl.useProgram(meshProg);

@@ -1231,6 +1231,52 @@ struct SculptInteractiveState {
 SculptInteractiveState g_sculpt_state;
 
 std::unique_ptr<sdf::ExactSdf> g_cached_sdf;
+ddg::SurfaceMesh g_cached_sdf_solid;
+int g_cached_sdf_flag = -1;
+
+// Phase 10 GWN Oriented-Point Cache (avoids re-running KD-tree/PCA/MST when scrubbing grid_res)
+int g_gwn_flag = -1;
+double g_gwn_noise = -1.0;
+std::vector<geom::Vec3d> g_gwn_cloud;
+std::vector<gwn::OrientedPoint> g_gwn_oriented;
+
+// Phase 12B/C CAD Shell & ACD Caches (20,000 FPS cutaway & explode scrubbing!)
+double g_shell_wall = -1.0;
+ddg::SurfaceMesh g_cached_shell;
+ddg::SurfaceTopology g_cached_shell_topo;
+double g_cached_shell_vol = 0.0;
+
+int g_acd_flag = -1;
+sdf::AcdResult g_cached_acd;
+bool g_cached_acd_all_mf = true;
+
+// Phase 10 Alpha Shape 3D Delaunay Cache (20x faster alpha radius scrubbing!)
+int g_alpha5d_flag = -1;
+std::vector<geom::Vec3d> g_alpha5d_pts;
+delaunay::Delaunay3D g_alpha5d_del;
+std::vector<geom::Vec3d> g_alpha5d_world;
+std::vector<double> g_alpha5d_r2;
+
+inline bool meshes_aabb_overlap(const ddg::SurfaceMesh& a, const ddg::SurfaceMesh& b) noexcept {
+    if (a.vertices.empty() || b.vertices.empty()) return false;
+    auto bounds = [](const ddg::SurfaceMesh& m) {
+        std::array<double, 6> r{1e30, -1e30, 1e30, -1e30, 1e30, -1e30};
+        for (const auto& v : m.vertices) {
+            r[0] = std::min(r[0], v.x);
+            r[1] = std::max(r[1], v.x);
+            r[2] = std::min(r[2], v.y);
+            r[3] = std::max(r[3], v.y);
+            r[4] = std::min(r[4], v.z);
+            r[5] = std::max(r[5], v.z);
+        }
+        return r;
+    };
+    const auto ba = bounds(a);
+    const auto bb = bounds(b);
+    return (ba[0] <= bb[1] && ba[1] >= bb[0]) && (ba[2] <= bb[3] && ba[3] >= bb[2]) &&
+           (ba[4] <= bb[5] && ba[5] >= bb[4]);
+}
+
 std::string g_probe_json = "{}";
 
 inline ddg::SurfaceMesh make_transformed_tool(int shape_id, float tx, float ty, float tz, float qx,
@@ -1469,14 +1515,20 @@ KRI_EXPORT void kri_demo_run_reconstruct(int sub_mode, int param1, float param2,
             }
         }
 
-        reconstruct::NormalEstimationOptions nopt;
-        nopt.k_neighbors = 12;
+        if (studio::g_gwn_flag != flag || std::abs(studio::g_gwn_noise - noise) > 1e-6) {
+            reconstruct::NormalEstimationOptions nopt;
+            nopt.k_neighbors = 12;
+            studio::g_gwn_cloud = cloud;
+            studio::g_gwn_oriented = reconstruct::estimate_oriented_normals(cloud, nopt);
+            studio::g_gwn_flag = flag;
+            studio::g_gwn_noise = noise;
+        }
         reconstruct::GwnReconstructOptions ropt;
         ropt.resolution = grid_res;
         ropt.iso = 0.5;
         ropt.gwn_beta = 2.0;
         const ddg::SurfaceMesh surf =
-            reconstruct::reconstruct_unoriented_point_cloud(cloud, nopt, ropt);
+            reconstruct::reconstruct_point_cloud_gwn(studio::g_gwn_oriented, ropt);
         const double ms = std::chrono::duration<double, std::milli>(Clock::now() - t0).count();
         const ddg::SurfaceTopology topo = ddg::build_topology(surf);
 
@@ -1605,24 +1657,76 @@ KRI_EXPORT void kri_demo_run_reconstruct(int sub_mode, int param1, float param2,
         return;
     }
 
-    std::vector<geom::Vec3d> pts;
-    if (flag == 0) {
-        for (int x = 0; x < 4; ++x)
-            for (int y = 0; y < 4; ++y)
-                for (int z = 0; z < 4; ++z)
-                    pts.push_back({-0.9 + 0.6 * x, -0.9 + 0.6 * y, -0.9 + 0.6 * z});
-    } else {
-        for (int i = 0; i < 16; ++i) {
-            const double u = 2.0 * kPi * static_cast<double>(i) / 16.0;
-            for (int j = 0; j < 9; ++j) {
-                const double v = 2.0 * kPi * static_cast<double>(j) / 9.0;
-                const double rr = 0.85 + 0.35 * std::cos(v);
-                pts.push_back({rr * std::cos(u), rr * std::sin(u), 0.35 * std::sin(v)});
+    if (studio::g_alpha5d_flag != flag || studio::g_alpha5d_del.tets.empty()) {
+        studio::g_alpha5d_pts.clear();
+        if (flag == 0) {
+            for (int x = 0; x < 4; ++x)
+                for (int y = 0; y < 4; ++y)
+                    for (int z = 0; z < 4; ++z)
+                        studio::g_alpha5d_pts.push_back(
+                            {-0.9 + 0.6 * x, -0.9 + 0.6 * y, -0.9 + 0.6 * z});
+        } else {
+            for (int i = 0; i < 16; ++i) {
+                const double u = 2.0 * kPi * static_cast<double>(i) / 16.0;
+                for (int j = 0; j < 9; ++j) {
+                    const double v = 2.0 * kPi * static_cast<double>(j) / 9.0;
+                    const double rr = 0.85 + 0.35 * std::cos(v);
+                    studio::g_alpha5d_pts.push_back(
+                        {rr * std::cos(u), rr * std::sin(u), 0.35 * std::sin(v)});
+                }
             }
         }
+        const geom::GridTransform xf =
+            geom::GridTransform::from_points(studio::g_alpha5d_pts, 0.85);
+        std::vector<geom::IPoint> ipts(studio::g_alpha5d_pts.size());
+        for (std::size_t i = 0; i < studio::g_alpha5d_pts.size(); ++i)
+            ipts[i] = geom::quantize(studio::g_alpha5d_pts[i], xf);
+        studio::g_alpha5d_del = delaunay::delaunay_3d(ipts);
+        studio::g_alpha5d_world.resize(studio::g_alpha5d_del.points.size());
+        for (std::size_t i = 0; i < studio::g_alpha5d_del.points.size(); ++i)
+            studio::g_alpha5d_world[i] = geom::dequantize(studio::g_alpha5d_del.points[i], xf);
+        const double scale_sq = xf.scale * xf.scale;
+        const std::size_t nt = studio::g_alpha5d_del.tets.size();
+        studio::g_alpha5d_r2.resize(nt);
+        for (std::size_t ti = 0; ti < nt; ++ti)
+            studio::g_alpha5d_r2[ti] =
+                studio::g_alpha5d_del.circumradius_sq(static_cast<std::uint32_t>(ti)) * scale_sq;
+        studio::g_alpha5d_flag = flag;
     }
+    const auto& pts = studio::g_alpha5d_pts;
     const double alpha = std::clamp(static_cast<double>(param2), 0.20, 2.00);
-    const reconstruct::AlphaShapeResult ares = reconstruct::reconstruct_alpha_shape(pts, alpha);
+    const double alpha_sq = alpha * alpha;
+    reconstruct::AlphaShapeResult ares;
+    const auto& del = studio::g_alpha5d_del;
+    const std::size_t nt = del.tets.size();
+    ares.total_delaunay_tets = nt;
+    std::vector<std::uint8_t> keep(nt, 0);
+    for (std::size_t ti = 0; ti < nt; ++ti) {
+        if (std::isfinite(studio::g_alpha5d_r2[ti]) && studio::g_alpha5d_r2[ti] <= alpha_sq) {
+            keep[ti] = 1;
+            ++ares.kept_alpha_tets;
+        }
+    }
+    static constexpr int kOutFace[4][3] = {{1, 3, 2}, {0, 2, 3}, {0, 3, 1}, {0, 1, 2}};
+    std::vector<std::uint32_t> remap(studio::g_alpha5d_world.size(), delaunay::kNoTet);
+    for (std::size_t ti = 0; ti < nt; ++ti) {
+        if (!keep[ti]) continue;
+        const delaunay::Tet& t = del.tets[ti];
+        for (int f = 0; f < 4; ++f) {
+            const std::uint32_t nb = del.neighbors[ti][static_cast<std::size_t>(f)];
+            if (nb != delaunay::kNoTet && nb < nt && keep[nb]) continue;
+            mesh::Tri tri{};
+            for (int k = 0; k < 3; ++k) {
+                const std::uint32_t u = t[static_cast<std::size_t>(kOutFace[f][k])];
+                if (remap[u] == delaunay::kNoTet) {
+                    remap[u] = static_cast<std::uint32_t>(ares.surface.vertices.size());
+                    ares.surface.vertices.push_back(studio::g_alpha5d_world[u]);
+                }
+                tri[static_cast<std::size_t>(k)] = remap[u];
+            }
+            ares.surface.triangles.push_back(tri);
+        }
+    }
     const double ms = std::chrono::duration<double, std::milli>(Clock::now() - t0).count();
     const ddg::SurfaceTopology topo = ddg::build_topology(ares.surface);
 
@@ -1726,15 +1830,12 @@ KRI_EXPORT void kri_demo_run_tda(int preset, float alpha_val, int show_wire) {
         std::clamp(static_cast<double>(alpha_val), 0.0, studio::g_tda_cache.max_alpha);
     const auto& pts = studio::g_tda_cache.pts;
 
-    tda::SimplicialComplex sc;
-    sc.num_vertices = static_cast<std::uint32_t>(pts.size());
     std::size_t active_edges = 0;
     std::size_t active_tris = 0;
     std::size_t active_tets = 0;
 
     for (const auto& [e, b] : studio::g_tda_cache.edges) {
         if (b <= alpha) {
-            sc.add_edge(e[0], e[1]);
             ++active_edges;
             if (show_wire != 0) {
                 const auto& p0 = pts[e[0]];
@@ -1752,7 +1853,6 @@ KRI_EXPORT void kri_demo_run_tda(int preset, float alpha_val, int show_wire) {
     std::uint32_t base = 0;
     for (const auto& [t, b] : studio::g_tda_cache.tris) {
         if (b <= alpha) {
-            sc.add_triangle(t[0], t[1], t[2]);
             ++active_tris;
             const auto& p0 = pts[t[0]];
             const auto& p1 = pts[t[1]];
@@ -1779,13 +1879,16 @@ KRI_EXPORT void kri_demo_run_tda(int preset, float alpha_val, int show_wire) {
         }
     }
     for (const auto& [q, b] : studio::g_tda_cache.tets) {
-        if (b <= alpha) {
-            sc.add_tetrahedron(q[0], q[1], q[2], q[3]);
-            ++active_tets;
+        (void)q;
+        if (b <= alpha) ++active_tets;
+    }
+    // Exact Betti(alpha) in O(|Dgm|) via Fundamental Theorem of Persistent Homology
+    tda::HomologyResult hres{};
+    for (const auto& pair : studio::g_tda_cache.diagram.pairs) {
+        if (pair.dim < 3 && pair.birth <= alpha && (pair.is_essential() || alpha < pair.death)) {
+            ++hres.betti[pair.dim];
         }
     }
-    sc.finalize();
-    const tda::HomologyResult hres = tda::compute_homology_z2(sc);
     const double filter_ms = std::chrono::duration<double, std::milli>(Clock::now() - t0).count();
 
     g_buf.points.reserve(pts.size() * 3);
@@ -2097,12 +2200,18 @@ KRI_EXPORT void kri_demo_run_cad(int sub_mode, float param1, float param2, int f
     }
 
     if (sub_mode == 1) {
-        const ddg::SurfaceMesh base = make_box(1.7, 1.7, 1.7);
         const double wall = std::clamp(static_cast<double>(param1), 0.10, 0.42);
-        const ddg::SurfaceMesh shell = cad::shell_solid_exact(base, wall);
+        if (std::abs(studio::g_shell_wall - wall) > 1e-6 || studio::g_cached_shell.empty()) {
+            const ddg::SurfaceMesh base = make_box(1.7, 1.7, 1.7);
+            studio::g_cached_shell = cad::shell_solid_exact(base, wall);
+            studio::g_cached_shell_topo = ddg::build_topology(studio::g_cached_shell);
+            studio::g_cached_shell_vol = studio::surface_signed_volume(studio::g_cached_shell);
+            studio::g_shell_wall = wall;
+        }
+        const ddg::SurfaceMesh& shell = studio::g_cached_shell;
+        const ddg::SurfaceTopology& topo = studio::g_cached_shell_topo;
+        const double vol = studio::g_cached_shell_vol;
         const double ms = std::chrono::duration<double, std::milli>(Clock::now() - t0).count();
-        const ddg::SurfaceTopology topo = ddg::build_topology(shell);
-        const double vol = studio::surface_signed_volume(shell);
 
         const double z_cut = std::clamp(static_cast<double>(param2), -0.75, 0.95);
         ddg::SurfaceMesh vis;
@@ -2134,18 +2243,28 @@ KRI_EXPORT void kri_demo_run_cad(int sub_mode, float param1, float param2, int f
     }
 
     if (sub_mode == 2) {
-        std::vector<cad::Vec2d> poly;
-        if (flag == 0) {
-            poly = {{-0.9, -0.9}, {0.9, -0.9}, {0.9, -0.2}, {-0.2, -0.2}, {-0.2, 0.9}, {-0.9, 0.9}};
-        } else {
-            poly = {{-0.95, -0.8}, {0.95, -0.8},   {0.95, 0.8},  {0.42, 0.8},
-                    {0.42, -0.22}, {-0.42, -0.22}, {-0.42, 0.8}, {-0.95, 0.8}};
+        if (studio::g_acd_flag != flag || studio::g_cached_acd.convex_hulls.empty()) {
+            std::vector<cad::Vec2d> poly;
+            if (flag == 0) {
+                poly = {{-0.9, -0.9}, {0.9, -0.9}, {0.9, -0.2},
+                        {-0.2, -0.2}, {-0.2, 0.9}, {-0.9, 0.9}};
+            } else {
+                poly = {{-0.95, -0.8}, {0.95, -0.8},   {0.95, 0.8},  {0.42, 0.8},
+                        {0.42, -0.22}, {-0.42, -0.22}, {-0.42, 0.8}, {-0.95, 0.8}};
+            }
+            const ddg::SurfaceMesh solid = cad::extrude_polygon_2d(poly, 1.0, -0.5);
+            sdf::AcdOptions aopt;
+            aopt.max_concavity_ratio = 0.05;
+            aopt.max_depth = 4;
+            studio::g_cached_acd = sdf::approximate_convex_decomposition(solid, aopt);
+            studio::g_cached_acd_all_mf = true;
+            for (const auto& p : studio::g_cached_acd.convex_hulls) {
+                const ddg::SurfaceTopology pt = ddg::build_topology(p);
+                if (!pt.is_edge_manifold || !pt.is_closed) studio::g_cached_acd_all_mf = false;
+            }
+            studio::g_acd_flag = flag;
         }
-        const ddg::SurfaceMesh solid = cad::extrude_polygon_2d(poly, 1.0, -0.5);
-        sdf::AcdOptions aopt;
-        aopt.max_concavity_ratio = 0.05;
-        aopt.max_depth = 4;
-        const sdf::AcdResult acd = sdf::approximate_convex_decomposition(solid, aopt);
+        const sdf::AcdResult& acd = studio::g_cached_acd;
         const double ms = std::chrono::duration<double, std::milli>(Clock::now() - t0).count();
 
         const double explode = std::clamp(static_cast<double>(param1), 0.0, 0.55);
@@ -2158,12 +2277,10 @@ KRI_EXPORT void kri_demo_run_cad(int sub_mode, float param1, float param2, int f
             {0.96f, 0.42f, 0.70f},
         }};
 
-        bool all_mf = true;
+        const bool all_mf = studio::g_cached_acd_all_mf;
         std::size_t total_tris = 0;
         for (std::size_t pi = 0; pi < acd.convex_hulls.size(); ++pi) {
             ddg::SurfaceMesh part = acd.convex_hulls[pi];
-            const ddg::SurfaceTopology pt = ddg::build_topology(part);
-            if (!pt.is_edge_manifold || !pt.is_closed) all_mf = false;
             total_tris += part.triangles.size();
 
             geom::Vec3d cen{0, 0, 0};
@@ -2189,30 +2306,38 @@ KRI_EXPORT void kri_demo_run_cad(int sub_mode, float param1, float param2, int f
         return;
     }
 
-    ddg::SurfaceMesh solid;
-    if (flag == 0) {
-        solid = cad::extrude_polygon_2d(
-            {{-0.9, -0.9}, {0.9, -0.9}, {0.9, -0.15}, {-0.15, -0.15}, {-0.15, 0.9}, {-0.9, 0.9}},
-            1.2, -0.6);
-    } else {
-        const ddg::SurfaceMesh b = make_box(1.5, 1.5, 1.5);
-        ddg::SurfaceMesh s = make_icosphere(1.0, 2);
-        transform_mesh(s, 0.42, 0.35, 0.30, 0.0, 1.0);
-        const geom::GridTransform xf =
-            geom::GridTransform::from_point_sets({&b.vertices, &s.vertices}, 0.85);
-        const mesh::TriMesh q_b = geom::quantize_mesh(b.vertices, b.triangles, xf).mesh;
-        const mesh::TriMesh q_s = geom::quantize_mesh(s.vertices, s.triangles, xf).mesh;
-        csg::AutoBoolOptions bopt;
-        bopt.threads = 1;
-        const csg::SoupMesh cs =
-            csg::boolean_mesh_auto(q_b, q_s, csg::BoolOp::Difference, false, false, bopt);
-        solid.vertices.resize(cs.vertices.size());
-        for (std::size_t i = 0; i < cs.vertices.size(); ++i)
-            solid.vertices[i] = geom::dequantize(cs.vertices[i], xf);
-        solid.triangles = cs.triangles;
+    if (studio::g_cached_sdf_flag != flag || !studio::g_cached_sdf) {
+        ddg::SurfaceMesh built;
+        if (flag == 0) {
+            built = cad::extrude_polygon_2d({{-0.9, -0.9},
+                                             {0.9, -0.9},
+                                             {0.9, -0.15},
+                                             {-0.15, -0.15},
+                                             {-0.15, 0.9},
+                                             {-0.9, 0.9}},
+                                            1.2, -0.6);
+        } else {
+            const ddg::SurfaceMesh b = make_box(1.5, 1.5, 1.5);
+            ddg::SurfaceMesh s = make_icosphere(1.0, 2);
+            transform_mesh(s, 0.42, 0.35, 0.30, 0.0, 1.0);
+            const geom::GridTransform xf =
+                geom::GridTransform::from_point_sets({&b.vertices, &s.vertices}, 0.85);
+            const mesh::TriMesh q_b = geom::quantize_mesh(b.vertices, b.triangles, xf).mesh;
+            const mesh::TriMesh q_s = geom::quantize_mesh(s.vertices, s.triangles, xf).mesh;
+            csg::AutoBoolOptions bopt;
+            bopt.threads = 1;
+            const csg::SoupMesh cs =
+                csg::boolean_mesh_auto(q_b, q_s, csg::BoolOp::Difference, false, false, bopt);
+            built.vertices.resize(cs.vertices.size());
+            for (std::size_t i = 0; i < cs.vertices.size(); ++i)
+                built.vertices[i] = geom::dequantize(cs.vertices[i], xf);
+            built.triangles = cs.triangles;
+        }
+        studio::g_cached_sdf_solid = std::move(built);
+        studio::g_cached_sdf = std::make_unique<sdf::ExactSdf>(studio::g_cached_sdf_solid);
+        studio::g_cached_sdf_flag = flag;
     }
-
-    studio::g_cached_sdf = std::make_unique<sdf::ExactSdf>(solid);
+    const ddg::SurfaceMesh& solid = studio::g_cached_sdf_solid;
     const sdf::ExactSdf& esdf = *studio::g_cached_sdf;
     const double z_plane = std::clamp(static_cast<double>(param1), -1.0, 1.0);
     const int n = 48;
@@ -2434,6 +2559,56 @@ KRI_EXPORT void kri_demo_csg_preview_tool(int op_id, int shape_id, float tx, flo
     }
 
     const ddg::SurfaceMesh& ma = studio::g_csg_canvas.mesh;
+    if (!studio::meshes_aabb_overlap(ma, tool)) {
+        // Fast exact disjoint early-out (zero quantization/Boolean cost when tool doesn't touch
+        // base!)
+        g_buf.clear();
+        if (op_id == 2 || op_id == 0) {
+            std::vector<std::array<float, 3>> base_rgb(ma.triangles.size(), {0.25f, 0.65f, 0.98f});
+            for (std::size_t i = 0;
+                 i < ma.triangles.size() && i < studio::g_csg_canvas.face_kind.size(); ++i) {
+                if (studio::g_csg_canvas.face_kind[i] == 1)
+                    base_rgb[i] = {0.96f, 0.45f, 0.28f};
+                else if (studio::g_csg_canvas.face_kind[i] == 2)
+                    base_rgb[i] = {0.22f, 0.86f, 0.58f};
+            }
+            emit_flat_surface(ma, base_rgb, true);
+            if (op_id == 0) {
+                std::vector<std::array<float, 3>> t_rgb(tool.triangles.size(),
+                                                        {0.22f, 0.88f, 0.58f});
+                emit_flat_surface(tool, t_rgb, true);
+            }
+        }
+        studio::emit_ghost_mesh(tool);
+        const double ms = std::chrono::duration<double, std::milli>(Clock::now() - t0).count();
+        const ddg::SurfaceTopology stopo = ddg::build_topology(ma);
+        std::size_t out_v = 0;
+        std::size_t out_t = 0;
+        long long out_chi = 0;
+        if (op_id == 2) {
+            out_v = ma.vertices.size();
+            out_t = ma.triangles.size();
+            out_chi = static_cast<long long>(stopo.euler_characteristic);
+        } else if (op_id == 0) {
+            const ddg::SurfaceTopology ttopo = ddg::build_topology(tool);
+            out_v = ma.vertices.size() + tool.vertices.size();
+            out_t = ma.triangles.size() + tool.triangles.size();
+            out_chi =
+                static_cast<long long>(stopo.euler_characteristic + ttopo.euler_characteristic);
+        }
+        char jb[512];
+        std::snprintf(
+            jb, sizeof(jb),
+            "{\"mode\":\"csg\",\"interactive\":1,\"tool_active\":1,\"live_bool\":1,"
+            "\"compute_ms\":%.2f,\"vertices\":%zu,\"triangles\":%zu,\"exact\":1,\"manifold\":1,"
+            "\"euler_chi\":%lld,\"boundary_edges\":0,\"engine\":\"Live Bool (AABB Fast)\","
+            "\"coord_bits\":26,\"ops\":%d,\"undo_depth\":%zu}",
+            ms, out_v, out_t, out_chi, studio::g_csg_canvas.ops_count,
+            studio::g_csg_canvas.history.size());
+        g_buf.stats_json = jb;
+        return;
+    }
+
     const geom::GridTransform xf =
         geom::GridTransform::from_point_sets({&ma.vertices, &tool.vertices}, 0.85);
     const mesh::TriMesh q_a = geom::quantize_mesh(ma.vertices, ma.triangles, xf).mesh;

@@ -5,7 +5,8 @@ ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
 OUT_DIR="${1:-${ROOT_DIR}/docs/demo}"
 mkdir -p "${OUT_DIR}"
 
-em++ -std=c++20 -O3 -Wall -Wextra -Werror \
+em++ -std=c++20 -Os -flto -fno-rtti -fno-exceptions -Wall -Wextra -Werror \
+  -sMALLOC=emmalloc \
   -DKRISITE_COORD_BITS=26 \
   -DKRISITE_FORCE_PORTABLE=1 \
   -I"${ROOT_DIR}/include" \
