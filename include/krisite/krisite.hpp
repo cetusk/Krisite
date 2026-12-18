@@ -1,4 +1,4 @@
-// Krisite — 公開アンブレラヘッダ（Phase 8 / v0.4.0）
+// Krisite — 公開アンブレラヘッダ（Phase 0-12 / v0.5.0）
 //
 // Krisite — exact, plane-based geometry for point clouds and meshes
 //

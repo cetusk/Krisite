@@ -337,7 +337,10 @@
       </div>
 
       <div class="hud-bottom">
-        <div id="hud-hint" class="hint-box">Drag: Orbit · Wheel: Zoom · Shift+Drag: Pan</div>
+        <div style="display:flex; gap:8px; align-items:center; flex-wrap:wrap;">
+          <div id="hud-hint" class="hint-box">Click/Drag 3D shape to edit · Drag background or Right-Drag to Orbit</div>
+          <div id="hud-probe" class="pill info mono hidden" style="padding:4px 9px;"></div>
+        </div>
         <div class="cam-btns">
           <button class="btn" id="btn-spin">Auto-Spin: Off</button>
           <button class="btn" id="btn-reset-cam">Reset View</button>
@@ -361,46 +364,87 @@
         <!-- MODE 1: CSG -->
         <div id="ctrl-csg" class="mode-pane" style="display:flex; flex-direction:column; gap:10px;">
           <div class="section">
-            <div class="sec-title"><span>Solid Pair Preset</span><span class="mono">b=26 Exact</span></div>
-            <div class="btn-row" id="csg-presets">
-              <button class="btn active" data-v="0">Box &amp; Sphere</button>
-              <button class="btn" data-v="1">Coplanar Cubes</button>
-              <button class="btn" data-v="2">Torus &amp; Sphere</button>
-              <button class="btn" data-v="3">Crossed Cylinders</button>
-            </div>
-            <div class="sec-title" style="margin-top:4px;"><span>Boolean Operation</span></div>
-            <div class="btn-row four" id="csg-ops">
-              <button class="btn" data-v="0">A ∪ B</button>
-              <button class="btn" data-v="1">A ∩ B</button>
-              <button class="btn active" data-v="2">A \ B</button>
-              <button class="btn" data-v="3">B \ A</button>
+            <div class="sec-title"><span>Direct 3D Boolean Mode</span><span class="mono ok">Touch 3D!</span></div>
+            <div class="btn-row" id="csg-imode">
+              <button class="btn active" data-v="1">Click Carve / Stamp</button>
+              <button class="btn" data-v="0">Drag Solid B Pair</button>
             </div>
           </div>
 
-          <div class="section">
-            <div class="sec-title"><span>Real-Time Transform (Solid B)</span></div>
-            <div class="slider-row">
-              <div class="slider-head"><span>Offset X</span><span class="mono" id="val-tx">0.45</span></div>
-              <input type="range" id="sl-tx" min="-1.2" max="1.2" step="0.05" value="0.45" />
+          <div id="csg-touch-box" class="section">
+            <div class="sec-title"><span>Click Directly on Solid</span><span class="mono">EX=1 / MF=1</span></div>
+            <div class="btn-row" id="csg-bop">
+              <button class="btn active" data-v="2">Carve (A \ Brush)</button>
+              <button class="btn" data-v="0">Stamp (A ∪ Brush)</button>
             </div>
-            <div class="slider-row">
-              <div class="slider-head"><span>Offset Y</span><span class="mono" id="val-ty">0.35</span></div>
-              <input type="range" id="sl-ty" min="-1.2" max="1.2" step="0.05" value="0.35" />
+            <div class="btn-row" id="csg-bshape" style="margin-top:4px;">
+              <button class="btn active" data-v="0">Sphere Brush</button>
+              <button class="btn" data-v="1">Cube Brush</button>
+              <button class="btn" data-v="2">Cylinder</button>
             </div>
-            <div class="slider-row">
-              <div class="slider-head"><span>Offset Z</span><span class="mono" id="val-tz">0.30</span></div>
-              <input type="range" id="sl-tz" min="-1.2" max="1.2" step="0.05" value="0.30" />
+            <div class="slider-row" style="margin-top:4px;">
+              <div class="slider-head"><span>Brush Radius</span><span class="mono" id="val-cbr">0.36</span></div>
+              <input type="range" id="sl-cbr" min="0.16" max="0.72" step="0.02" value="0.36" />
             </div>
-            <div class="slider-row">
-              <div class="slider-head"><span>Rotation (deg)</span><span class="mono" id="val-rot">18°</span></div>
-              <input type="range" id="sl-rot" min="0" max="180" step="3" value="18" />
+            <div class="sec-title" style="margin-top:4px;"><span>Base Solid</span></div>
+            <div class="btn-row four" id="csg-cbase">
+              <button class="btn active" data-v="0">Cube</button>
+              <button class="btn" data-v="1">Sphere</button>
+              <button class="btn" data-v="2">Torus</button>
+              <button class="btn" data-v="3">Cyl</button>
             </div>
-            <div class="slider-row">
-              <div class="slider-head"><span>Scale B</span><span class="mono" id="val-sc">1.00</span></div>
-              <input type="range" id="sl-sc" min="0.5" max="1.4" step="0.05" value="1.00" />
+            <div class="btn-row" style="margin-top:4px;">
+              <button class="btn" id="btn-csg-undo">↶ Undo</button>
+              <button class="btn" id="btn-csg-reset">↺ Reset Solid</button>
             </div>
-            <button class="btn primary" id="btn-csg-to-ddg" style="margin-top:4px;">Inspect This Exact CSG Result in DDG / Heat →</button>
+            <div style="font-size:11px; color:var(--info); background:rgba(56,189,248,0.1); border:1px solid rgba(56,189,248,0.28); border-radius:6px; padding:6px 8px; margin-top:4px;">
+              <strong>Direct Touch:</strong> Click anywhere on the 3D shape to carve or weld with exact b=26 Booleans! Drag empty space to orbit.
+            </div>
           </div>
+
+          <div id="csg-pair-box" class="hidden" style="display:flex; flex-direction:column; gap:10px;">
+            <div class="section">
+              <div class="sec-title"><span>Solid Pair Preset</span><span class="mono">Drag Mesh = Move B</span></div>
+              <div class="btn-row" id="csg-presets">
+                <button class="btn active" data-v="0">Box &amp; Sphere</button>
+                <button class="btn" data-v="1">Coplanar Cubes</button>
+                <button class="btn" data-v="2">Torus &amp; Sphere</button>
+                <button class="btn" data-v="3">Crossed Cylinders</button>
+              </div>
+              <div class="sec-title" style="margin-top:4px;"><span>Boolean Operation</span></div>
+              <div class="btn-row four" id="csg-ops">
+                <button class="btn" data-v="0">A ∪ B</button>
+                <button class="btn" data-v="1">A ∩ B</button>
+                <button class="btn active" data-v="2">A \ B</button>
+                <button class="btn" data-v="3">B \ A</button>
+              </div>
+            </div>
+
+            <div class="section">
+              <div class="sec-title"><span>Real-Time Transform (Solid B)</span></div>
+              <div class="slider-row">
+                <div class="slider-head"><span>Offset X</span><span class="mono" id="val-tx">0.45</span></div>
+                <input type="range" id="sl-tx" min="-1.2" max="1.2" step="0.05" value="0.45" />
+              </div>
+              <div class="slider-row">
+                <div class="slider-head"><span>Offset Y</span><span class="mono" id="val-ty">0.35</span></div>
+                <input type="range" id="sl-ty" min="-1.2" max="1.2" step="0.05" value="0.35" />
+              </div>
+              <div class="slider-row">
+                <div class="slider-head"><span>Offset Z</span><span class="mono" id="val-tz">0.30</span></div>
+                <input type="range" id="sl-tz" min="-1.2" max="1.2" step="0.05" value="0.30" />
+              </div>
+              <div class="slider-row">
+                <div class="slider-head"><span>Rotation (deg)</span><span class="mono" id="val-rot">18°</span></div>
+                <input type="range" id="sl-rot" min="0" max="180" step="3" value="18" />
+              </div>
+              <div class="slider-row">
+                <div class="slider-head"><span>Scale B</span><span class="mono" id="val-sc">1.00</span></div>
+                <input type="range" id="sl-sc" min="0.5" max="1.4" step="0.05" value="1.00" />
+              </div>
+            </div>
+          </div>
+          <button class="btn primary" id="btn-csg-to-ddg">Inspect Exact CSG Result in DDG / Heat →</button>
         </div>
 
         <!-- MODE 2: HULL -->
@@ -581,33 +625,81 @@
             </div>
           </div>
           <div class="section" id="def-p0">
-            <div class="sec-title"><span>ARAP Handle Transform</span></div>
-            <div class="btn-row" id="def-mesh">
+            <div class="sec-title"><span>ARAP Direct 3D Grab</span><span class="mono ok">Drag Mesh!</span></div>
+            <div class="btn-row" id="def-amode">
+              <button class="btn active" data-v="1">Direct 3D Grab</button>
+              <button class="btn" data-v="0">Twist / Bend Sliders</button>
+            </div>
+            <div class="btn-row" id="def-mesh" style="margin-top:4px;">
               <button class="btn active" data-v="0">Elastic Bar</button>
               <button class="btn" data-v="1">Torus Ring</button>
+              <button class="btn" data-v="2">Bumpy Sphere</button>
             </div>
-            <div class="slider-row" style="margin-top:4px;">
-              <div class="slider-head"><span>Handle Twist</span><span class="mono" id="val-dtwist">75°</span></div>
-              <input type="range" id="sl-dtwist" min="-150" max="150" step="5" value="75" />
+            <div id="arap-touch-ctrl" style="display:flex; flex-direction:column; gap:6px; margin-top:4px;">
+              <div class="slider-row">
+                <div class="slider-head"><span>Grab Handle Radius</span><span class="mono" id="val-agrab">0.28</span></div>
+                <input type="range" id="sl-agrab" min="0.0" max="0.60" step="0.02" value="0.28" />
+              </div>
+              <button class="btn" id="btn-arap-reset">↺ Reset Pose &amp; Handles</button>
+              <div style="font-size:11px; color:var(--info); background:rgba(56,189,248,0.1); border:1px solid rgba(56,189,248,0.28); border-radius:6px; padding:6px 8px;">
+                <strong>Grab &amp; Pull:</strong> Left-drag any point on the mesh to deform via prefactored LDL^T ARAP! Shift+Click pins/unpins anchors.
+              </div>
             </div>
-            <div class="slider-row">
-              <div class="slider-head"><span>Handle Bend Y</span><span class="mono" id="val-dbend">0.45</span></div>
-              <input type="range" id="sl-dbend" min="-0.75" max="0.75" step="0.05" value="0.45" />
+            <div id="arap-slider-ctrl" class="hidden" style="display:flex; flex-direction:column; gap:6px; margin-top:4px;">
+              <div class="slider-row">
+                <div class="slider-head"><span>Handle Twist</span><span class="mono" id="val-dtwist">75°</span></div>
+                <input type="range" id="sl-dtwist" min="-150" max="150" step="5" value="75" />
+              </div>
+              <div class="slider-row">
+                <div class="slider-head"><span>Handle Bend Y</span><span class="mono" id="val-dbend">0.45</span></div>
+                <input type="range" id="sl-dbend" min="-0.75" max="0.75" step="0.05" value="0.45" />
+              </div>
             </div>
           </div>
           <div class="section hidden" id="def-p1">
-            <div class="sec-title"><span>Dynamic Topology + Layer 1 NSI Repair</span></div>
-            <div class="slider-row">
-              <div class="slider-head"><span>Push Depth (Collision!)</span><span class="mono" id="val-sstr">2.10</span></div>
-              <input type="range" id="sl-sstr" min="0.40" max="2.35" step="0.05" value="2.10" />
+            <div class="sec-title"><span>3D Clay Sculpt + Layer 1 NSI Repair</span><span class="mono ok">Paint 3D!</span></div>
+            <div class="btn-row" id="def-smode">
+              <button class="btn active" data-v="1">Direct Clay Brush</button>
+              <button class="btn" data-v="0">Deep-Push NSI Test</button>
             </div>
-            <div class="slider-row">
-              <div class="slider-head"><span>Brush Radius</span><span class="mono" id="val-srad">0.85</span></div>
-              <input type="range" id="sl-srad" min="0.50" max="1.20" step="0.05" value="0.85" />
+            <div id="sculpt-touch-ctrl" style="display:flex; flex-direction:column; gap:6px; margin-top:4px;">
+              <div class="btn-row four" id="def-sbrush">
+                <button class="btn active" data-v="0">Inflate</button>
+                <button class="btn" data-v="1">Carve</button>
+                <button class="btn" data-v="2">Grab</button>
+                <button class="btn" data-v="3">Smooth</button>
+              </div>
+              <div class="btn-row" id="def-smesh">
+                <button class="btn active" data-v="0">Clay Sphere</button>
+                <button class="btn" data-v="1">Cube</button>
+                <button class="btn" data-v="2">Torus</button>
+              </div>
+              <div class="slider-row">
+                <div class="slider-head"><span>Brush Radius</span><span class="mono" id="val-srad2">0.42</span></div>
+                <input type="range" id="sl-srad2" min="0.16" max="0.90" step="0.02" value="0.42" />
+              </div>
+              <div class="slider-row">
+                <div class="slider-head"><span>Brush Strength</span><span class="mono" id="val-sstr2">0.20</span></div>
+                <input type="range" id="sl-sstr2" min="0.04" max="0.55" step="0.02" value="0.20" />
+              </div>
+              <div class="btn-row">
+                <button class="btn" id="btn-sculpt-undo">↶ Undo</button>
+                <button class="btn" id="btn-sculpt-reset">↺ Reset Clay</button>
+              </div>
+            </div>
+            <div id="sculpt-preset-ctrl" class="hidden" style="display:flex; flex-direction:column; gap:6px; margin-top:4px;">
+              <div class="slider-row">
+                <div class="slider-head"><span>Push Depth (Collision!)</span><span class="mono" id="val-sstr">2.10</span></div>
+                <input type="range" id="sl-sstr" min="0.40" max="2.35" step="0.05" value="2.10" />
+              </div>
+              <div class="slider-row">
+                <div class="slider-head"><span>Brush Radius</span><span class="mono" id="val-srad">0.85</span></div>
+                <input type="range" id="sl-srad" min="0.50" max="1.20" step="0.05" value="0.85" />
+              </div>
             </div>
             <div class="btn-row" id="def-srep" style="margin-top:4px;">
-              <button class="btn active" data-v="1">Auto-Repair: ON</button>
-              <button class="btn" data-v="0">Auto-Repair: OFF</button>
+              <button class="btn active" data-v="1">NSI Auto-Repair: ON</button>
+              <button class="btn" data-v="0">NSI Auto-Repair: OFF</button>
             </div>
           </div>
           <div class="section hidden" id="def-p2">
@@ -919,7 +1011,13 @@
     const ptVao = gl.createVertexArray(), vboPt = gl.createBuffer();
     gl.bindVertexArray(ptVao);
     gl.bindBuffer(gl.ARRAY_BUFFER, vboPt); gl.enableVertexAttribArray(0); gl.vertexAttribPointer(0, 3, gl.FLOAT, false, 0, 0);
+
+    const cursorVao = gl.createVertexArray(), vboCursor = gl.createBuffer();
+    gl.bindVertexArray(cursorVao);
+    gl.bindBuffer(gl.ARRAY_BUFFER, vboCursor); gl.enableVertexAttribArray(0); gl.vertexAttribPointer(0, 3, gl.FLOAT, false, 0, 0);
     gl.bindVertexArray(null);
+    let cursorVertCount = 0;
+    let cursorRGBA = [1.0, 0.82, 0.25, 0.95];
 
     // =========================================================================
     // App State & Camera
@@ -931,13 +1029,13 @@
     let currentMode = 'csg';
 
     const state = {
-      csg: { preset: 0, op: 2, tx: 0.45, ty: 0.35, tz: 0.30, rot: 18, sc: 1.0 },
+      csg: { interactive: 1, base: 0, brushOp: 2, brushShape: 0, brushR: 0.36, initialized: false, preset: 0, op: 2, tx: 0.45, ty: 0.35, tz: 0.30, rot: 18, sc: 1.0 },
       hull: { preset: 0, n: 400, seed: 42 },
       del: { preset: 0, param: 5, seed: 42, slice: 0.65, shrink: 0.88 },
       ddg: { preset: 0, field: 0, sources: [0], isoFreq: 18 },
       rec: { sub: 0, res: 18, noise: 0.015, shape: 0, holeView: 0, holeFair: 1, qTarget: 280, qNsi: 1, alpha: 0.60, aShape: 0 },
       tda: { preset: 0, alpha: 0.34 },
-      def: { sub: 0, mesh: 0, twist: 75, bend: 0.45, sStr: 2.10, sRad: 0.85, sRep: 1, fPlastic: 1, fLoad: 1.35 },
+      def: { sub: 0, arapTouch: 1, arapInit: false, grabR: 0.28, mesh: 0, twist: 75, bend: 0.45, sculptTouch: 1, sculptInit: false, sBrush: 0, sMesh: 0, sRad2: 0.42, sStr2: 0.20, sStr: 2.10, sRad: 0.85, sRep: 1, fPlastic: 1, fLoad: 1.35 },
       cad: { sub: 0, bevel: 0.24, wall: 0.24, zCut: 0.20, aShape: 0, explode: 0.26, sdfShape: 0, sdfZ: 0.05 }
     };
 
@@ -1269,7 +1367,12 @@
       if (!M) return;
       if (currentMode === 'csg') {
         const c = state.csg;
-        M._kri_demo_run_csg(c.preset, c.op, c.tx, c.ty, c.tz, c.rot, c.sc);
+        if (c.interactive) {
+          if (!c.initialized) { M._kri_demo_csg_canvas_reset(c.base); c.initialized = true; }
+          else { M._kri_demo_csg_canvas_reset(c.base); }
+        } else {
+          M._kri_demo_run_csg(c.preset, c.op, c.tx, c.ty, c.tz, c.rot, c.sc);
+        }
       } else if (currentMode === 'hull') {
         const h = state.hull;
         M._kri_demo_run_hull(h.preset, h.n, h.seed);
@@ -1298,9 +1401,15 @@
         M._kri_demo_run_tda(t.preset, t.alpha, 1);
       } else if (currentMode === 'deform') {
         const d = state.def;
-        if (d.sub === 0) M._kri_demo_run_deform(0, d.twist, d.bend, d.mesh);
-        else if (d.sub === 1) M._kri_demo_run_deform(1, d.sStr, d.sRad, d.sRep);
-        else M._kri_demo_run_deform(2, d.fLoad, 0.0, d.fPlastic);
+        if (d.sub === 0) {
+          if (d.arapTouch) { M._kri_demo_arap_interactive_init(d.mesh); d.arapInit = true; }
+          else M._kri_demo_run_deform(0, d.twist, d.bend, d.mesh);
+        } else if (d.sub === 1) {
+          if (d.sculptTouch) { M._kri_demo_sculpt_interactive_init(d.sMesh); d.sculptInit = true; }
+          else M._kri_demo_run_deform(1, d.sStr, d.sRad, d.sRep);
+        } else {
+          M._kri_demo_run_deform(2, d.fLoad, 0.0, d.fPlastic);
+        }
       } else if (currentMode === 'cad') {
         const c = state.cad;
         if (c.sub === 0) M._kri_demo_run_cad(0, c.bevel, 0.0, 0);
@@ -1312,22 +1421,37 @@
     }
 
     // =========================================================================
-    // Ray-Triangle Picking for Interactive Click-to-Compute Heat Geodesics
+    // Exact 3D Ray-Triangle Picking + View-Plane Drag + Live 3D Brush Cursor
     // =========================================================================
-    function pickVertex(clientX, clientY) {
-      if (!cpuVerts || !cpuIndices || !cam.lastVP) return -1;
+    function screenRay(clientX, clientY) {
+      if (!cam.lastVP) return null;
       const rect = canvas.getBoundingClientRect();
       const ndcX = ((clientX - rect.left) / rect.width) * 2.0 - 1.0;
       const ndcY = 1.0 - ((clientY - rect.top) / rect.height) * 2.0;
       const invVP = m4.invert(cam.lastVP);
-      if (!invVP) return -1;
+      if (!invVP) return null;
       const pNear = m4.unproject(ndcX, ndcY, -1.0, invVP);
       const pFar = m4.unproject(ndcX, ndcY, 1.0, invVP);
       let dx = pFar[0] - pNear[0], dy = pFar[1] - pNear[1], dz = pFar[2] - pNear[2];
       const dl = Math.hypot(dx, dy, dz) || 1;
-      dx /= dl; dy /= dl; dz /= dl;
+      return { o: pNear, d: [dx / dl, dy / dl, dz / dl] };
+    }
 
-      let bestT = 1e30, bestV = -1;
+    function intersectRayPlane(ray, pt, nrm) {
+      const denom = ray.d[0]*nrm[0] + ray.d[1]*nrm[1] + ray.d[2]*nrm[2];
+      if (Math.abs(denom) < 1e-6) return pt;
+      const t = ((pt[0]-ray.o[0])*nrm[0] + (pt[1]-ray.o[1])*nrm[1] + (pt[2]-ray.o[2])*nrm[2]) / denom;
+      return [ray.o[0] + ray.d[0]*t, ray.o[1] + ray.d[1]*t, ray.o[2] + ray.d[2]*t];
+    }
+
+    function pickSurface(clientX, clientY) {
+      if (!cpuVerts || !cpuIndices) return null;
+      const ray = screenRay(clientX, clientY);
+      if (!ray) return null;
+      const [ox, oy, oz] = ray.o;
+      const [dx, dy, dz] = ray.d;
+
+      let bestT = 1e30, bestV = -1, bestPt = null, bestN = [0, 0, 1];
       for (let i = 0; i < cpuIndices.length; i += 3) {
         const i0 = cpuIndices[i], i1 = cpuIndices[i+1], i2 = cpuIndices[i+2];
         const ax = cpuVerts[i0*3], ay = cpuVerts[i0*3+1], az = cpuVerts[i0*3+2];
@@ -1337,7 +1461,7 @@
         const det = e1x*px + e1y*py + e1z*pz;
         if (Math.abs(det) < 1e-8) continue;
         const invD = 1.0 / det;
-        const tx = pNear[0] - ax, ty = pNear[1] - ay, tz = pNear[2] - az;
+        const tx = ox - ax, ty = oy - ay, tz = oz - az;
         const u = (tx*px + ty*py + tz*pz) * invD;
         if (u < 0 || u > 1) continue;
         const qx = ty*e1z - tz*e1y, qy = tz*e1x - tx*e1z, qz = tx*e1y - ty*e1x;
@@ -1348,28 +1472,216 @@
           bestT = t;
           const w = 1.0 - u - v;
           bestV = (w >= u && w >= v) ? i0 : (u >= v ? i1 : i2);
+          bestPt = [ox + dx*t, oy + dy*t, oz + dz*t];
+          let nx = e1y*e2z - e1z*e2y, ny = e1z*e2x - e1x*e2z, nz = e1x*e2y - e1y*e2x;
+          const nl = Math.hypot(nx, ny, nz) || 1;
+          bestN = [nx / nl, ny / nl, nz / nl];
         }
       }
-      return bestV;
+      return bestPt ? { point: bestPt, normal: bestN, vertex: bestV, t: bestT } : null;
+    }
+
+    function setCursorRing(center, normal, radius, rgba) {
+      const n = normal;
+      let ax = Math.abs(n[0]) < 0.8 ? 1 : 0, ay = Math.abs(n[0]) < 0.8 ? 0 : 1, az = 0;
+      let ux = n[1]*az - n[2]*ay, uy = n[2]*ax - n[0]*az, uz = n[0]*ay - n[1]*ax;
+      const ul = Math.hypot(ux, uy, uz) || 1;
+      ux /= ul; uy /= ul; uz /= ul;
+      const vx = n[1]*uz - n[2]*uy, vy = n[2]*ux - n[0]*uz, vz = n[0]*uy - n[1]*ux;
+      const segs = 32;
+      const arr = new Float32Array(segs * 6);
+      const lift = 0.015;
+      for (let i = 0; i < segs; ++i) {
+        const a0 = (2 * Math.PI * i) / segs, a1 = (2 * Math.PI * (i + 1)) / segs;
+        const c0 = Math.cos(a0) * radius, s0 = Math.sin(a0) * radius;
+        const c1 = Math.cos(a1) * radius, s1 = Math.sin(a1) * radius;
+        arr[i*6+0] = center[0] + n[0]*lift + ux*c0 + vx*s0;
+        arr[i*6+1] = center[1] + n[1]*lift + uy*c0 + vy*s0;
+        arr[i*6+2] = center[2] + n[2]*lift + uz*c0 + vz*s0;
+        arr[i*6+3] = center[0] + n[0]*lift + ux*c1 + vx*s1;
+        arr[i*6+4] = center[1] + n[1]*lift + uy*c1 + vy*s1;
+        arr[i*6+5] = center[2] + n[2]*lift + uz*c1 + vz*s1;
+      }
+      gl.bindBuffer(gl.ARRAY_BUFFER, vboCursor);
+      gl.bufferData(gl.ARRAY_BUFFER, arr, gl.DYNAMIC_DRAW);
+      cursorVertCount = segs * 2;
+      cursorRGBA = rgba;
+    }
+
+    function setCursorSegment(p0, p1, rgba) {
+      const arr = new Float32Array([p0[0], p0[1], p0[2], p1[0], p1[1], p1[2]]);
+      gl.bindBuffer(gl.ARRAY_BUFFER, vboCursor);
+      gl.bufferData(gl.ARRAY_BUFFER, arr, gl.DYNAMIC_DRAW);
+      cursorVertCount = 2;
+      cursorRGBA = rgba;
+    }
+
+    function clearCursor() {
+      cursorVertCount = 0;
+      const pr = document.getElementById('hud-probe');
+      if (pr) pr.classList.add('hidden');
     }
 
     // =========================================================================
-    // Camera Pointer Interaction
+    // Smart Direct-Touch + Orbit Camera Pointer Interaction
     // =========================================================================
     let dragging = false, moved = false, lastX = 0, lastY = 0, panMode = false;
+    let activeTool = null;  // 'orbit' | 'csg_drag' | 'arap_grab' | 'sculpt'
+    let dragPlanePt = [0, 0, 0], dragPlaneN = [0, 0, 1];
+    let arapGrabV = -1, csgStartT = [0, 0, 0], csgStartPt = [0, 0, 0];
+    let sculptLastPt = null, sculptStrokeFirst = true, lastToolTime = 0;
+
+    function viewDir() {
+      const eye = getEye();
+      let x = cam.target[0] - eye[0], y = cam.target[1] - eye[1], z = cam.target[2] - eye[2];
+      const l = Math.hypot(x, y, z) || 1;
+      return [x / l, y / l, z / l];
+    }
+
     canvas.addEventListener('pointerdown', e => {
       dragging = true;
       moved = false;
-      panMode = e.button === 2 || e.shiftKey;
+      activeTool = 'orbit';
+      panMode = e.button === 2 || (e.shiftKey && !(currentMode === 'deform' && state.def.sub === 0 && state.def.arapTouch) && currentMode !== 'ddg');
       lastX = e.clientX;
       lastY = e.clientY;
       canvas.setPointerCapture(e.pointerId);
+
+      // Left-click directly on the 3D surface activates Direct-Touch tools!
+      if (e.button === 0 && M) {
+        const hit = pickSurface(e.clientX, e.clientY);
+        if (hit) {
+          if (currentMode === 'csg' && !state.csg.interactive && !e.shiftKey) {
+            activeTool = 'csg_drag';
+            dragPlanePt = hit.point;
+            dragPlaneN = viewDir();
+            csgStartPt = hit.point;
+            csgStartT = [state.csg.tx, state.csg.ty, state.csg.tz];
+          } else if (currentMode === 'deform' && state.def.sub === 0 && state.def.arapTouch) {
+            if (e.shiftKey) {
+              M._kri_demo_arap_interactive_toggle_pin(hit.vertex);
+              uploadBuffers();
+              dragging = false;
+              return;
+            }
+            activeTool = 'arap_grab';
+            arapGrabV = hit.vertex;
+            dragPlanePt = hit.point;
+            dragPlaneN = viewDir();
+          } else if (currentMode === 'deform' && state.def.sub === 1 && state.def.sculptTouch && !e.shiftKey) {
+            activeTool = 'sculpt';
+            dragPlanePt = hit.point;
+            dragPlaneN = viewDir();
+            sculptLastPt = hit.point;
+            sculptStrokeFirst = true;
+            if (state.def.sBrush !== 2) {
+              M._kri_demo_sculpt_interactive_stroke(
+                state.def.sBrush, hit.point[0], hit.point[1], hit.point[2],
+                0, 0, 0, state.def.sRad2, state.def.sStr2, state.def.sRep, 1
+              );
+              sculptStrokeFirst = false;
+              uploadBuffers();
+            }
+          }
+        }
+      }
     });
+
     canvas.addEventListener('pointermove', e => {
-      if (!dragging) return;
+      const now = performance.now();
+      if (!dragging) {
+        // Live Hover 3D Brush Cursor & Exact SDF Probe!
+        if (!M) return;
+        const hit = pickSurface(e.clientX, e.clientY);
+        if (!hit) { clearCursor(); return; }
+        if (currentMode === 'csg' && state.csg.interactive) {
+          const col = state.csg.brushOp === 0 ? [0.22, 0.90, 0.58, 0.95] : [0.98, 0.45, 0.30, 0.95];
+          setCursorRing(hit.point, hit.normal, state.csg.brushR, col);
+        } else if (currentMode === 'deform' && state.def.sub === 0 && state.def.arapTouch) {
+          setCursorRing(hit.point, hit.normal, Math.max(0.14, state.def.grabR), [0.35, 0.85, 1.0, 0.95]);
+        } else if (currentMode === 'deform' && state.def.sub === 1 && state.def.sculptTouch) {
+          const col = state.def.sBrush === 1 ? [0.98, 0.45, 0.30, 0.95] : [0.25, 0.92, 0.65, 0.95];
+          setCursorRing(hit.point, hit.normal, state.def.sRad2, col);
+        } else if (currentMode === 'cad' && state.cad.sub === 3) {
+          const probe = JSON.parse(M.UTF8ToString(M._kri_demo_sdf_probe(hit.point[0], hit.point[1], hit.point[2])));
+          if (probe && probe.sd !== undefined) {
+            setCursorSegment(hit.point, [probe.cx, probe.cy, probe.cz], probe.inside ? [0.35, 0.82, 1.0, 0.98] : [1.0, 0.82, 0.25, 0.98]);
+            const pr = document.getElementById('hud-probe');
+            pr.classList.remove('hidden');
+            pr.textContent = `SDF Probe: d = ${probe.sd >= 0 ? '+' : ''}${Number(probe.sd).toFixed(3)} (${probe.inside ? 'INSIDE' : 'OUTSIDE'})`;
+          }
+        } else {
+          clearCursor();
+        }
+        return;
+      }
+
       const dx = e.clientX - lastX, dy = e.clientY - lastY;
       if (Math.hypot(dx, dy) > 3) moved = true;
       lastX = e.clientX; lastY = e.clientY;
+
+      if (activeTool === 'csg_drag') {
+        if (now - lastToolTime < 22) return;
+        lastToolTime = now;
+        const ray = screenRay(e.clientX, e.clientY);
+        if (!ray) return;
+        const p = intersectRayPlane(ray, dragPlanePt, dragPlaneN);
+        state.csg.tx = Math.max(-1.2, Math.min(1.2, csgStartT[0] + (p[0] - csgStartPt[0])));
+        state.csg.ty = Math.max(-1.2, Math.min(1.2, csgStartT[1] + (p[1] - csgStartPt[1])));
+        state.csg.tz = Math.max(-1.2, Math.min(1.2, csgStartT[2] + (p[2] - csgStartPt[2])));
+        document.getElementById('sl-tx').value = state.csg.tx; document.getElementById('val-tx').textContent = state.csg.tx.toFixed(2);
+        document.getElementById('sl-ty').value = state.csg.ty; document.getElementById('val-ty').textContent = state.csg.ty.toFixed(2);
+        document.getElementById('sl-tz').value = state.csg.tz; document.getElementById('val-tz').textContent = state.csg.tz.toFixed(2);
+        runCurrentMode();
+        return;
+      }
+
+      if (activeTool === 'arap_grab') {
+        if (now - lastToolTime < 16) return;
+        lastToolTime = now;
+        const ray = screenRay(e.clientX, e.clientY);
+        if (!ray) return;
+        const p = intersectRayPlane(ray, dragPlanePt, dragPlaneN);
+        M._kri_demo_arap_interactive_drag(arapGrabV, p[0], p[1], p[2], state.def.grabR, 0);
+        setCursorRing(p, dragPlaneN, Math.max(0.14, state.def.grabR), [1.0, 0.82, 0.25, 0.98]);
+        uploadBuffers();
+        return;
+      }
+
+      if (activeTool === 'sculpt') {
+        if (now - lastToolTime < 28) return;
+        lastToolTime = now;
+        if (state.def.sBrush === 2) {
+          // Grab brush drags clay along camera view plane
+          const ray = screenRay(e.clientX, e.clientY);
+          if (!ray || !sculptLastPt) return;
+          const p = intersectRayPlane(ray, dragPlanePt, dragPlaneN);
+          const dvec = [p[0] - sculptLastPt[0], p[1] - sculptLastPt[1], p[2] - sculptLastPt[2]];
+          if (Math.hypot(dvec[0], dvec[1], dvec[2]) > 0.025) {
+            M._kri_demo_sculpt_interactive_stroke(
+              2, sculptLastPt[0], sculptLastPt[1], sculptLastPt[2],
+              dvec[0], dvec[1], dvec[2], state.def.sRad2, state.def.sStr2, state.def.sRep, sculptStrokeFirst ? 1 : 0
+            );
+            sculptStrokeFirst = false;
+            sculptLastPt = p;
+            setCursorRing(p, dragPlaneN, state.def.sRad2, [1.0, 0.82, 0.25, 0.95]);
+            uploadBuffers();
+          }
+        } else {
+          const hit = pickSurface(e.clientX, e.clientY);
+          if (hit) {
+            M._kri_demo_sculpt_interactive_stroke(
+              state.def.sBrush, hit.point[0], hit.point[1], hit.point[2],
+              0, 0, 0, state.def.sRad2, state.def.sStr2 * 0.55, state.def.sRep, sculptStrokeFirst ? 1 : 0
+            );
+            sculptStrokeFirst = false;
+            setCursorRing(hit.point, hit.normal, state.def.sRad2, [0.25, 0.92, 0.65, 0.95]);
+            uploadBuffers();
+          }
+        }
+        return;
+      }
+
       if (panMode) {
         const s = cam.dist * 0.0018;
         const cy = Math.cos(cam.yaw), sy = Math.sin(cam.yaw);
@@ -1381,19 +1693,34 @@
         cam.pitch = Math.max(-1.48, Math.min(1.48, cam.pitch + dy * 0.008));
       }
     });
+
     canvas.addEventListener('pointerup', e => {
-      if (dragging && !moved && currentMode === 'ddg' && (state.ddg.field === 0 || state.ddg.field === 3)) {
-        const vid = pickVertex(e.clientX, e.clientY);
-        if (vid >= 0) {
-          if (e.shiftKey && state.ddg.field === 0) {
-            if (!state.ddg.sources.includes(vid)) state.ddg.sources.push(vid);
-          } else {
-            state.ddg.sources = [vid];
+      if (dragging && activeTool === 'arap_grab' && arapGrabV >= 0 && M) {
+        const ray = screenRay(e.clientX, e.clientY);
+        if (ray) {
+          const p = intersectRayPlane(ray, dragPlanePt, dragPlaneN);
+          M._kri_demo_arap_interactive_drag(arapGrabV, p[0], p[1], p[2], state.def.grabR, 1);
+          uploadBuffers();
+        }
+      } else if (dragging && !moved && M) {
+        const hit = pickSurface(e.clientX, e.clientY);
+        if (hit) {
+          if (currentMode === 'csg' && state.csg.interactive) {
+            M._kri_demo_csg_canvas_brush(state.csg.brushOp, state.csg.brushShape, hit.point[0], hit.point[1], hit.point[2], state.csg.brushR);
+            uploadBuffers();
+          } else if (currentMode === 'ddg' && (state.ddg.field === 0 || state.ddg.field === 3)) {
+            if (e.shiftKey && state.ddg.field === 0) {
+              if (!state.ddg.sources.includes(hit.vertex)) state.ddg.sources.push(hit.vertex);
+            } else {
+              state.ddg.sources = [hit.vertex];
+            }
+            runCurrentMode();
           }
-          runCurrentMode();
         }
       }
       dragging = false;
+      activeTool = null;
+      arapGrabV = -1;
     });
     canvas.addEventListener('contextmenu', e => e.preventDefault());
     canvas.addEventListener('wheel', e => {
@@ -1420,12 +1747,11 @@
         currentMode = tab.dataset.mode;
         document.querySelectorAll('.tab').forEach(t => t.classList.toggle('active', t === tab));
         document.querySelectorAll('.mode-pane').forEach(p => p.classList.toggle('hidden', p.id !== 'ctrl-' + currentMode));
+        clearCursor();
         runCurrentMode();
       });
     });
 
-    bindButtonGroup('csg-presets', v => { state.csg.preset = v; runCurrentMode(); });
-    bindButtonGroup('csg-ops', v => { state.csg.op = v; runCurrentMode(); });
     const bindSl = (id, lbl, fmt, fn) => {
       const el = document.getElementById(id);
       el.addEventListener('input', () => {
@@ -1434,6 +1760,21 @@
         fn(val);
       });
     };
+    bindButtonGroup('csg-imode', v => {
+      state.csg.interactive = v;
+      document.getElementById('csg-touch-box').classList.toggle('hidden', v === 0);
+      document.getElementById('csg-pair-box').classList.toggle('hidden', v === 1);
+      clearCursor();
+      runCurrentMode();
+    });
+    bindButtonGroup('csg-bop', v => { state.csg.brushOp = v; });
+    bindButtonGroup('csg-bshape', v => { state.csg.brushShape = v; });
+    bindSl('sl-cbr', 'val-cbr', v => v.toFixed(2), v => { state.csg.brushR = v; });
+    bindButtonGroup('csg-cbase', v => { state.csg.base = v; M._kri_demo_csg_canvas_reset(v); uploadBuffers(); });
+    document.getElementById('btn-csg-undo').addEventListener('click', () => { M._kri_demo_csg_canvas_undo(); uploadBuffers(); });
+    document.getElementById('btn-csg-reset').addEventListener('click', () => { M._kri_demo_csg_canvas_reset(state.csg.base); uploadBuffers(); });
+    bindButtonGroup('csg-presets', v => { state.csg.preset = v; runCurrentMode(); });
+    bindButtonGroup('csg-ops', v => { state.csg.op = v; runCurrentMode(); });
     bindSl('sl-tx', 'val-tx', v => v.toFixed(2), v => { state.csg.tx = v; runCurrentMode(); });
     bindSl('sl-ty', 'val-ty', v => v.toFixed(2), v => { state.csg.ty = v; runCurrentMode(); });
     bindSl('sl-tz', 'val-tz', v => v.toFixed(2), v => { state.csg.tz = v; runCurrentMode(); });
@@ -1497,6 +1838,28 @@
       for (let i = 0; i < 3; ++i) document.getElementById(`def-p${i}`).classList.toggle('hidden', state.def.sub !== i);
     }
     bindButtonGroup('def-sub', v => { state.def.sub = v; syncDefPanes(); runCurrentMode(); });
+    bindButtonGroup('def-amode', v => {
+      state.def.arapTouch = v;
+      document.getElementById('arap-touch-ctrl').classList.toggle('hidden', v === 0);
+      document.getElementById('arap-slider-ctrl').classList.toggle('hidden', v === 1);
+      clearCursor();
+      runCurrentMode();
+    });
+    bindSl('sl-agrab', 'val-agrab', v => v.toFixed(2), v => { state.def.grabR = v; });
+    document.getElementById('btn-arap-reset').addEventListener('click', () => { M._kri_demo_arap_interactive_init(state.def.mesh); uploadBuffers(); });
+    bindButtonGroup('def-smode', v => {
+      state.def.sculptTouch = v;
+      document.getElementById('sculpt-touch-ctrl').classList.toggle('hidden', v === 0);
+      document.getElementById('sculpt-preset-ctrl').classList.toggle('hidden', v === 1);
+      clearCursor();
+      runCurrentMode();
+    });
+    bindButtonGroup('def-sbrush', v => { state.def.sBrush = v; });
+    bindButtonGroup('def-smesh', v => { state.def.sMesh = v; M._kri_demo_sculpt_interactive_init(v); uploadBuffers(); });
+    bindSl('sl-srad2', 'val-srad2', v => v.toFixed(2), v => { state.def.sRad2 = v; });
+    bindSl('sl-sstr2', 'val-sstr2', v => v.toFixed(2), v => { state.def.sStr2 = v; });
+    document.getElementById('btn-sculpt-undo').addEventListener('click', () => { M._kri_demo_sculpt_interactive_undo(); uploadBuffers(); });
+    document.getElementById('btn-sculpt-reset').addEventListener('click', () => { M._kri_demo_sculpt_interactive_init(state.def.sMesh); uploadBuffers(); });
     bindButtonGroup('def-mesh', v => { state.def.mesh = v; runCurrentMode(); });
     bindSl('sl-dtwist', 'val-dtwist', v => `${v}°`, v => { state.def.twist = v; runCurrentMode(); });
     bindSl('sl-dbend', 'val-dbend', v => v.toFixed(2), v => { state.def.bend = v; runCurrentMode(); });
@@ -1586,6 +1949,19 @@
         gl.uniform4f(gl.getUniformLocation(pointProg, 'uColor'), isDdg ? 1.0 : 0.96, isDdg ? 0.25 : 0.78, isDdg ? 0.35 : 0.25, 1.0);
         gl.bindVertexArray(ptVao);
         gl.drawArrays(gl.POINTS, 0, pointCount);
+      }
+
+      if (cursorVertCount > 0) {
+        gl.useProgram(lineProg);
+        gl.uniformMatrix4fv(gl.getUniformLocation(lineProg, 'uVP'), false, vp);
+        gl.uniform4f(gl.getUniformLocation(lineProg, 'uColor'), cursorRGBA[0], cursorRGBA[1], cursorRGBA[2], cursorRGBA[3]);
+        gl.disable(gl.DEPTH_TEST);
+        gl.enable(gl.BLEND);
+        gl.blendFunc(gl.SRC_ALPHA, gl.ONE_MINUS_SRC_ALPHA);
+        gl.bindVertexArray(cursorVao);
+        gl.drawArrays(gl.LINES, 0, cursorVertCount);
+        gl.disable(gl.BLEND);
+        gl.enable(gl.DEPTH_TEST);
       }
 
       gl.bindVertexArray(null);
