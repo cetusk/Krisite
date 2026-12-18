@@ -482,6 +482,51 @@ void test_mesh_io() {
         CHECK(ra.ok && ra.format == "ply_ascii" && ra.mesh.vertices.size() == tor.vertices.size() &&
                   ra.mesh.triangles.size() == tor.triangles.size(),
               "ASCII PLY roundtrip");
+
+        // Stanford 3D Scanning Repository style `binary_big_endian 1.0` PLY (with confidence &
+        // intensity)
+        std::string hdr =
+            "ply\nformat binary_big_endian 1.0\n"
+            "element vertex 4\nproperty float x\nproperty float y\nproperty float z\n"
+            "property float confidence\nproperty float intensity\n"
+            "element face 4\nproperty list uchar int vertex_indices\nend_header\n";
+        std::vector<std::uint8_t> be(hdr.begin(), hdr.end());
+        auto push_f32_be = [&](float v) {
+            std::uint32_t b = 0;
+            std::memcpy(&b, &v, 4);
+            be.push_back(static_cast<std::uint8_t>((b >> 24u) & 0xFFu));
+            be.push_back(static_cast<std::uint8_t>((b >> 16u) & 0xFFu));
+            be.push_back(static_cast<std::uint8_t>((b >> 8u) & 0xFFu));
+            be.push_back(static_cast<std::uint8_t>(b & 0xFFu));
+        };
+        auto push_u32_be = [&](std::uint32_t b) {
+            be.push_back(static_cast<std::uint8_t>((b >> 24u) & 0xFFu));
+            be.push_back(static_cast<std::uint8_t>((b >> 16u) & 0xFFu));
+            be.push_back(static_cast<std::uint8_t>((b >> 8u) & 0xFFu));
+            be.push_back(static_cast<std::uint8_t>(b & 0xFFu));
+        };
+        const float pts[4][3] = {{0, 0, 0}, {1, 0, 0}, {0, 1, 0}, {0, 0, 1}};
+        for (int i = 0; i < 4; ++i) {
+            push_f32_be(pts[i][0]);
+            push_f32_be(pts[i][1]);
+            push_f32_be(pts[i][2]);
+            push_f32_be(1.0f);
+            push_f32_be(0.5f);
+        }
+        const std::uint32_t faces[4][3] = {{0, 2, 1}, {0, 1, 3}, {1, 2, 3}, {2, 0, 3}};
+        for (int i = 0; i < 4; ++i) {
+            be.push_back(3u);
+            push_u32_be(faces[i][0]);
+            push_u32_be(faces[i][1]);
+            push_u32_be(faces[i][2]);
+        }
+        const auto rbe = io::read_ply_bytes(be.data(), be.size());
+        CHECK(rbe.ok && rbe.format == "ply_bin_be" && rbe.mesh.vertices.size() == 4 &&
+                  rbe.mesh.triangles.size() == 4,
+              "Stanford binary_big_endian PLY read ok");
+        const ddg::SurfaceTopology tbe = ddg::build_topology(rbe.mesh);
+        CHECK(tbe.is_edge_manifold && tbe.is_closed && tbe.euler_characteristic == 2,
+              "Stanford BE PLY tetrahedron MF=1 chi=2");
     }
 
     // 4. glTF 2.0 Binary (.glb) roundtrip

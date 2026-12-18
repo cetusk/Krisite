@@ -61,6 +61,32 @@ inline std::uint32_t read_u32_le(const std::uint8_t* p) noexcept {
            (static_cast<std::uint32_t>(p[2]) << 16u) | (static_cast<std::uint32_t>(p[3]) << 24u);
 }
 
+inline std::uint16_t read_u16_be(const std::uint8_t* p) noexcept {
+    return (static_cast<std::uint16_t>(p[0]) << 8u) | static_cast<std::uint16_t>(p[1]);
+}
+
+inline std::uint32_t read_u32_be(const std::uint8_t* p) noexcept {
+    return (static_cast<std::uint32_t>(p[0]) << 24u) | (static_cast<std::uint32_t>(p[1]) << 16u) |
+           (static_cast<std::uint32_t>(p[2]) << 8u) | static_cast<std::uint32_t>(p[3]);
+}
+
+inline float read_f32_be(const std::uint8_t* p) noexcept {
+    const std::uint32_t bits = read_u32_be(p);
+    float v = 0.0f;
+    std::memcpy(&v, &bits, sizeof(v));
+    return v;
+}
+
+inline double read_f64_be(const std::uint8_t* p) noexcept {
+    std::uint64_t bits = 0;
+    for (int i = 0; i < 8; ++i) {
+        bits = (bits << 8u) | static_cast<std::uint64_t>(p[i]);
+    }
+    double v = 0.0;
+    std::memcpy(&v, &bits, sizeof(v));
+    return v;
+}
+
 inline float read_f32_le(const std::uint8_t* p) noexcept {
     const std::uint32_t bits = read_u32_le(p);
     float v = 0.0f;
@@ -513,24 +539,46 @@ inline MeshIoResult read_ply_bytes(const std::uint8_t* data, std::size_t size) {
                 return 0;
         }
     };
-    auto read_scalar_le = [](const std::uint8_t* p, PlyScalar t) -> double {
+    auto read_scalar = [](const std::uint8_t* p, PlyScalar t, bool big_endian) -> double {
+        if (!big_endian) {
+            switch (t) {
+                case PlyScalar::kI8:
+                    return static_cast<double>(static_cast<std::int8_t>(p[0]));
+                case PlyScalar::kU8:
+                    return static_cast<double>(p[0]);
+                case PlyScalar::kI16:
+                    return static_cast<double>(static_cast<std::int16_t>(detail::read_u16_le(p)));
+                case PlyScalar::kU16:
+                    return static_cast<double>(detail::read_u16_le(p));
+                case PlyScalar::kI32:
+                    return static_cast<double>(static_cast<std::int32_t>(detail::read_u32_le(p)));
+                case PlyScalar::kU32:
+                    return static_cast<double>(detail::read_u32_le(p));
+                case PlyScalar::kF32:
+                    return static_cast<double>(detail::read_f32_le(p));
+                case PlyScalar::kF64:
+                    return detail::read_f64_le(p);
+                default:
+                    return 0.0;
+            }
+        }
         switch (t) {
             case PlyScalar::kI8:
                 return static_cast<double>(static_cast<std::int8_t>(p[0]));
             case PlyScalar::kU8:
                 return static_cast<double>(p[0]);
             case PlyScalar::kI16:
-                return static_cast<double>(static_cast<std::int16_t>(detail::read_u16_le(p)));
+                return static_cast<double>(static_cast<std::int16_t>(detail::read_u16_be(p)));
             case PlyScalar::kU16:
-                return static_cast<double>(detail::read_u16_le(p));
+                return static_cast<double>(detail::read_u16_be(p));
             case PlyScalar::kI32:
-                return static_cast<double>(static_cast<std::int32_t>(detail::read_u32_le(p)));
+                return static_cast<double>(static_cast<std::int32_t>(detail::read_u32_be(p)));
             case PlyScalar::kU32:
-                return static_cast<double>(detail::read_u32_le(p));
+                return static_cast<double>(detail::read_u32_be(p));
             case PlyScalar::kF32:
-                return static_cast<double>(detail::read_f32_le(p));
+                return static_cast<double>(detail::read_f32_be(p));
             case PlyScalar::kF64:
-                return detail::read_f64_le(p);
+                return detail::read_f64_be(p);
             default:
                 return 0.0;
         }
@@ -542,6 +590,7 @@ inline MeshIoResult read_ply_bytes(const std::uint8_t* data, std::size_t size) {
     };
 
     bool is_binary = false;
+    bool is_big_endian = false;
     bool is_ascii = false;
     std::size_t n_verts = 0;
     std::size_t n_faces = 0;
@@ -580,10 +629,14 @@ inline MeshIoResult read_ply_bytes(const std::uint8_t* data, std::size_t size) {
             if (tok[0] == "format" && tok.size() >= 2) {
                 if (tok[1] == "ascii")
                     is_ascii = true;
-                else if (tok[1] == "binary_little_endian")
+                else if (tok[1] == "binary_little_endian") {
                     is_binary = true;
-                else
-                    return res;  // big-endian unsupported
+                    is_big_endian = false;
+                } else if (tok[1] == "binary_big_endian") {
+                    is_binary = true;
+                    is_big_endian = true;
+                } else
+                    return res;
             } else if (tok[0] == "element" && tok.size() >= 3) {
                 if (tok[1] == "vertex") {
                     cur_elem = Elem::kVert;
@@ -633,7 +686,7 @@ inline MeshIoResult read_ply_bytes(const std::uint8_t* data, std::size_t size) {
     res.mesh.triangles.reserve(n_faces);
 
     if (is_binary) {
-        res.format = "ply_bin";
+        res.format = is_big_endian ? "ply_bin_be" : "ply_bin";
         const std::uint8_t* cur = body;
         const std::uint8_t* bend = data + size;
 
@@ -644,7 +697,7 @@ inline MeshIoResult read_ply_bytes(const std::uint8_t* data, std::size_t size) {
                 const PlyScalar tp = vprops[static_cast<std::size_t>(k)].type;
                 const std::size_t sb = scalar_bytes(tp);
                 if (sb == 0 || static_cast<std::size_t>(bend - cur) < sb) return res;
-                const double val = read_scalar_le(cur, tp);
+                const double val = read_scalar(cur, tp, is_big_endian);
                 cur += sb;
                 if (k == ix)
                     x = val;
@@ -672,12 +725,14 @@ inline MeshIoResult read_ply_bytes(const std::uint8_t* data, std::size_t size) {
         std::vector<std::uint32_t> fidx;
         for (std::size_t fi = 0; fi < n_faces; ++fi) {
             if (static_cast<std::size_t>(bend - cur) < cnt_b) return res;
-            const std::size_t cnt = static_cast<std::size_t>(read_scalar_le(cur, face_count_type));
+            const std::size_t cnt =
+                static_cast<std::size_t>(read_scalar(cur, face_count_type, is_big_endian));
             cur += cnt_b;
             if (static_cast<std::size_t>(bend - cur) < cnt * idx_b) return res;
             fidx.resize(cnt);
             for (std::size_t k = 0; k < cnt; ++k) {
-                fidx[k] = static_cast<std::uint32_t>(read_scalar_le(cur, face_idx_type));
+                fidx[k] =
+                    static_cast<std::uint32_t>(read_scalar(cur, face_idx_type, is_big_endian));
                 cur += idx_b;
             }
             for (std::size_t k = 1; k + 1 < cnt; ++k) {

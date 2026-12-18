@@ -1208,15 +1208,24 @@ struct CsgCanvasState {
     ddg::SurfaceMesh mesh;
     std::vector<std::uint8_t> face_kind;  // 0 = base, 1 = carved, 2 = stamped
     std::vector<std::pair<ddg::SurfaceMesh, std::vector<std::uint8_t>>> history;
+    std::vector<std::pair<ddg::SurfaceMesh, std::vector<std::uint8_t>>> redo_history;
     int ops_count = 0;
 };
 CsgCanvasState g_csg_canvas;
+
+struct ArapSnapshot {
+    ddg::SurfaceMesh current;
+    std::vector<std::uint8_t> pinned;
+    std::vector<geom::Vec3d> handle_pos;
+};
 
 struct ArapInteractiveState {
     ddg::SurfaceMesh rest;
     ddg::SurfaceMesh current;
     std::vector<std::uint8_t> pinned;
     std::vector<geom::Vec3d> handle_pos;
+    std::vector<ArapSnapshot> history;
+    std::vector<ArapSnapshot> redo_history;
     int mesh_id = -1;
 };
 ArapInteractiveState g_arap_state;
@@ -1224,11 +1233,25 @@ ArapInteractiveState g_arap_state;
 struct SculptInteractiveState {
     ddg::SurfaceMesh mesh;
     std::vector<ddg::SurfaceMesh> history;
+    std::vector<ddg::SurfaceMesh> redo_history;
     int stroke_count = 0;
     int repair_count = 0;
     int mesh_id = -1;
 };
 SculptInteractiveState g_sculpt_state;
+
+// Tracks the latest active 3D surface across ALL modes for universal Export & Send-To pipeline
+ddg::SurfaceMesh g_active_surface;
+
+inline void push_arap_history() {
+    if (g_arap_state.current.empty()) return;
+    if (g_arap_state.history.size() >= 24) {
+        g_arap_state.history.erase(g_arap_state.history.begin());
+    }
+    g_arap_state.history.push_back(
+        {g_arap_state.current, g_arap_state.pinned, g_arap_state.handle_pos});
+    g_arap_state.redo_history.clear();
+}
 
 std::unique_ptr<sdf::ExactSdf> g_cached_sdf;
 ddg::SurfaceMesh g_cached_sdf_solid;
@@ -1390,6 +1413,7 @@ inline void append_wire_edges(const ddg::SurfaceMesh& m) {
 inline void emit_csg_canvas(double compute_ms) {
     g_buf.clear();
     const auto& m = g_csg_canvas.mesh;
+    g_active_surface = m;
     const mesh::TopologyReport topo = mesh::check_topology(m.triangles);
     const ddg::SurfaceTopology stopo = ddg::build_topology(m);
     std::vector<std::array<float, 3>> tri_rgb(m.triangles.size(), {0.25f, 0.65f, 0.98f});
@@ -1405,10 +1429,11 @@ inline void emit_csg_canvas(double compute_ms) {
                   "{\"mode\":\"csg\",\"interactive\":1,\"compute_ms\":%.2f,\"vertices\":%zu,"
                   "\"triangles\":%zu,\"exact\":1,\"manifold\":%d,\"euler_chi\":%lld,"
                   "\"boundary_edges\":%zu,\"engine\":\"Direct-Touch b=26\",\"coord_bits\":26,"
-                  "\"ops\":%d,\"undo_depth\":%zu}",
+                  "\"ops\":%d,\"undo_depth\":%zu,\"redo_depth\":%zu}",
                   compute_ms, m.vertices.size(), m.triangles.size(), topo.ok() ? 1 : 0,
                   static_cast<long long>(stopo.euler_characteristic), stopo.boundary_loops.size(),
-                  g_csg_canvas.ops_count, g_csg_canvas.history.size());
+                  g_csg_canvas.ops_count, g_csg_canvas.history.size(),
+                  g_csg_canvas.redo_history.size());
     g_buf.stats_json = jb;
 }
 
@@ -1416,6 +1441,7 @@ inline void emit_arap_interactive(double compute_ms, int iters, int active_v) {
     g_buf.clear();
     const auto& rest = g_arap_state.rest;
     const auto& curr = g_arap_state.current;
+    g_active_surface = curr;
     const std::size_t nv = curr.vertices.size();
     const ddg::SurfaceTopology topo = ddg::build_topology(curr);
 
@@ -1447,9 +1473,10 @@ inline void emit_arap_interactive(double compute_ms, int iters, int active_v) {
     std::snprintf(jb, sizeof(jb),
                   "{\"mode\":\"deform\",\"sub\":\"arap\",\"interactive\":1,\"compute_ms\":%.2f,"
                   "\"iterations\":%d,\"vertices\":%zu,\"triangles\":%zu,\"max_disp\":%.3f,"
-                  "\"manifold\":%d,\"handles\":%zu}",
+                  "\"manifold\":%d,\"handles\":%zu,\"undo_depth\":%zu,\"redo_depth\":%zu}",
                   compute_ms, iters, curr.vertices.size(), curr.triangles.size(), max_disp,
-                  (topo.is_edge_manifold && topo.is_closed) ? 1 : 0, pin_cnt);
+                  (topo.is_edge_manifold && topo.is_closed) ? 1 : 0, pin_cnt,
+                  g_arap_state.history.size(), g_arap_state.redo_history.size());
     g_buf.stats_json = jb;
 }
 
@@ -1457,6 +1484,7 @@ inline void emit_sculpt_interactive(double compute_ms, bool had_si, bool repaire
                                     bool check_nsi_now = true) {
     g_buf.clear();
     const auto& m = g_sculpt_state.mesh;
+    g_active_surface = m;
     const ddg::SurfaceTopology topo = ddg::build_topology(m);
     const bool final_nsi = check_nsi_now ? surface_is_self_intersecting(m) : false;
 
@@ -2440,6 +2468,7 @@ KRI_EXPORT void kri_demo_run_cad(int sub_mode, float param1, float param2, int f
 KRI_EXPORT void kri_demo_csg_canvas_reset(int base_preset) {
     const auto t0 = Clock::now();
     studio::g_csg_canvas.history.clear();
+    studio::g_csg_canvas.redo_history.clear();
     studio::g_csg_canvas.ops_count = 0;
     if (base_preset == 0) {
         studio::g_csg_canvas.mesh = make_box(1.65, 1.65, 1.65);
@@ -2493,6 +2522,7 @@ KRI_EXPORT void kri_demo_csg_canvas_brush(int op_id, int shape_id, float hx, flo
         }
         studio::g_csg_canvas.history.emplace_back(studio::g_csg_canvas.mesh,
                                                   studio::g_csg_canvas.face_kind);
+        studio::g_csg_canvas.redo_history.clear();
         ddg::SurfaceMesh out;
         out.vertices.resize(res.vertices.size());
         for (std::size_t i = 0; i < res.vertices.size(); ++i) {
@@ -2515,11 +2545,27 @@ KRI_EXPORT void kri_demo_csg_canvas_brush(int op_id, int shape_id, float hx, flo
 
 KRI_EXPORT void kri_demo_csg_canvas_undo() {
     if (!studio::g_csg_canvas.history.empty()) {
+        studio::g_csg_canvas.redo_history.emplace_back(studio::g_csg_canvas.mesh,
+                                                       studio::g_csg_canvas.face_kind);
         auto [pm, pf] = std::move(studio::g_csg_canvas.history.back());
         studio::g_csg_canvas.history.pop_back();
         studio::g_csg_canvas.mesh = std::move(pm);
         studio::g_csg_canvas.face_kind = std::move(pf);
         if (studio::g_csg_canvas.ops_count > 0) --studio::g_csg_canvas.ops_count;
+        g_last_csg_surface = studio::g_csg_canvas.mesh;
+    }
+    studio::emit_csg_canvas(0.0);
+}
+
+KRI_EXPORT void kri_demo_csg_canvas_redo() {
+    if (!studio::g_csg_canvas.redo_history.empty()) {
+        studio::g_csg_canvas.history.emplace_back(studio::g_csg_canvas.mesh,
+                                                  studio::g_csg_canvas.face_kind);
+        auto [nm, nf] = std::move(studio::g_csg_canvas.redo_history.back());
+        studio::g_csg_canvas.redo_history.pop_back();
+        studio::g_csg_canvas.mesh = std::move(nm);
+        studio::g_csg_canvas.face_kind = std::move(nf);
+        ++studio::g_csg_canvas.ops_count;
         g_last_csg_surface = studio::g_csg_canvas.mesh;
     }
     studio::emit_csg_canvas(0.0);
@@ -2702,6 +2748,7 @@ KRI_EXPORT void kri_demo_csg_commit_tool(int op_id, int shape_id, float tx, floa
         }
         studio::g_csg_canvas.history.emplace_back(studio::g_csg_canvas.mesh,
                                                   studio::g_csg_canvas.face_kind);
+        studio::g_csg_canvas.redo_history.clear();
         ddg::SurfaceMesh out;
         out.vertices.resize(res.vertices.size());
         for (std::size_t i = 0; i < res.vertices.size(); ++i) {
@@ -2733,6 +2780,8 @@ KRI_EXPORT void kri_demo_arap_interactive_init(int mesh_id) {
         studio::g_arap_state.rest = make_icosphere(1.0, 2, true);
     }
     studio::g_arap_state.current = studio::g_arap_state.rest;
+    studio::g_arap_state.history.clear();
+    studio::g_arap_state.redo_history.clear();
     const std::size_t nv = studio::g_arap_state.rest.vertices.size();
     studio::g_arap_state.pinned.assign(nv, 0);
     studio::g_arap_state.handle_pos = studio::g_arap_state.rest.vertices;
@@ -2751,12 +2800,46 @@ KRI_EXPORT void kri_demo_arap_interactive_init(int mesh_id) {
     studio::emit_arap_interactive(ms, 0, -1);
 }
 
+KRI_EXPORT void kri_demo_arap_interactive_begin_drag() {
+    if (studio::g_arap_state.rest.empty()) kri_demo_arap_interactive_init(0);
+    studio::push_arap_history();
+}
+
 KRI_EXPORT void kri_demo_arap_interactive_toggle_pin(int v_idx) {
     if (studio::g_arap_state.rest.empty()) kri_demo_arap_interactive_init(0);
     if (v_idx >= 0 && static_cast<std::size_t>(v_idx) < studio::g_arap_state.pinned.size()) {
+        studio::push_arap_history();
         const auto idx = static_cast<std::size_t>(v_idx);
         studio::g_arap_state.pinned[idx] = studio::g_arap_state.pinned[idx] ? 0 : 1;
         studio::g_arap_state.handle_pos[idx] = studio::g_arap_state.current.vertices[idx];
+    }
+    studio::emit_arap_interactive(0.0, 0, -1);
+}
+
+KRI_EXPORT void kri_demo_arap_interactive_undo() {
+    if (!studio::g_arap_state.history.empty()) {
+        studio::g_arap_state.redo_history.push_back({studio::g_arap_state.current,
+                                                     studio::g_arap_state.pinned,
+                                                     studio::g_arap_state.handle_pos});
+        auto snap = std::move(studio::g_arap_state.history.back());
+        studio::g_arap_state.history.pop_back();
+        studio::g_arap_state.current = std::move(snap.current);
+        studio::g_arap_state.pinned = std::move(snap.pinned);
+        studio::g_arap_state.handle_pos = std::move(snap.handle_pos);
+    }
+    studio::emit_arap_interactive(0.0, 0, -1);
+}
+
+KRI_EXPORT void kri_demo_arap_interactive_redo() {
+    if (!studio::g_arap_state.redo_history.empty()) {
+        studio::g_arap_state.history.push_back({studio::g_arap_state.current,
+                                                studio::g_arap_state.pinned,
+                                                studio::g_arap_state.handle_pos});
+        auto snap = std::move(studio::g_arap_state.redo_history.back());
+        studio::g_arap_state.redo_history.pop_back();
+        studio::g_arap_state.current = std::move(snap.current);
+        studio::g_arap_state.pinned = std::move(snap.pinned);
+        studio::g_arap_state.handle_pos = std::move(snap.handle_pos);
     }
     studio::emit_arap_interactive(0.0, 0, -1);
 }
@@ -2809,6 +2892,7 @@ KRI_EXPORT void kri_demo_sculpt_interactive_init(int mesh_id) {
     const auto t0 = Clock::now();
     studio::g_sculpt_state.mesh_id = mesh_id;
     studio::g_sculpt_state.history.clear();
+    studio::g_sculpt_state.redo_history.clear();
     studio::g_sculpt_state.stroke_count = 0;
     studio::g_sculpt_state.repair_count = 0;
     if (mesh_id == 0) {
@@ -2832,6 +2916,7 @@ KRI_EXPORT void kri_demo_sculpt_interactive_stroke(int brush_mode, float hx, flo
             studio::g_sculpt_state.history.erase(studio::g_sculpt_state.history.begin());
         }
         studio::g_sculpt_state.history.push_back(studio::g_sculpt_state.mesh);
+        studio::g_sculpt_state.redo_history.clear();
     }
 
     deform::SculptBrushOptions sopt;
@@ -2914,8 +2999,18 @@ KRI_EXPORT void kri_demo_sculpt_interactive_finish(int auto_repair) {
 
 KRI_EXPORT void kri_demo_sculpt_interactive_undo() {
     if (!studio::g_sculpt_state.history.empty()) {
+        studio::g_sculpt_state.redo_history.push_back(studio::g_sculpt_state.mesh);
         studio::g_sculpt_state.mesh = std::move(studio::g_sculpt_state.history.back());
         studio::g_sculpt_state.history.pop_back();
+    }
+    studio::emit_sculpt_interactive(0.0, false, false);
+}
+
+KRI_EXPORT void kri_demo_sculpt_interactive_redo() {
+    if (!studio::g_sculpt_state.redo_history.empty()) {
+        studio::g_sculpt_state.history.push_back(studio::g_sculpt_state.mesh);
+        studio::g_sculpt_state.mesh = std::move(studio::g_sculpt_state.redo_history.back());
+        studio::g_sculpt_state.redo_history.pop_back();
     }
     studio::emit_sculpt_interactive(0.0, false, false);
 }
@@ -3082,6 +3177,7 @@ KRI_EXPORT void kri_demo_run_codec(int preset, int quant_bits, int view_mode) {
 
     studio::g_codec_krmc_bytes = enc.bytes;
     studio::g_codec_decoded = dec.ok ? dec.mesh : orig;
+    studio::g_active_surface = studio::g_codec_decoded;
     const ddg::SurfaceMesh& vis = studio::g_codec_decoded;
     const ddg::SurfaceTopology topo = ddg::build_topology(vis);
 
@@ -3250,8 +3346,128 @@ KRI_EXPORT int kri_demo_codec_import(const std::uint8_t* ptr, int len, int fmt_h
     }
 
     studio::g_codec_custom = std::move(loaded);
+    studio::g_active_surface = studio::g_codec_custom;
     studio::g_codec_preset = -1;  // force refresh on next run_codec(4, ...)
     return 1;
+}
+
+KRI_EXPORT int kri_demo_export_active(int fmt) {
+    studio::g_export_buf.clear();
+    const ddg::SurfaceMesh& m =
+        !studio::g_active_surface.empty()
+            ? studio::g_active_surface
+            : (!studio::g_codec_decoded.empty() ? studio::g_codec_decoded
+                                                : studio::g_csg_canvas.mesh);
+    if (m.empty()) return 0;
+
+    if (fmt == 0) {
+        codec::MeshEncodeOptions opt;
+        opt.quant_bits = 14;
+        opt.use_edgebreaker = true;
+        studio::g_export_buf = codec::encode_surface_mesh(m, opt).bytes;
+    } else if (fmt == 1) {
+        studio::g_export_buf = io::write_glb(m);
+    } else if (fmt == 2) {
+        studio::g_export_buf = io::write_stl_binary(m);
+    } else if (fmt == 3) {
+        studio::g_export_buf = io::write_ply_binary(m);
+    } else if (fmt == 4) {
+        const std::string s = io::write_obj_string(m);
+        studio::g_export_buf.assign(s.begin(), s.end());
+    }
+    return static_cast<int>(studio::g_export_buf.size());
+}
+
+// Send active/imported mesh directly into CSG (0), ARAP (1), Sculpt (2), Codec (3), or Hole-Fill
+// Seal (4)
+KRI_EXPORT int kri_demo_send_active_to(int target, int max_tris) {
+    if (studio::g_active_surface.empty()) return 0;
+    ddg::SurfaceMesh m = studio::g_active_surface;
+
+    // Auto-seal open boundary holes (e.g. classic Stanford Bunny bottom scan holes!) for CSG or
+    // Seal mode
+    if (target == 0 || target == 4) {
+        const ddg::SurfaceTopology topo = ddg::build_topology(m);
+        if (!topo.is_closed && !topo.boundary_loops.empty()) {
+            repair::HoleFillOptions hopt;
+            hopt.subdivide_patch = true;
+            hopt.fair_biharmonic = (m.triangles.size() <= 15000);
+            const repair::HoleFillResult hf = repair::fill_holes_biharmonic(m, hopt);
+            if (!hf.surface.empty()) m = hf.surface;
+        }
+    }
+
+    // Optional interactive QEM budget decimation for dense scans (e.g. 70K Bunny / 300K Armadillo)
+    const std::size_t budget = static_cast<std::size_t>(std::clamp(max_tris, 400, 12000));
+    if ((target == 0 || target == 1 || target == 2) && m.triangles.size() > budget) {
+        remesh::QemOptions qopt;
+        qopt.target_triangles = budget;
+        qopt.prevent_self_intersection = (m.triangles.size() <= 12000);
+        const remesh::QemResult qr = remesh::simplify_qem_certified(m, qopt);
+        if (!qr.surface.empty() && qr.surface.triangles.size() >= 12) {
+            m = qr.surface;
+        }
+    }
+
+    if (target == 0) {
+        // Load into Interactive CSG Canvas (preserving Undo history!)
+        if (!studio::g_csg_canvas.mesh.empty()) {
+            studio::g_csg_canvas.history.emplace_back(studio::g_csg_canvas.mesh,
+                                                      studio::g_csg_canvas.face_kind);
+        }
+        studio::g_csg_canvas.redo_history.clear();
+        studio::g_csg_canvas.mesh = m;
+        studio::g_csg_canvas.face_kind.assign(m.triangles.size(), 0);
+        g_last_csg_surface = m;
+        studio::emit_csg_canvas(0.0);
+        return 1;
+    }
+    if (target == 1) {
+        // Load into Interactive Live ARAP (auto-pin bottom 12% so upper body bends naturally!)
+        studio::g_arap_state.mesh_id = 99;
+        studio::g_arap_state.rest = m;
+        studio::g_arap_state.current = m;
+        studio::g_arap_state.history.clear();
+        studio::g_arap_state.redo_history.clear();
+        const std::size_t nv = m.vertices.size();
+        studio::g_arap_state.pinned.assign(nv, 0);
+        studio::g_arap_state.handle_pos = m.vertices;
+        double ymin = 1e30, ymax = -1e30;
+        for (const auto& v : m.vertices) {
+            ymin = std::min(ymin, v.y);
+            ymax = std::max(ymax, v.y);
+        }
+        const double cut_y = ymin + 0.12 * (ymax - ymin);
+        std::size_t pinned_cnt = 0;
+        for (std::size_t i = 0; i < nv; ++i) {
+            if (m.vertices[i].y <= cut_y) {
+                studio::g_arap_state.pinned[i] = 1;
+                ++pinned_cnt;
+            }
+        }
+        if (pinned_cnt == 0 && nv > 0) studio::g_arap_state.pinned[0] = 1;
+        studio::emit_arap_interactive(0.0, 0, -1);
+        return 1;
+    }
+    if (target == 2) {
+        // Load into Interactive NSI Clay Sculpt
+        studio::g_sculpt_state.mesh_id = 99;
+        if (!studio::g_sculpt_state.mesh.empty()) {
+            studio::g_sculpt_state.history.push_back(studio::g_sculpt_state.mesh);
+        }
+        studio::g_sculpt_state.redo_history.clear();
+        studio::g_sculpt_state.mesh = m;
+        studio::emit_sculpt_interactive(0.0, false, false, false);
+        return 1;
+    }
+    if (target == 3 || target == 4) {
+        // Send to Codec / I/O (target 4 also applies watertight hole seal first!)
+        studio::g_codec_custom = m;
+        studio::g_active_surface = m;
+        studio::g_codec_preset = -1;
+        return 1;
+    }
+    return 0;
 }
 
 KRI_EXPORT const char* kri_demo_stats_json() {
