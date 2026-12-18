@@ -1,0 +1,83 @@
+name: Deploy Live WASM Demo to GitHub Pages
+
+on:
+  push:
+    branches: ["main"]
+    paths:
+      - "include/**"
+      - "demos/wasm/**"
+      - "docs/demo/**"
+      - ".github/workflows/pages.yml"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  pages: write
+  id-token: write
+
+concurrency:
+  group: "pages"
+  cancel-in-progress: false
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Emscripten SDK (official emsdk, zero 3rd-party actions)
+        run: |
+          git clone --depth 1 https://github.com/emscripten-core/emsdk.git /tmp/emsdk
+          /tmp/emsdk/emsdk install latest
+          /tmp/emsdk/emsdk activate latest
+
+      - name: Build Krisite C++20 WASM Live Demo 1
+        run: |
+          source /tmp/emsdk/emsdk_env.sh
+          bash demos/wasm/build_demo.sh _site
+          cp docs/demo/index.html _site/index.html
+          touch _site/.nojekyll
+
+      - name: Smoke-test compiled WASM in Node.js
+        run: |
+          source /tmp/emsdk/emsdk_env.sh
+          node -e "
+            const create = require('./_site/krisite_demo.js');
+            (async () => {
+              const M = await create();
+              const st = () => JSON.parse(M.UTF8ToString(M._kri_demo_stats_json()));
+              M._kri_demo_run_csg(0, 2, 0.45, 0.35, 0.30, 18.0, 1.0);
+              const s1 = st();
+              if (!s1.exact || !s1.manifold) throw new Error('CSG failed: ' + JSON.stringify(s1));
+              M._kri_demo_run_hull(1, 216, 42);
+              const s2 = st();
+              if (!s2.manifold || s2.euler_chi !== 2) throw new Error('Hull failed: ' + JSON.stringify(s2));
+              M._kri_demo_run_delaunay(0, 5, 42, 0.65, 0.90);
+              const s3 = st();
+              if (!s3.verified || s3.vol_err > 1e-10) throw new Error('Delaunay failed: ' + JSON.stringify(s3));
+              M._kri_demo_ddg_init(0, 0, 0);
+              const s4 = st();
+              if (s4.gb_err > 1e-10) throw new Error('DDG failed: ' + JSON.stringify(s4));
+              console.log('WASM Smoke Test PASS:', { s1, s2, s3, s4 });
+            })().catch(e => { console.error(e); process.exit(1); });
+          "
+
+      - name: Configure Pages
+        uses: actions/configure-pages@v5
+
+      - name: Upload Pages artifact
+        uses: actions/upload-pages-artifact@v3
+        with:
+          path: "_site"
+
+  deploy:
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    runs-on: ubuntu-24.04
+    needs: build
+    steps:
+      - name: Deploy to GitHub Pages
+        id: deployment
+        uses: actions/deploy-pages@v4
