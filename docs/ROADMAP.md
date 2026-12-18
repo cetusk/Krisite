@@ -5,19 +5,19 @@
 
 ---
 
-## 現在地（2026-12-17）
+## 現在地（2026-12-18 · `v0.5.0` 完了）
 
-> **`v0.1.0`〜`v0.4.1` 正式リリース済み。次世代厳密アーキテクチャ Step 1–3（PR #101・#102・#103 `140bc1a`）が全 28/28 CI PASS で `main` へマージ完了。**
+> **`v0.1.0`〜`v0.5.0`（Phase 0–12 ＋ 総合計算幾何エンジン ＋ ブラウザ WASM Live Demo Studio）全完了・全 28/28 CI PASS！** ブラウザ体験: https://cetusk.github.io/Krisite/demo/
 > - **CI**: 全 **28/28 ジョブ PASS**（Linux GCC/Clang・macOS arm64・Windows MSVC、`b=21 / b=26`、GMP 差分、Manifold 正解器、TSan 0 競合、ASan/UBSan、変異テスト、可搬経路、パッケージ配布スモーク、`clang-format 22.1.8` 0 違反）。
 > - **次世代厳密ブール（Step 1–3, `140bc1a`）**:
 >   - 衝突局所化厳密エンジン ＋ 3-Tier ハイブリッド厳密頂点（`IPoint` / 2-limb 128-bit `LPI` / `TPI`）＋ 適応型 `Auto` ルーター（`DenseLeaf` は `Octree+GPU` へ自動委譲）＋ VRAM 常駐 CUDA 3 カーネル。
 >   - **Tesla T4 実測（`b=26`・全件 `EX=1` / `MF=1`）**: `Torus100K` **`108.4 ms`**（Octree+T4 GPU 比 **36.56×**）、**`Torus500K`（51.2 万三角形）`493.3 ms`**。
->   - **形式証明**: **Lean 4.37.0** にて全 **16/16 定理**を **0 `sorry`・0 独自公理・0 警告**で機械証明済み。
+>   - **形式証明**: **Lean 4.37.0** にて全 **37/37 定理**（NextGen 16 + Phase 9 9 + Phase 10 4 + Phase 11 4 + Phase 12 4）を **0 `sorry`・0 独自公理・0 警告**で機械証明済み。
 > - **次期目標**: 厳密ブール核の完成を土台に、**「途中でメッシュが壊れない・処理落ちしない・フリーズしない」総合 3D 計算幾何エンジン**として **Phase 9〜12 を統合した `v0.5.0`**、続いて **Phase 13（圧縮コーデック・エコシステム）の `v0.6.0`** を開発します。
 
 ---
 
-## 完了済みフェーズ（`v0.1.0`〜`v0.4.1` + 次世代 Step 1–3）
+## 完了済みフェーズ（`v0.1.0`〜`v0.5.0` · Phase 0–12 全完了）
 
 | Phase | 内容 | 状態 |
 |---|---|---|
@@ -33,6 +33,11 @@
 | 8 | 実数値一般化巻き数（`krisite/gwn/`: 開曲面メッシュ・法線付き点群・2 次多重極展開） | **完了（`v0.4.0`）** |
 | v0.4.1 | CPU + CUDA GPU 全体最適化（述語最大 10.32×・2 パス動的 GPU multicut・fb 0.00%） | **完了（`v0.4.1`, PR #100）** |
 | Next-Gen Step 1–3 | 位相巻き数伝播・衝突局所化・3-Tier LPI・適応 `Auto` ルータ・VRAM 常駐 CUDA・Lean 4 全 16 定理 | **完了（PR #101–#103, `140bc1a`）** |
+| 9A–9B | 厳密 `incircle`/`insphere`/`SoS`・3D 凸包・3D Delaunay・疎線形ソルバ（LDLT/PCG）・DDG（曲率/Heat 測地線） | **完了（`v0.5.0`, PR #104）** |
+| 10 | 無向き点群 GWN 再構成・3D Alpha Shape・厳密修復・Biharmonic 穴埋め・特徴保存リメッシュ・NSI 保証 QEM | **完了（`v0.5.0`, PR #106）** |
+| 11 | 単体ホモロジー（$\mathbb{Z}_2/\mathbb{Z}_p$）・Tree–Cotree $2g$ 基底・パーシステントホモロジー・Bottleneck/Wasserstein | **完了（`v0.5.0`, PR #106）** |
+| 12 | ARAP/MVC/弾塑性 FEM・NSI 自動修復スカルプト・精密 CAD（Extrude/Revolve/Loft/Sweep/Offset/Shell/Chamfer）・Exact SDF/ACD | **完了（`v0.5.0`, PR #106）** |
+| Live Demo Studio | Emscripten WASM + WebGL2 全 8 モード（Direct-Touch 3D 彫り込み/ARAP/スカルプト/TDA バーコード/SDF プローブ） | **公開中（PR #105–#107）** |
 
 ---
 

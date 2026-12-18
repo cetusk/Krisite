@@ -122,7 +122,7 @@ krisite::geom::PlaneD plane_from_world_point_normal(const krisite::geom::GridTra
 extern "C" {
 
 KRISITE_C_API const char* krisite_version(void) {
-    return "0.4.1";
+    return "0.5.0";
 }
 
 KRISITE_C_API int krisite_coord_bits(void) {

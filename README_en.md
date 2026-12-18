@@ -19,7 +19,10 @@ point-cloud compression, meshing, and exact boolean operations.
 **Side-of-plane, orientation and intersection decisions are made in fixed-width exact
 integer arithmetic** — no floating point, no tolerances.
 
-**Phases 0–8 (exact boolean core, optional CUDA GPU backend, exact queries, post-processing, C11 ABI / Python bindings, and real-valued GWN) are complete** (`v0.1.0`–`v0.3.0` released; `v0.4.0` ready).
+**Phases 0–12 (exact boolean core, optional CUDA GPU backend, exact 3D Convex Hull/Delaunay, zero-dep sparse LDLT/PCG, DDG/Heat geodesics, GWN reconstruction/repair/certified QEM, TDA/persistent homology, ARAP/elasto-plastic FEM/NSI-auto-repair sculpting, exact CAD modeling, and Exact SDF/ACD; 37/37 Lean 4 theorems verified) are complete** (`v0.5.0`).
+
+> **Live Browser Demo (Zero-Install WASM + WebGL2)**: https://cetusk.github.io/Krisite/demo/
+> Try direct-touch 3D CSG carving/stamping, live 3D ARAP grab deformation, NSI-auto-repair clay sculpting, 3D Alpha Complex persistence barcodes, and Exact SDF hover probing directly in your browser.
 [`docs/ROADMAP.md`](docs/ROADMAP.md) is the single source of truth for project status (Japanese).
 
 ## What exists today

@@ -2,6 +2,33 @@
 
 All notable changes to **Krisite** are documented in this file.
 
+## [0.5.0] - 2026-12-18
+
+Major release transforming Krisite into a **Comprehensive Exact-Certified 3D Computational Geometry Engine** (Phases 9–12) with **37/37 Lean 4.37.0 formal proofs** and an interactive **WebAssembly + WebGL2 Live Demo Studio** on GitHub Pages (`https://cetusk.github.io/Krisite/demo/`).
+
+### Added
+- **Next-Gen Exact Boolean Architecture (PR #101–#103)**:
+  - Topological winding-number propagation (14.07× ray reduction), collision-localized N-ary exact Boolean engine (zero octree, 26–55× CPU speedup), 3-Tier hybrid exact vertices (`IPoint` / 128-bit `LPI` / `TPI`), adaptive `Auto` router, VRAM-resident CUDA 3-kernel pipeline (`Torus100K` `108.4 ms`, `Torus500K` `493.3 ms` on Tesla T4, `EX=1 / MF=1`), and Lean 4 Thms 1–16.
+- **Phase 9A — Exact Predicates, 3D Convex Hull & 3D Delaunay (PR #104)**:
+  - Exact `incircle`, `insphere`, and Simulation-of-Simplicity (`insphere_sos`) in `geom/predicates.hpp`.
+  - Exact 3D Quickhull (`geom/convex_hull.hpp`, guaranteed `MF=1 / χ=2`) and exact 3D Bowyer–Watson Delaunay tetrahedralization (`delaunay/delaunay3d.hpp`, 100% cospherical lattice safe) + Lean 4 Thms 9A–9E.
+- **Phase 9B — Zero-Dep Sparse Linear Algebra & Discrete Differential Geometry (PR #104)**:
+  - `linalg/sparse.hpp`: canonical `CsrMatrix`, `reverse_cuthill_mckee`, elimination-tree `SimplicialLDLT` (with SPD regularization), deterministic parallel `solve_pcg` (`None`/`Jacobi`/`IC0`).
+  - `ddg/surface_ddg.hpp`: `SurfaceTopology`, NaN-safe cotangent Laplacian, Mixed Voronoi mass matrix, Gaussian/Mean curvatures (Gauss–Bonnet err `1.49e-13`), prefactored `HeatGeodesics`, `harmonic_interpolate`, `biharmonic_interpolate` + Lean 4 Thms 9F–9I.
+- **Phase 10 — Point-Cloud Reconstruction, Exact Repair & Certified Remeshing (PR #106)**:
+  - `reconstruct/surface_reconstruct.hpp`: Unoriented point-cloud normal estimation (3D KD-tree k-NN + 3×3 Jacobi PCA + Hoppe MST + `PointCloudGwn` outward orientation), ambiguity-free Kuhn 6-tet Marching Tetrahedra (`extract_isosurface_mt6`, `MF=1`), `reconstruct_point_cloud_gwn`, exact 3D Alpha Shapes (`reconstruct_alpha_shape`).
+  - `repair/mesh_repair.hpp`: `resolve_self_intersections_exact` (Layer 1 N-ary self-union), `fill_holes_biharmonic` (Liepa 2003 DP + Biharmonic $C^1$ fairing), `solidify_open_mesh_gwn`.
+  - `remesh/remesh_simplify.hpp`: Feature-preserving `isotropic_remesh` (Botsch–Kobbelt + Link Condition) & `simplify_qem_certified` (Garland–Heckbert QEM + strict Link Condition + local 3D NSI guard) + Lean 4 Thms 10A–10D.
+- **Phase 11 — Exact Topological Data Analysis & Persistent Homology (PR #106)**:
+  - `tda/homology.hpp`: `SimplicialComplex`, exact $\mathbb{Z}_2$ and prime-field $\mathbb{Z}_p$ homology (detecting 2-torsion on $\mathbb{R}P^2$), `analyze_surface_topology` (orientability + $O(V+F)$ Tree–Cotree $2g$ generator loops).
+  - `tda/persistent_homology.hpp`: Clearing-optimized `compute_persistence_z2`, `vietoris_rips_persistence`, exact 3D `alpha_complex_3d_persistence` (Phase 9A Delaunay + Gabriel propagation), `sublevel_set_persistence`, exact `bottleneck_distance` (Hopcroft–Karp), exact `wasserstein_distance` (Hungarian), and `prune_topological_noise` + Lean 4 Thms 11A–11D.
+- **Phase 12 — Deformation, Sculpting, Exact CAD Modeling & Exact SDF / ACD (PR #106)**:
+  - `deform/mesh_deform.hpp`: Exact $SO(3)$ polar decomposition, `deform_arap` (prefactored `SimplicialLDLT` + global Kabsch init), `deform_biharmonic`, 3D Mean Value Coordinates `deform_cage_mvc`, Corotated Elastic / von Mises Elasto-Plastic `step_tet_fem`, Dynamic Topology `sculpt_brush_stroke` with Layer 1 automatic NSI self-intersection repair.
+  - `cad/cad_modeling.hpp`: `extrude_polygon_2d`, `revolve_profile_2d`, `loft_sections`, `sweep_along_path`, `offset_solid_exact`, `shell_solid_exact`, single-pass N-ary `chamfer_sharp_edges_exact`.
+  - `sdf/exact_sdf_acd.hpp`: `ExactSdf` (AABB BVH + `MeshGwn`), `compute_distance_and_penetration`, `approximate_convex_decomposition` + Lean 4 Thms 12A–12D (**37/37 Lean 4 theorems verified, 0 `sorry`, 0 custom axioms**).
+- **Interactive Browser Live Demo Studio (PR #105–#107)**:
+  - Zero-dependency Emscripten WASM + WebGL2 Studio hosted at `https://cetusk.github.io/Krisite/demo/` covering all 8 modes (Phase 1–12), live TDA Persistence Barcode, and **Direct-Touch 3D manipulation** (click-to-carve/stamp exact CSG, direct 3D drag Solid B, direct 3D ARAP vertex grab, direct clay sculpting with NSI auto-repair, and live Exact SDF hover probe).
+
 ## [0.1.0] - 2026-12-15
 
 Initial public release completing **Phases 0–5**: exact fixed-width integer plane-based geometry, deterministic parallel $n$-ary CSG, manifold mesh extraction, Thingi10K real-data validation, and holistic CPU optimization.
