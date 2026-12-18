@@ -1227,6 +1227,60 @@ SculptInteractiveState g_sculpt_state;
 std::unique_ptr<sdf::ExactSdf> g_cached_sdf;
 std::string g_probe_json = "{}";
 
+inline ddg::SurfaceMesh make_transformed_tool(int shape_id, float tx, float ty, float tz,
+                                              float rx_deg, float ry_deg, float rz_deg,
+                                              float scale) {
+    const double sc = std::clamp(static_cast<double>(scale), 0.12, 1.80);
+    ddg::SurfaceMesh m;
+    if (shape_id == 0) {
+        m = make_icosphere(0.55, 2);
+    } else if (shape_id == 1) {
+        m = make_box(0.95, 0.95, 0.95);
+    } else if (shape_id == 2) {
+        m = make_cylinder(0.42, 1.25, 20, 2);
+    } else {
+        m = make_torus(0.52, 0.20, 22, 14);
+    }
+    const double rx = static_cast<double>(rx_deg) * kPi / 180.0;
+    const double ry = static_cast<double>(ry_deg) * kPi / 180.0;
+    const double rz = static_cast<double>(rz_deg) * kPi / 180.0;
+    const double cx = std::cos(rx), sx = std::sin(rx);
+    const double cy = std::cos(ry), sy = std::sin(ry);
+    const double cz = std::cos(rz), sz = std::sin(rz);
+    for (auto& v : m.vertices) {
+        double x = v.x * sc;
+        double y = v.y * sc;
+        double z = v.z * sc;
+        // Rx
+        const double y1 = cx * y - sx * z;
+        const double z1 = sx * y + cx * z;
+        // Ry
+        const double x2 = cy * x + sy * z1;
+        const double z2 = -sy * x + cy * z1;
+        // Rz
+        const double x3 = cz * x2 - sz * y1;
+        const double y3 = sz * x2 + cz * y1;
+        v = {x3 + tx, y3 + ty, z2 + tz};
+    }
+    return m;
+}
+
+inline void append_wire_edges(const ddg::SurfaceMesh& m) {
+    for (const auto& t : m.triangles) {
+        const std::array<geom::Vec3d, 3> p = {m.vertices[t[0]], m.vertices[t[1]], m.vertices[t[2]]};
+        for (int k = 0; k < 3; ++k) {
+            const auto& a = p[static_cast<std::size_t>(k)];
+            const auto& b = p[static_cast<std::size_t>((k + 1) % 3)];
+            g_buf.wire_segments.push_back(static_cast<float>(a.x));
+            g_buf.wire_segments.push_back(static_cast<float>(a.y));
+            g_buf.wire_segments.push_back(static_cast<float>(a.z));
+            g_buf.wire_segments.push_back(static_cast<float>(b.x));
+            g_buf.wire_segments.push_back(static_cast<float>(b.y));
+            g_buf.wire_segments.push_back(static_cast<float>(b.z));
+        }
+    }
+}
+
 inline void emit_csg_canvas(double compute_ms) {
     g_buf.clear();
     const auto& m = g_csg_canvas.mesh;
@@ -2283,6 +2337,182 @@ KRI_EXPORT void kri_demo_csg_canvas_undo() {
         g_last_csg_surface = studio::g_csg_canvas.mesh;
     }
     studio::emit_csg_canvas(0.0);
+}
+
+KRI_EXPORT void kri_demo_csg_canvas_emit() {
+    if (studio::g_csg_canvas.mesh.empty())
+        kri_demo_csg_canvas_reset(0);
+    else
+        studio::emit_csg_canvas(0.0);
+}
+
+KRI_EXPORT void kri_demo_csg_preview_tool(int op_id, int shape_id, float tx, float ty, float tz,
+                                          float rx_deg, float ry_deg, float rz_deg, float scale,
+                                          int live_bool) {
+    if (studio::g_csg_canvas.mesh.empty()) kri_demo_csg_canvas_reset(0);
+    const auto t0 = Clock::now();
+    const ddg::SurfaceMesh tool =
+        studio::make_transformed_tool(shape_id, tx, ty, tz, rx_deg, ry_deg, rz_deg, scale);
+
+    if (live_bool == 0) {
+        // Ultra-fast placement/transform preview: show base solid + placed tool object
+        g_buf.clear();
+        const auto& base = studio::g_csg_canvas.mesh;
+        std::vector<std::array<float, 3>> base_rgb(base.triangles.size(), {0.25f, 0.65f, 0.98f});
+        for (std::size_t i = 0;
+             i < base.triangles.size() && i < studio::g_csg_canvas.face_kind.size(); ++i) {
+            if (studio::g_csg_canvas.face_kind[i] == 1)
+                base_rgb[i] = {0.96f, 0.45f, 0.28f};
+            else if (studio::g_csg_canvas.face_kind[i] == 2)
+                base_rgb[i] = {0.22f, 0.86f, 0.58f};
+        }
+        emit_flat_surface(base, base_rgb, true);
+
+        const std::array<float, 3> tcol =
+            (op_id == 0) ? std::array<float, 3>{0.22f, 0.88f, 0.58f}
+                         : ((op_id == 1) ? std::array<float, 3>{0.74f, 0.52f, 0.98f}
+                                         : std::array<float, 3>{0.98f, 0.64f, 0.22f});
+        std::vector<std::array<float, 3>> tool_rgb(tool.triangles.size(), tcol);
+        // Append tool triangles onto g_buf
+        const std::size_t nt = tool.triangles.size();
+        auto base_idx = static_cast<std::uint32_t>(g_buf.vertices.size() / 3);
+        for (std::size_t ti = 0; ti < nt; ++ti) {
+            const mesh::Tri& t = tool.triangles[ti];
+            const geom::Vec3d& p0 = tool.vertices[t[0]];
+            const geom::Vec3d& p1 = tool.vertices[t[1]];
+            const geom::Vec3d& p2 = tool.vertices[t[2]];
+            const geom::Vec3d fn =
+                ddg::v_normalize_safe(ddg::v_cross(ddg::v_sub(p1, p0), ddg::v_sub(p2, p0)));
+            const std::array<geom::Vec3d, 3> pts = {p0, p1, p2};
+            for (int k = 0; k < 3; ++k) {
+                g_buf.vertices.push_back(static_cast<float>(pts[static_cast<std::size_t>(k)].x));
+                g_buf.vertices.push_back(static_cast<float>(pts[static_cast<std::size_t>(k)].y));
+                g_buf.vertices.push_back(static_cast<float>(pts[static_cast<std::size_t>(k)].z));
+                g_buf.normals.push_back(static_cast<float>(fn.x));
+                g_buf.normals.push_back(static_cast<float>(fn.y));
+                g_buf.normals.push_back(static_cast<float>(fn.z));
+                g_buf.colors.push_back(tcol[0]);
+                g_buf.colors.push_back(tcol[1]);
+                g_buf.colors.push_back(tcol[2]);
+                g_buf.scalars.push_back(0.0f);
+                g_buf.indices.push_back(base_idx++);
+            }
+        }
+        studio::append_wire_edges(tool);
+
+        const double ms = std::chrono::duration<double, std::milli>(Clock::now() - t0).count();
+        const ddg::SurfaceTopology stopo = ddg::build_topology(base);
+        char jb[512];
+        std::snprintf(
+            jb, sizeof(jb),
+            "{\"mode\":\"csg\",\"interactive\":1,\"tool_active\":1,\"live_bool\":0,"
+            "\"compute_ms\":%.2f,\"vertices\":%zu,\"triangles\":%zu,\"exact\":1,\"manifold\":1,"
+            "\"euler_chi\":%lld,\"boundary_edges\":0,\"engine\":\"Object Transform Preview\","
+            "\"coord_bits\":26,\"ops\":%d,\"undo_depth\":%zu}",
+            ms, base.vertices.size(), base.triangles.size(),
+            static_cast<long long>(stopo.euler_characteristic), studio::g_csg_canvas.ops_count,
+            studio::g_csg_canvas.history.size());
+        g_buf.stats_json = jb;
+        return;
+    }
+
+    // Live exact b=26 Boolean preview without mutating canvas history yet
+    const ddg::SurfaceMesh& ma = studio::g_csg_canvas.mesh;
+    const geom::GridTransform xf =
+        geom::GridTransform::from_point_sets({&ma.vertices, &tool.vertices}, 0.85);
+    const mesh::TriMesh q_a = geom::quantize_mesh(ma.vertices, ma.triangles, xf).mesh;
+    const mesh::TriMesh q_b = geom::quantize_mesh(tool.vertices, tool.triangles, xf).mesh;
+
+    csg::BoolOp op = csg::BoolOp::Difference;
+    if (op_id == 0)
+        op = csg::BoolOp::Union;
+    else if (op_id == 1)
+        op = csg::BoolOp::Intersection;
+
+    csg::AutoBoolOptions opts;
+    opts.threads = 1;
+    const csg::SoupMesh res = csg::boolean_mesh_auto(q_a, q_b, op, false, false, opts);
+    const double ms = std::chrono::duration<double, std::milli>(Clock::now() - t0).count();
+    const mesh::TopologyReport topo = mesh::check_topology(res.triangles);
+
+    ddg::SurfaceMesh out;
+    out.vertices.resize(res.vertices.size());
+    for (std::size_t i = 0; i < res.vertices.size(); ++i) {
+        out.vertices[i] = geom::dequantize(res.vertices[i], xf);
+    }
+    out.triangles = res.triangles;
+    const ddg::SurfaceTopology stopo = ddg::build_topology(out);
+
+    g_buf.clear();
+    const std::array<float, 3> tcol =
+        (op_id == 0) ? std::array<float, 3>{0.22f, 0.88f, 0.58f}
+                     : ((op_id == 1) ? std::array<float, 3>{0.74f, 0.52f, 0.98f}
+                                     : std::array<float, 3>{0.98f, 0.52f, 0.26f});
+    std::vector<std::array<float, 3>> tri_rgb(out.triangles.size(), {0.25f, 0.65f, 0.98f});
+    for (std::size_t i = 0; i < res.tri_src.size() && i < tri_rgb.size(); ++i) {
+        if (res.tri_src[i] == 1) tri_rgb[i] = tcol;
+    }
+    emit_flat_surface(out, tri_rgb, true);
+
+    char jb[512];
+    std::snprintf(
+        jb, sizeof(jb),
+        "{\"mode\":\"csg\",\"interactive\":1,\"tool_active\":1,\"live_bool\":1,"
+        "\"compute_ms\":%.2f,\"vertices\":%zu,\"triangles\":%zu,\"exact\":1,\"manifold\":%d,"
+        "\"euler_chi\":%lld,\"boundary_edges\":%zu,\"engine\":\"Live Exact Preview b=26\","
+        "\"coord_bits\":26,\"ops\":%d,\"undo_depth\":%zu}",
+        ms, out.vertices.size(), out.triangles.size(), topo.ok() ? 1 : 0,
+        static_cast<long long>(stopo.euler_characteristic), stopo.boundary_loops.size(),
+        studio::g_csg_canvas.ops_count, studio::g_csg_canvas.history.size());
+    g_buf.stats_json = jb;
+}
+
+KRI_EXPORT void kri_demo_csg_commit_tool(int op_id, int shape_id, float tx, float ty, float tz,
+                                         float rx_deg, float ry_deg, float rz_deg, float scale) {
+    if (studio::g_csg_canvas.mesh.empty()) kri_demo_csg_canvas_reset(0);
+    const auto t0 = Clock::now();
+    const ddg::SurfaceMesh tool =
+        studio::make_transformed_tool(shape_id, tx, ty, tz, rx_deg, ry_deg, rz_deg, scale);
+
+    const ddg::SurfaceMesh& ma = studio::g_csg_canvas.mesh;
+    const geom::GridTransform xf =
+        geom::GridTransform::from_point_sets({&ma.vertices, &tool.vertices}, 0.85);
+    const mesh::TriMesh q_a = geom::quantize_mesh(ma.vertices, ma.triangles, xf).mesh;
+    const mesh::TriMesh q_b = geom::quantize_mesh(tool.vertices, tool.triangles, xf).mesh;
+
+    csg::BoolOp op = csg::BoolOp::Difference;
+    if (op_id == 0)
+        op = csg::BoolOp::Union;
+    else if (op_id == 1)
+        op = csg::BoolOp::Intersection;
+
+    csg::AutoBoolOptions opts;
+    opts.threads = 1;
+    const csg::SoupMesh res = csg::boolean_mesh_auto(q_a, q_b, op, false, false, opts);
+    if (!res.triangles.empty()) {
+        if (studio::g_csg_canvas.history.size() >= 18) {
+            studio::g_csg_canvas.history.erase(studio::g_csg_canvas.history.begin());
+        }
+        studio::g_csg_canvas.history.emplace_back(studio::g_csg_canvas.mesh,
+                                                  studio::g_csg_canvas.face_kind);
+        ddg::SurfaceMesh out;
+        out.vertices.resize(res.vertices.size());
+        for (std::size_t i = 0; i < res.vertices.size(); ++i) {
+            out.vertices[i] = geom::dequantize(res.vertices[i], xf);
+        }
+        out.triangles = res.triangles;
+        std::vector<std::uint8_t> fk(out.triangles.size(), 0);
+        const std::uint8_t tag = (op == csg::BoolOp::Union) ? 2 : 1;
+        for (std::size_t i = 0; i < res.tri_src.size() && i < fk.size(); ++i) {
+            if (res.tri_src[i] == 1) fk[i] = tag;
+        }
+        studio::g_csg_canvas.mesh = std::move(out);
+        studio::g_csg_canvas.face_kind = std::move(fk);
+        ++studio::g_csg_canvas.ops_count;
+        g_last_csg_surface = studio::g_csg_canvas.mesh;
+    }
+    const double ms = std::chrono::duration<double, std::milli>(Clock::now() - t0).count();
+    studio::emit_csg_canvas(ms);
 }
 
 KRI_EXPORT void kri_demo_arap_interactive_init(int mesh_id) {
