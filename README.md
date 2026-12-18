@@ -17,7 +17,7 @@
 
 **固定幅整数の厳密演算による、平面の側・向き・交差の判定です**（浮動小数点や許容誤差を使わない）。
 
-現在は **Phase 0–12（厳密ブール核・CUDA GPU・3D 凸包/Delaunay・疎線形ソルバ・DDG・点群再構成/修復/QEM・TDA/パーシステントホモロジー・ARAP/弾塑性 FEM/スカルプト・精密 CAD・Exact SDF/ACD、Lean 4 全 37/37 定理証明済）** を完了しています（`v0.5.0`）。
+現在は **Phase 0–13（厳密ブール核・CUDA GPU・3D 凸包/Delaunay・疎線形ソルバ・DDG・点群再構成/修復/QEM・TDA/パーシステントホモロジー・ARAP/弾塑性 FEM/スカルプト・精密 CAD・Exact SDF/ACD・厳密メッシュ圧縮コーデック KRMC・OBJ/STL/PLY/glTF I/O、Lean 4 全 37/37 定理証明済）** を完了しています（`v0.5.1`）。
 
 > **Live Browser Demo（ゼロインストール WASM + WebGL2）**: https://cetusk.github.io/Krisite/demo/
 > 3D ソリッドのクリック彫り込み／溶着 CSG・直接ドラッグ ARAP 変形・NSI 自動修復クレイ造形・3D Alpha Complex パーシステンスバーコード・Exact SDF プローブをブラウザ上でリアルタイム体験できます。
