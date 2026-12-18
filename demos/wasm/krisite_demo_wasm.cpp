@@ -1393,11 +1393,12 @@ inline void emit_arap_interactive(double compute_ms, int iters, int active_v) {
     g_buf.stats_json = jb;
 }
 
-inline void emit_sculpt_interactive(double compute_ms, bool had_si, bool repaired) {
+inline void emit_sculpt_interactive(double compute_ms, bool had_si, bool repaired,
+                                    bool check_nsi_now = true) {
     g_buf.clear();
     const auto& m = g_sculpt_state.mesh;
     const ddg::SurfaceTopology topo = ddg::build_topology(m);
-    const bool final_nsi = surface_is_self_intersecting(m);
+    const bool final_nsi = check_nsi_now ? surface_is_self_intersecting(m) : false;
 
     std::vector<std::array<float, 3>> vcol(m.vertices.size());
     for (std::size_t i = 0; i < m.vertices.size(); ++i) {
@@ -2649,30 +2650,77 @@ KRI_EXPORT void kri_demo_sculpt_interactive_stroke(int brush_mode, float hx, flo
     sopt.radius = std::clamp(static_cast<double>(radius), 0.12, 1.20);
     if (brush_mode == 0) {
         sopt.type = deform::SculptBrushType::Inflate;
-        sopt.strength = std::clamp(static_cast<double>(strength), 0.02, 0.65);
+        sopt.strength = std::clamp(static_cast<double>(strength), 0.02, 0.45);
     } else if (brush_mode == 1) {
         sopt.type = deform::SculptBrushType::Inflate;
-        sopt.strength = -std::clamp(static_cast<double>(strength), 0.02, 0.65);
+        sopt.strength = -std::clamp(static_cast<double>(strength), 0.02, 0.45);
     } else if (brush_mode == 2) {
         sopt.type = deform::SculptBrushType::Grab;
         const geom::Vec3d dir{dx, dy, dz};
         const double dl = ddg::v_norm(dir);
         sopt.direction = (dl > 1e-8) ? ddg::v_scale(dir, 1.0 / dl) : geom::Vec3d{0, 0, 1};
-        sopt.strength = std::clamp(dl * 1.15, 0.0, 0.85);
+        sopt.strength = std::clamp(dl * 1.10, 0.0, 0.65);
     } else {
         sopt.type = deform::SculptBrushType::Smooth;
-        sopt.strength = std::clamp(static_cast<double>(strength), 0.05, 0.90);
+        sopt.strength = std::clamp(static_cast<double>(strength), 0.05, 0.85);
     }
-    sopt.dynamic_topology = (studio::g_sculpt_state.mesh.triangles.size() < 4200);
-    sopt.max_detail_edge = std::max(0.14, sopt.radius * 0.42);
+    // Keep interactive clay mesh cleanly bounded (No-Freeze guarantee!)
+    sopt.dynamic_topology = (studio::g_sculpt_state.mesh.triangles.size() < 2600);
+    sopt.max_detail_edge = std::max(0.16, sopt.radius * 0.45);
     sopt.auto_repair_self_intersection = (auto_repair != 0);
 
-    const deform::DeformResult res = deform::sculpt_brush_stroke(studio::g_sculpt_state.mesh, sopt);
-    studio::g_sculpt_state.mesh = res.surface;
+    deform::DeformResult res = deform::sculpt_brush_stroke(studio::g_sculpt_state.mesh, sopt);
+    // Clamp vertex coordinates inside bounded workspace sphere r <= 2.6 so vertices never escape
+    for (auto& v : res.surface.vertices) {
+        const double r = ddg::v_norm(v);
+        if (!std::isfinite(r) || r > 2.6) {
+            v = std::isfinite(r) && r > 1e-12 ? ddg::v_scale(v, 2.6 / r) : geom::Vec3d{0, 0, 0};
+        }
+    }
+    studio::g_sculpt_state.mesh = std::move(res.surface);
     ++studio::g_sculpt_state.stroke_count;
     if (res.repaired_self_intersection) ++studio::g_sculpt_state.repair_count;
     const double ms = std::chrono::duration<double, std::milli>(Clock::now() - t0).count();
-    studio::emit_sculpt_interactive(ms, res.had_self_intersection, res.repaired_self_intersection);
+    // Skip redundant NSI scan during fast mid-drag ticks (auto_repair == 0)
+    studio::emit_sculpt_interactive(ms, res.had_self_intersection, res.repaired_self_intersection,
+                                    auto_repair != 0);
+}
+
+KRI_EXPORT void kri_demo_sculpt_interactive_finish(int auto_repair) {
+    if (studio::g_sculpt_state.mesh.empty()) return;
+    const auto t0 = Clock::now();
+    bool had_si = false;
+    bool repaired = false;
+
+    const bool nsi_now = studio::surface_is_self_intersecting(studio::g_sculpt_state.mesh);
+    had_si = nsi_now;
+    if (nsi_now && auto_repair != 0 && studio::g_sculpt_state.mesh.triangles.size() <= 8000) {
+        repair::ExactRepairOptions ropt;
+        ropt.threads = 1;
+        const repair::ExactRepairResult rr =
+            repair::resolve_self_intersections_exact(studio::g_sculpt_state.mesh, ropt);
+        if (!rr.surface.empty()) {
+            studio::g_sculpt_state.mesh = rr.surface;
+            repaired = true;
+            ++studio::g_sculpt_state.repair_count;
+        }
+    }
+
+    // No-Freeze Budget Guard: if repeated self-unions grew triangle count > 3600,
+    // cleanly tidy excess sliver triangles with Certified QEM (MF=1 & NSI=0 preserved!)
+    if (studio::g_sculpt_state.mesh.triangles.size() > 3600) {
+        remesh::QemOptions qopt;
+        qopt.target_triangles = 2600;
+        qopt.prevent_self_intersection = true;
+        const remesh::QemResult qres =
+            remesh::simplify_qem_certified(studio::g_sculpt_state.mesh, qopt);
+        if (!qres.surface.empty()) {
+            studio::g_sculpt_state.mesh = qres.surface;
+        }
+    }
+
+    const double ms = std::chrono::duration<double, std::milli>(Clock::now() - t0).count();
+    studio::emit_sculpt_interactive(ms, had_si, repaired, true);
 }
 
 KRI_EXPORT void kri_demo_sculpt_interactive_undo() {

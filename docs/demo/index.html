@@ -2185,7 +2185,7 @@
             if (state.def.sBrush !== 2) {
               M._kri_demo_sculpt_interactive_stroke(
                 state.def.sBrush, hit.point[0], hit.point[1], hit.point[2],
-                0, 0, 0, state.def.sRad2, state.def.sStr2, state.def.sRep, 1
+                0, 0, 0, state.def.sRad2, state.def.sStr2 * 0.65, 0, 1
               );
               sculptStrokeFirst = false;
               uploadBuffers();
@@ -2354,7 +2354,8 @@
       }
 
       if (activeTool === 'sculpt') {
-        if (now - lastToolTime < 28) return;
+        const scGap = Math.max(24, Math.min(100, (lastStats.compute_ms || 3) * 2.0));
+        if (now - lastToolTime < scGap) return;
         lastToolTime = now;
         if (state.def.sBrush === 2) {
           const ray = screenRay(e.clientX, e.clientY);
@@ -2364,7 +2365,7 @@
           if (Math.hypot(dvec[0], dvec[1], dvec[2]) > 0.025) {
             M._kri_demo_sculpt_interactive_stroke(
               2, sculptLastPt[0], sculptLastPt[1], sculptLastPt[2],
-              dvec[0], dvec[1], dvec[2], state.def.sRad2, state.def.sStr2, state.def.sRep, sculptStrokeFirst ? 1 : 0
+              dvec[0], dvec[1], dvec[2], state.def.sRad2, state.def.sStr2, 0, sculptStrokeFirst ? 1 : 0
             );
             sculptStrokeFirst = false;
             sculptLastPt = p;
@@ -2376,7 +2377,7 @@
           if (hit) {
             M._kri_demo_sculpt_interactive_stroke(
               state.def.sBrush, hit.point[0], hit.point[1], hit.point[2],
-              0, 0, 0, state.def.sRad2, state.def.sStr2 * 0.55, state.def.sRep, sculptStrokeFirst ? 1 : 0
+              0, 0, 0, state.def.sRad2, state.def.sStr2 * 0.45, 0, sculptStrokeFirst ? 1 : 0
             );
             sculptStrokeFirst = false;
             setCursorRing(hit.point, hit.normal, state.def.sRad2, [0.25, 0.92, 0.65, 0.95]);
@@ -2394,6 +2395,9 @@
           M._kri_demo_arap_interactive_drag(arapGrabV, p[0], p[1], p[2], state.def.grabR, 1);
           uploadBuffers();
         }
+      } else if (dragging && activeTool === 'sculpt' && M) {
+        M._kri_demo_sculpt_interactive_finish(state.def.sRep);
+        uploadBuffers();
       }
       dragging = false;
       activeTool = null;
