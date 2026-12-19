@@ -3498,6 +3498,247 @@ KRI_EXPORT int kri_demo_send_active_to(int target, int max_tris) {
     return 0;
 }
 
+// ===========================================================================
+// Mode 10 (Phase 14-16): Geo Lab — 3D Voronoi/CVT, Spectral/HKS, Dual Contouring & TetMesh
+// ===========================================================================
+namespace studio {
+
+int g_vor_sites_n = -1;
+int g_vor_cvt_iters = -1;
+voronoi::Voronoi3DResult g_vor_cache;
+double g_vor_cvt_e0 = 0.0, g_vor_cvt_e1 = 0.0;
+
+ddg::SurfaceMesh g_spec_mesh;
+spectral::SpectrumResult g_spec_cache;
+bool g_spec_ready = false;
+
+remesh::TetMeshResult g_tet_cache;
+int g_tet_res_cache = -1;
+
+inline std::array<float, 3> palette_color(std::size_t idx) noexcept {
+    static constexpr float kPal[12][3] = {
+        {0.28f, 0.72f, 0.96f}, {0.96f, 0.48f, 0.36f}, {0.34f, 0.85f, 0.56f}, {0.96f, 0.78f, 0.28f},
+        {0.68f, 0.52f, 0.96f}, {0.24f, 0.84f, 0.84f}, {0.96f, 0.44f, 0.68f}, {0.62f, 0.86f, 0.34f},
+        {0.94f, 0.62f, 0.26f}, {0.46f, 0.64f, 0.98f}, {0.86f, 0.46f, 0.88f}, {0.42f, 0.78f, 0.72f},
+    };
+    const auto& c = kPal[idx % 12u];
+    return {c[0], c[1], c[2]};
+}
+
+}  // namespace studio
+
+KRI_EXPORT void kri_demo_run_geolab(int sub, double p1, double p2, int p3) {
+    g_buf.clear();
+    const auto t0 = Clock::now();
+    char jb[768];
+
+    if (sub == 0) {
+        // 10a: 3D Clipped Voronoi / Lloyd CVT with interactive explosion
+        const int nsites = std::clamp(p3, 12, 48);
+        const int cvt_it = std::clamp(static_cast<int>(std::round(p2)), 0, 8);
+        const double explode = std::clamp(p1, 0.0, 0.75);
+
+        if (studio::g_vor_sites_n != nsites || studio::g_vor_cvt_iters != cvt_it) {
+            std::mt19937 rng(1417);
+            std::uniform_real_distribution<double> uni(-0.92, 0.92);
+            std::vector<geom::Vec3d> sites(static_cast<std::size_t>(nsites));
+            for (auto& s : sites) s = {uni(rng), uni(rng), uni(rng)};
+            const geom::Vec3d bmin{-1.0, -1.0, -1.0}, bmax{1.0, 1.0, 1.0};
+            if (cvt_it > 0) {
+                auto cvt = voronoi::lloyd_cvt_3d(sites, bmin, bmax, cvt_it);
+                studio::g_vor_cache = std::move(cvt.diagram);
+                studio::g_vor_cvt_e0 =
+                    cvt.energy_history.empty() ? 0.0 : cvt.energy_history.front();
+                studio::g_vor_cvt_e1 = cvt.energy_history.empty() ? 0.0 : cvt.energy_history.back();
+            } else {
+                studio::g_vor_cache = voronoi::compute_voronoi_3d(sites, bmin, bmax);
+                studio::g_vor_cvt_e0 = studio::g_vor_cvt_e1 = 0.0;
+            }
+            studio::g_vor_sites_n = nsites;
+            studio::g_vor_cvt_iters = cvt_it;
+        }
+
+        ddg::SurfaceMesh combined;
+        std::vector<std::array<float, 3>> tri_rgb;
+        std::size_t valid_cells = 0;
+        for (std::size_t ci = 0; ci < studio::g_vor_cache.cells.size(); ++ci) {
+            const auto& cell = studio::g_vor_cache.cells[ci];
+            if (cell.empty()) continue;
+            ++valid_cells;
+            double vol = 0.0;
+            geom::Vec3d cen{0, 0, 0};
+            cell.volume_and_centroid(vol, cen);
+            const auto cm = cell.to_surface_mesh();
+            const auto base = static_cast<std::uint32_t>(combined.vertices.size());
+            const auto col = studio::palette_color(ci);
+            for (const auto& v : cm.vertices) {
+                combined.vertices.push_back(
+                    {v.x + explode * cen.x, v.y + explode * cen.y, v.z + explode * cen.z});
+            }
+            for (const auto& t : cm.triangles) {
+                combined.triangles.push_back({base + t[0], base + t[1], base + t[2]});
+                tri_rgb.push_back(col);
+            }
+        }
+        emit_flat_surface(combined, tri_rgb, true);
+        const double ms = std::chrono::duration<double, std::milli>(Clock::now() - t0).count();
+        std::snprintf(jb, sizeof(jb),
+                      "{\"mode\":\"geolab\",\"sub\":0,\"compute_ms\":%.2f,\"cells\":%zu,"
+                      "\"triangles\":%zu,\"volume\":%.6f,\"vol_err\":%.2e,\"cvt_iters\":%d}",
+                      ms, valid_cells, combined.triangles.size(), studio::g_vor_cache.total_volume,
+                      std::fabs(studio::g_vor_cache.total_volume - 8.0), cvt_it);
+    } else if (sub == 1) {
+        // 10b: Laplace-Beltrami Spectral Eigenmodes & HKS on Torus
+        if (!studio::g_spec_ready) {
+            studio::g_spec_mesh = make_torus(0.95, 0.36, 36, 20);
+            studio::g_spec_cache =
+                spectral::compute_laplace_beltrami_spectrum(studio::g_spec_mesh, 10, 28);
+            studio::g_spec_ready = studio::g_spec_cache.ok;
+        }
+        const int mode_k = std::clamp(p3, 0, 9);
+        const double time_t = std::clamp(p1, 0.05, 2.0);
+        std::vector<double> field;
+        double eval_k = 0.0;
+        if (mode_k == 0) {
+            field = spectral::compute_hks(studio::g_spec_cache, time_t);
+            eval_k = (studio::g_spec_cache.eigenvalues.size() > 1)
+                         ? studio::g_spec_cache.eigenvalues[1]
+                         : 0.0;
+        } else {
+            const auto idx = std::min(static_cast<std::size_t>(mode_k),
+                                      studio::g_spec_cache.eigenvalues.size() - 1);
+            field = studio::g_spec_cache.eigenvectors[idx];
+            eval_k = studio::g_spec_cache.eigenvalues[idx];
+        }
+        double fmin = field[0], fmax = field[0];
+        for (double v : field) {
+            if (v < fmin) fmin = v;
+            if (v > fmax) fmax = v;
+        }
+        const double inv = (fmax - fmin > 1e-18) ? (1.0 / (fmax - fmin)) : 0.0;
+        std::vector<std::array<float, 3>> vrgb(field.size());
+        std::vector<float> sc(field.size());
+        for (std::size_t i = 0; i < field.size(); ++i) {
+            const float u = static_cast<float>((field[i] - fmin) * inv);
+            sc[i] = u;
+            // Coolwarm diverging / plasma colormap
+            if (mode_k == 0) {
+                vrgb[i] = {std::min(1.0f, 0.15f + 1.15f * u), std::min(1.0f, 0.18f + 0.72f * u * u),
+                           std::max(0.10f, 0.85f - 0.70f * u)};
+            } else {
+                vrgb[i] = {0.18f + 0.78f * u, 0.25f + 0.55f * (1.0f - std::fabs(2.0f * u - 1.0f)),
+                           0.92f - 0.72f * u};
+            }
+        }
+        studio::emit_smooth_surface_colored(studio::g_spec_mesh, vrgb, sc, false);
+        const double ms = std::chrono::duration<double, std::milli>(Clock::now() - t0).count();
+        std::snprintf(jb, sizeof(jb),
+                      "{\"mode\":\"geolab\",\"sub\":1,\"compute_ms\":%.2f,\"vertices\":%zu,"
+                      "\"triangles\":%zu,\"mode_k\":%d,\"eigenvalue\":%.4f,\"hks_t\":%.2f}",
+                      ms, studio::g_spec_mesh.vertices.size(), studio::g_spec_mesh.triangles.size(),
+                      mode_k, eval_k, time_t);
+    } else if (sub == 2) {
+        // 10c: Sharp-Feature Dual Contouring (QEF) vs Loop Subdivision
+        const int variant = (p3 == 1) ? 1 : 0;
+        ddg::SurfaceMesh m;
+        if (variant == 0) {
+            const int res = std::clamp(static_cast<int>(std::round(p1)), 10, 22);
+            const double hs = 0.82;
+            const double sr = 1.02;
+            auto csg_sdf = [&](const geom::Vec3d& q) noexcept -> double {
+                const double qx = std::fabs(q.x) - hs;
+                const double qy = std::fabs(q.y) - hs;
+                const double qz = std::fabs(q.z) - hs;
+                const double d_box = std::sqrt(std::max(qx, 0.0) * std::max(qx, 0.0) +
+                                               std::max(qy, 0.0) * std::max(qy, 0.0) +
+                                               std::max(qz, 0.0) * std::max(qz, 0.0)) +
+                                     std::min(std::max({qx, qy, qz}), 0.0);
+                const double d_sph =
+                    std::sqrt((q.x - 0.45) * (q.x - 0.45) + (q.y - 0.45) * (q.y - 0.45) +
+                              (q.z - 0.45) * (q.z - 0.45)) -
+                    sr;
+                return std::max(d_box, -d_sph);
+            };
+            auto csg_grad = [&](const geom::Vec3d& q) noexcept -> geom::Vec3d {
+                const double e = 1e-4;
+                return {csg_sdf({q.x + e, q.y, q.z}) - csg_sdf({q.x - e, q.y, q.z}),
+                        csg_sdf({q.x, q.y + e, q.z}) - csg_sdf({q.x, q.y - e, q.z}),
+                        csg_sdf({q.x, q.y, q.z + e}) - csg_sdf({q.x, q.y, q.z - e})};
+            };
+            remesh::DualContourOptions opt;
+            opt.bmin = {-1.25, -1.25, -1.25};
+            opt.bmax = {1.25, 1.25, 1.25};
+            opt.nx = opt.ny = opt.nz = res;
+            m = remesh::extract_isosurface_dual_contouring(csg_sdf, csg_grad, opt);
+        } else {
+            const int lv = std::clamp(static_cast<int>(std::round(p2)), 1, 3);
+            const ddg::SurfaceMesh cage = make_box(1.5, 1.2, 1.0);
+            m = cad::subdivide_loop(cage, lv);
+        }
+        std::vector<std::array<float, 3>> trgb(
+            m.triangles.size(), variant == 0 ? std::array<float, 3>{0.26f, 0.78f, 0.96f}
+                                             : std::array<float, 3>{0.38f, 0.86f, 0.62f});
+        emit_flat_surface(m, trgb, true);
+        const bool mf = mesh::check_topology(m.triangles).ok();
+        const double ms = std::chrono::duration<double, std::milli>(Clock::now() - t0).count();
+        std::snprintf(jb, sizeof(jb),
+                      "{\"mode\":\"geolab\",\"sub\":2,\"compute_ms\":%.2f,\"variant\":%d,"
+                      "\"vertices\":%zu,\"triangles\":%zu,\"manifold\":%d}",
+                      ms, variant, m.vertices.size(), m.triangles.size(), mf ? 1 : 0);
+    } else {
+        // 10d: Volumetric 3D Tetrahedral Mesh Slice of Non-Convex Torus
+        const int gres = std::clamp(p3, 5, 9);
+        const double slice_x = std::clamp(p1, -1.2, 1.2);
+        if (studio::g_tet_res_cache != gres || !studio::g_tet_cache.ok) {
+            const ddg::SurfaceMesh tor = make_torus(0.95, 0.38, 22, 14);
+            remesh::TetMeshOptions topt;
+            topt.interior_grid_res = gres;
+            studio::g_tet_cache = remesh::tetrahedralize_closed_mesh(tor, topt);
+            studio::g_tet_res_cache = gres;
+        }
+        ddg::SurfaceMesh vis;
+        std::vector<std::array<float, 3>> trgb;
+        const double shrink = 0.84;
+        std::size_t shown_tets = 0;
+        for (const auto& t : studio::g_tet_cache.tets) {
+            const geom::Vec3d& p0 = studio::g_tet_cache.vertices[t[0]];
+            const geom::Vec3d& p1v = studio::g_tet_cache.vertices[t[1]];
+            const geom::Vec3d& p2v = studio::g_tet_cache.vertices[t[2]];
+            const geom::Vec3d& p3v = studio::g_tet_cache.vertices[t[3]];
+            const geom::Vec3d cen{0.25 * (p0.x + p1v.x + p2v.x + p3v.x),
+                                  0.25 * (p0.y + p1v.y + p2v.y + p3v.y),
+                                  0.25 * (p0.z + p1v.z + p2v.z + p3v.z)};
+            if (cen.x > slice_x) continue;
+            ++shown_tets;
+            const auto base = static_cast<std::uint32_t>(vis.vertices.size());
+            auto sh = [&](const geom::Vec3d& p) {
+                return geom::Vec3d{cen.x + shrink * (p.x - cen.x), cen.y + shrink * (p.y - cen.y),
+                                   cen.z + shrink * (p.z - cen.z)};
+            };
+            vis.vertices.push_back(sh(p0));
+            vis.vertices.push_back(sh(p1v));
+            vis.vertices.push_back(sh(p2v));
+            vis.vertices.push_back(sh(p3v));
+            // Outward CCW faces of positively oriented tet (0,1,2,3)
+            vis.triangles.push_back({base + 0, base + 2, base + 1});
+            vis.triangles.push_back({base + 0, base + 1, base + 3});
+            vis.triangles.push_back({base + 1, base + 2, base + 3});
+            vis.triangles.push_back({base + 2, base + 0, base + 3});
+            const float u = static_cast<float>(std::clamp((cen.z + 0.4) / 0.8, 0.0, 1.0));
+            const std::array<float, 3> col{0.25f + 0.65f * u, 0.72f - 0.20f * u, 0.94f - 0.55f * u};
+            for (int f = 0; f < 4; ++f) trgb.push_back(col);
+        }
+        emit_flat_surface(vis, trgb, true);
+        const double ms = std::chrono::duration<double, std::milli>(Clock::now() - t0).count();
+        std::snprintf(jb, sizeof(jb),
+                      "{\"mode\":\"geolab\",\"sub\":3,\"compute_ms\":%.2f,\"total_tets\":%zu,"
+                      "\"shown_tets\":%zu,\"volume\":%.4f,\"triangles\":%zu}",
+                      ms, studio::g_tet_cache.tets.size(), shown_tets,
+                      studio::g_tet_cache.total_volume, vis.triangles.size());
+    }
+    g_buf.stats_json = jb;
+}
+
 KRI_EXPORT const char* kri_demo_stats_json() {
     return g_buf.stats_json.c_str();
 }

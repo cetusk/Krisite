@@ -141,8 +141,8 @@ Krisite は機能を総合計算幾何エンジンへ拡張しても、**MIT ラ
   - Tutte / LSCM / ARAP-UV パラメータ化、Laplace–Beltrami 固有関数・HKS/WKS 形状記述子、厳密最短測地経路、Mean Curvature Flow スケルトン、剛体 ICP 位置合わせ
 - **Phase 16（パラメトリック曲線曲面・細分割・シャープ特徴抽出・境界適合四面体 — 完了）**:
   - NURBS / B-Spline 曲線曲面、Loop / Catmull-Clark 細分割曲面、QEF Dual Contouring、境界適合 3D 四面体メッシュ生成
-- **Phase 17（全面統合 & `v0.6.0`）**:
-  - Phase 9–16 全機能の C11 ABI / Python / Live Studio 露出、属性（UV/法線/カラー）の通貫保持、PyPI wheel 公開
+- **Phase 17（全面統合 & `v0.6.0` — 完了）**:
+  - Phase 14–16 全機能の C11 ABI / Python / 10 モード Live Studio（`10. Geo Lab`）・全 16 エンジン総合ベンチマークへ統合完了。
 
 ---
 

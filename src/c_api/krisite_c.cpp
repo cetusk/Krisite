@@ -1,4 +1,4 @@
-// Krisite — C ABI 実装（Phase 0-13 / v0.5.2）
+// Krisite — C ABI 実装（Phase 0-17 / v0.6.0）
 #include "krisite/krisite_c.h"
 
 #include <algorithm>
@@ -150,7 +150,7 @@ krisite::geom::PlaneD plane_from_world_point_normal(const krisite::geom::GridTra
 extern "C" {
 
 KRISITE_C_API const char* krisite_version(void) {
-    return "0.5.2";
+    return "0.6.0";
 }
 
 KRISITE_C_API int krisite_coord_bits(void) {
@@ -761,6 +761,328 @@ KRISITE_C_API int krisite_mesh_heat_geodesics(const krisite_mesh_t* mesh, uint32
         return 0;
     } catch (...) {
         set_error("krisite_mesh_heat_geodesics: unknown exception");
+        return 0;
+    }
+}
+
+/* ---- Phase 14-16: Bounding/GJK-EPA/Minkowski, UV, Spectral/HKS, Subdiv, MCF, ICP & TetMesh ----
+ */
+
+KRISITE_C_API int krisite_mesh_bounding_sphere(const krisite_mesh_t* mesh, double out_center_xyz[3],
+                                               double* out_radius) {
+    clear_error();
+    try {
+        if (mesh == nullptr || mesh->world_vertices.empty() || out_center_xyz == nullptr ||
+            out_radius == nullptr) {
+            set_error("krisite_mesh_bounding_sphere: invalid arguments");
+            return 0;
+        }
+        const auto s = krisite::collision::minimum_enclosing_sphere(mesh->world_vertices);
+        out_center_xyz[0] = s.center.x;
+        out_center_xyz[1] = s.center.y;
+        out_center_xyz[2] = s.center.z;
+        *out_radius = s.radius;
+        return 1;
+    } catch (const std::exception& e) {
+        set_error(e.what());
+        return 0;
+    } catch (...) {
+        set_error("krisite_mesh_bounding_sphere: unknown exception");
+        return 0;
+    }
+}
+
+KRISITE_C_API int krisite_mesh_obb(const krisite_mesh_t* mesh, double out_center_xyz[3],
+                                   double out_axes_9[9], double out_half_extents_3[3]) {
+    clear_error();
+    try {
+        if (mesh == nullptr || mesh->world_vertices.empty() || out_center_xyz == nullptr ||
+            out_axes_9 == nullptr || out_half_extents_3 == nullptr) {
+            set_error("krisite_mesh_obb: invalid arguments");
+            return 0;
+        }
+        const auto obb = krisite::collision::compute_obb(mesh->world_vertices);
+        out_center_xyz[0] = obb.center.x;
+        out_center_xyz[1] = obb.center.y;
+        out_center_xyz[2] = obb.center.z;
+        for (int i = 0; i < 3; ++i) {
+            out_axes_9[3 * i + 0] = obb.axes[static_cast<std::size_t>(i)].x;
+            out_axes_9[3 * i + 1] = obb.axes[static_cast<std::size_t>(i)].y;
+            out_axes_9[3 * i + 2] = obb.axes[static_cast<std::size_t>(i)].z;
+        }
+        out_half_extents_3[0] = obb.half_extents.x;
+        out_half_extents_3[1] = obb.half_extents.y;
+        out_half_extents_3[2] = obb.half_extents.z;
+        return 1;
+    } catch (const std::exception& e) {
+        set_error(e.what());
+        return 0;
+    } catch (...) {
+        set_error("krisite_mesh_obb: unknown exception");
+        return 0;
+    }
+}
+
+KRISITE_C_API int krisite_gjk_epa(const krisite_mesh_t* a, const krisite_mesh_t* b,
+                                  int* out_intersecting, double* out_dist_or_pen,
+                                  double out_normal_xyz[3], double out_closest_a_xyz[3],
+                                  double out_closest_b_xyz[3]) {
+    clear_error();
+    try {
+        if (a == nullptr || b == nullptr || a->world_vertices.empty() ||
+            b->world_vertices.empty() || out_intersecting == nullptr ||
+            out_dist_or_pen == nullptr) {
+            set_error("krisite_gjk_epa: invalid arguments");
+            return 0;
+        }
+        const auto r = krisite::collision::gjk_epa_convex(a->world_vertices, b->world_vertices);
+        *out_intersecting = r.intersecting ? 1 : 0;
+        *out_dist_or_pen = r.intersecting ? r.penetration_depth : r.distance;
+        if (out_normal_xyz != nullptr) {
+            out_normal_xyz[0] = r.normal.x;
+            out_normal_xyz[1] = r.normal.y;
+            out_normal_xyz[2] = r.normal.z;
+        }
+        if (out_closest_a_xyz != nullptr) {
+            out_closest_a_xyz[0] = r.closest_a.x;
+            out_closest_a_xyz[1] = r.closest_a.y;
+            out_closest_a_xyz[2] = r.closest_a.z;
+        }
+        if (out_closest_b_xyz != nullptr) {
+            out_closest_b_xyz[0] = r.closest_b.x;
+            out_closest_b_xyz[1] = r.closest_b.y;
+            out_closest_b_xyz[2] = r.closest_b.z;
+        }
+        return 1;
+    } catch (const std::exception& e) {
+        set_error(e.what());
+        return 0;
+    } catch (...) {
+        set_error("krisite_gjk_epa: unknown exception");
+        return 0;
+    }
+}
+
+KRISITE_C_API krisite_mesh_t* krisite_minkowski_sum(const krisite_mesh_t* a,
+                                                    const krisite_mesh_t* b) {
+    clear_error();
+    try {
+        if (a == nullptr || b == nullptr || a->world_vertices.empty() ||
+            b->world_vertices.empty()) {
+            set_error("krisite_minkowski_sum: invalid arguments");
+            return nullptr;
+        }
+        auto s = krisite::collision::minkowski_sum_convex(a->world_vertices, b->world_vertices);
+        if (s.empty()) {
+            set_error("krisite_minkowski_sum: degenerate result");
+            return nullptr;
+        }
+        return krisite_mesh::from_surface(std::move(s)).release();
+    } catch (const std::exception& e) {
+        set_error(e.what());
+        return nullptr;
+    } catch (...) {
+        set_error("krisite_minkowski_sum: unknown exception");
+        return nullptr;
+    }
+}
+
+KRISITE_C_API int krisite_mesh_parameterize_uv(const krisite_mesh_t* mesh, int method,
+                                               double* out_uv_2v, size_t max_vertices) {
+    clear_error();
+    try {
+        if (mesh == nullptr || mesh->triangles.empty() || out_uv_2v == nullptr ||
+            max_vertices < mesh->world_vertices.size()) {
+            set_error("krisite_mesh_parameterize_uv: invalid arguments");
+            return 0;
+        }
+        const auto surf = mesh->to_surface();
+        krisite::param::UvParamResult r;
+        if (method == 0) {
+            r = krisite::param::parameterize_tutte_disk(surf, false);
+        } else if (method == 1) {
+            r = krisite::param::parameterize_lscm(surf);
+        } else {
+            r = krisite::param::parameterize_arap_uv(surf, 10);
+        }
+        if (!r.ok || r.uvs.size() != mesh->world_vertices.size()) {
+            set_error(
+                "krisite_mesh_parameterize_uv: parameterization failed (needs open boundary)");
+            return 0;
+        }
+        for (size_t i = 0; i < r.uvs.size(); ++i) {
+            out_uv_2v[2 * i + 0] = r.uvs[i].u;
+            out_uv_2v[2 * i + 1] = r.uvs[i].v;
+        }
+        return 1;
+    } catch (const std::exception& e) {
+        set_error(e.what());
+        return 0;
+    } catch (...) {
+        set_error("krisite_mesh_parameterize_uv: unknown exception");
+        return 0;
+    }
+}
+
+KRISITE_C_API int krisite_mesh_laplace_eigenvalues(const krisite_mesh_t* mesh, size_t num_modes,
+                                                   double* out_evals) {
+    clear_error();
+    try {
+        if (mesh == nullptr || mesh->triangles.empty() || num_modes == 0 || out_evals == nullptr ||
+            num_modes > mesh->world_vertices.size()) {
+            set_error("krisite_mesh_laplace_eigenvalues: invalid arguments");
+            return 0;
+        }
+        const auto sp =
+            krisite::spectral::compute_laplace_beltrami_spectrum(mesh->to_surface(), num_modes);
+        if (!sp.ok || sp.eigenvalues.size() < num_modes) {
+            set_error("krisite_mesh_laplace_eigenvalues: eigensolve failed");
+            return 0;
+        }
+        std::memcpy(out_evals, sp.eigenvalues.data(), num_modes * sizeof(double));
+        return 1;
+    } catch (const std::exception& e) {
+        set_error(e.what());
+        return 0;
+    } catch (...) {
+        set_error("krisite_mesh_laplace_eigenvalues: unknown exception");
+        return 0;
+    }
+}
+
+KRISITE_C_API int krisite_mesh_hks(const krisite_mesh_t* mesh, size_t num_modes, double time_t,
+                                   double* out_hks, size_t max_vertices) {
+    clear_error();
+    try {
+        if (mesh == nullptr || mesh->triangles.empty() || num_modes == 0 || out_hks == nullptr ||
+            max_vertices < mesh->world_vertices.size()) {
+            set_error("krisite_mesh_hks: invalid arguments");
+            return 0;
+        }
+        const auto sp =
+            krisite::spectral::compute_laplace_beltrami_spectrum(mesh->to_surface(), num_modes);
+        if (!sp.ok) {
+            set_error("krisite_mesh_hks: spectrum failed");
+            return 0;
+        }
+        const auto h = krisite::spectral::compute_hks(sp, time_t);
+        if (h.size() != mesh->world_vertices.size()) return 0;
+        std::memcpy(out_hks, h.data(), h.size() * sizeof(double));
+        return 1;
+    } catch (const std::exception& e) {
+        set_error(e.what());
+        return 0;
+    } catch (...) {
+        set_error("krisite_mesh_hks: unknown exception");
+        return 0;
+    }
+}
+
+KRISITE_C_API krisite_mesh_t* krisite_mesh_subdivide_loop(const krisite_mesh_t* mesh, int levels) {
+    clear_error();
+    try {
+        if (mesh == nullptr || mesh->triangles.empty()) {
+            set_error("krisite_mesh_subdivide_loop: invalid mesh");
+            return nullptr;
+        }
+        auto s = krisite::cad::subdivide_loop(mesh->to_surface(), levels);
+        return krisite_mesh::from_surface(std::move(s)).release();
+    } catch (const std::exception& e) {
+        set_error(e.what());
+        return nullptr;
+    } catch (...) {
+        set_error("krisite_mesh_subdivide_loop: unknown exception");
+        return nullptr;
+    }
+}
+
+KRISITE_C_API krisite_mesh_t* krisite_mesh_mcf_skeleton(const krisite_mesh_t* mesh,
+                                                        int iterations) {
+    clear_error();
+    try {
+        if (mesh == nullptr || mesh->triangles.empty()) {
+            set_error("krisite_mesh_mcf_skeleton: invalid mesh");
+            return nullptr;
+        }
+        auto r = krisite::spectral::compute_mcf_skeleton(mesh->to_surface(), iterations);
+        if (!r.ok) {
+            set_error("krisite_mesh_mcf_skeleton: failed");
+            return nullptr;
+        }
+        return krisite_mesh::from_surface(std::move(r.contracted_mesh)).release();
+    } catch (const std::exception& e) {
+        set_error(e.what());
+        return nullptr;
+    } catch (...) {
+        set_error("krisite_mesh_mcf_skeleton: unknown exception");
+        return nullptr;
+    }
+}
+
+KRISITE_C_API int krisite_icp_rigid(const double* src_xyz, size_t src_count, const double* dst_xyz,
+                                    size_t dst_count, double out_rot_9[9], double out_trans_3[3],
+                                    double* out_rms) {
+    clear_error();
+    try {
+        if (src_xyz == nullptr || dst_xyz == nullptr || src_count == 0 || dst_count == 0 ||
+            out_rot_9 == nullptr || out_trans_3 == nullptr || out_rms == nullptr) {
+            set_error("krisite_icp_rigid: invalid arguments");
+            return 0;
+        }
+        std::vector<krisite::geom::Vec3d> s(src_count), d(dst_count);
+        for (size_t i = 0; i < src_count; ++i) {
+            s[i] = {src_xyz[3 * i + 0], src_xyz[3 * i + 1], src_xyz[3 * i + 2]};
+        }
+        for (size_t i = 0; i < dst_count; ++i) {
+            d[i] = {dst_xyz[3 * i + 0], dst_xyz[3 * i + 1], dst_xyz[3 * i + 2]};
+        }
+        const auto r = krisite::spectral::align_icp_rigid(s, d);
+        if (!r.ok) {
+            set_error("krisite_icp_rigid: failed");
+            return 0;
+        }
+        for (int row = 0; row < 3; ++row)
+            for (int col = 0; col < 3; ++col) out_rot_9[3 * row + col] = r.rotation.m[row][col];
+        out_trans_3[0] = r.translation.x;
+        out_trans_3[1] = r.translation.y;
+        out_trans_3[2] = r.translation.z;
+        *out_rms = r.rms_error;
+        return 1;
+    } catch (const std::exception& e) {
+        set_error(e.what());
+        return 0;
+    } catch (...) {
+        set_error("krisite_icp_rigid: unknown exception");
+        return 0;
+    }
+}
+
+KRISITE_C_API int krisite_mesh_tetrahedralize(const krisite_mesh_t* mesh, int grid_res,
+                                              size_t* out_vert_count, size_t* out_tet_count,
+                                              double* out_total_volume) {
+    clear_error();
+    try {
+        if (mesh == nullptr || mesh->triangles.empty() || out_vert_count == nullptr ||
+            out_tet_count == nullptr || out_total_volume == nullptr) {
+            set_error("krisite_mesh_tetrahedralize: invalid arguments");
+            return 0;
+        }
+        krisite::remesh::TetMeshOptions opt;
+        opt.interior_grid_res = (grid_res > 0) ? grid_res : 6;
+        const auto r = krisite::remesh::tetrahedralize_closed_mesh(mesh->to_surface(), opt);
+        if (!r.ok) {
+            set_error("krisite_mesh_tetrahedralize: failed");
+            return 0;
+        }
+        *out_vert_count = r.vertices.size();
+        *out_tet_count = r.tets.size();
+        *out_total_volume = r.total_volume;
+        return 1;
+    } catch (const std::exception& e) {
+        set_error(e.what());
+        return 0;
+    } catch (...) {
+        set_error("krisite_mesh_tetrahedralize: unknown exception");
         return 0;
     }
 }

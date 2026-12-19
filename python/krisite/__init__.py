@@ -14,7 +14,7 @@ import sys
 from pathlib import Path
 from typing import Iterable, List, Optional, Sequence, Tuple, Union
 
-__version__ = "0.5.2"
+__version__ = "0.6.0"
 
 OP_UNION = 0
 OP_INTERSECTION = 1
@@ -173,6 +173,36 @@ def _configure_signatures(lib: ctypes.CDLL) -> None:
     lib.krisite_mesh_heat_geodesics.argtypes = [c_void_p, c_uint32, c_double_p, c_size_t]
     lib.krisite_mesh_heat_geodesics.restype = c_int
 
+    # Phase 14-16: Bounding/GJK-EPA/Minkowski, UV, Spectral/HKS, Subdiv, MCF, ICP & TetMesh
+    lib.krisite_mesh_bounding_sphere.argtypes = [c_void_p, c_double_p, c_double_p]
+    lib.krisite_mesh_bounding_sphere.restype = c_int
+    lib.krisite_mesh_obb.argtypes = [c_void_p, c_double_p, c_double_p, c_double_p]
+    lib.krisite_mesh_obb.restype = c_int
+    lib.krisite_gjk_epa.argtypes = [
+        c_void_p, c_void_p, ctypes.POINTER(c_int), c_double_p, c_double_p, c_double_p, c_double_p
+    ]
+    lib.krisite_gjk_epa.restype = c_int
+    lib.krisite_minkowski_sum.argtypes = [c_void_p, c_void_p]
+    lib.krisite_minkowski_sum.restype = c_void_p
+    lib.krisite_mesh_parameterize_uv.argtypes = [c_void_p, c_int, c_double_p, c_size_t]
+    lib.krisite_mesh_parameterize_uv.restype = c_int
+    lib.krisite_mesh_laplace_eigenvalues.argtypes = [c_void_p, c_size_t, c_double_p]
+    lib.krisite_mesh_laplace_eigenvalues.restype = c_int
+    lib.krisite_mesh_hks.argtypes = [c_void_p, c_size_t, c_double, c_double_p, c_size_t]
+    lib.krisite_mesh_hks.restype = c_int
+    lib.krisite_mesh_subdivide_loop.argtypes = [c_void_p, c_int]
+    lib.krisite_mesh_subdivide_loop.restype = c_void_p
+    lib.krisite_mesh_mcf_skeleton.argtypes = [c_void_p, c_int]
+    lib.krisite_mesh_mcf_skeleton.restype = c_void_p
+    lib.krisite_icp_rigid.argtypes = [
+        c_double_p, c_size_t, c_double_p, c_size_t, c_double_p, c_double_p, c_double_p
+    ]
+    lib.krisite_icp_rigid.restype = c_int
+    lib.krisite_mesh_tetrahedralize.argtypes = [
+        c_void_p, c_int, ctypes.POINTER(c_size_t), ctypes.POINTER(c_size_t), c_double_p
+    ]
+    lib.krisite_mesh_tetrahedralize.restype = c_int
+
 
 _LIB: Optional[ctypes.CDLL] = None
 
@@ -209,6 +239,63 @@ def convex_hull(points: Sequence[Sequence[float]]) -> "Mesh":
         p_flat[3 * i + 1] = float(p[1])
         p_flat[3 * i + 2] = float(p[2])
     return Mesh(_lib().krisite_convex_hull_3d(p_flat, n))
+
+
+def gjk_epa(mesh_a: "Mesh", mesh_b: "Mesh") -> dict:
+    """Compute GJK shortest distance or EPA penetration depth between two convex meshes."""
+    inter = ctypes.c_int(0)
+    dist = ctypes.c_double(0.0)
+    norm = (ctypes.c_double * 3)()
+    ca = (ctypes.c_double * 3)()
+    cb = (ctypes.c_double * 3)()
+    ok = _lib().krisite_gjk_epa(
+        mesh_a._handle, mesh_b._handle, ctypes.byref(inter), ctypes.byref(dist), norm, ca, cb
+    )
+    if not ok:
+        raise RuntimeError(f"Krisite GJK/EPA failed: {_last_error()}")
+    is_hit = bool(inter.value)
+    return {
+        "intersecting": is_hit,
+        "distance": 0.0 if is_hit else float(dist.value),
+        "penetration_depth": float(dist.value) if is_hit else 0.0,
+        "normal": (float(norm[0]), float(norm[1]), float(norm[2])),
+        "closest_a": (float(ca[0]), float(ca[1]), float(ca[2])),
+        "closest_b": (float(cb[0]), float(cb[1]), float(cb[2])),
+    }
+
+
+def minkowski_sum(mesh_a: "Mesh", mesh_b: "Mesh") -> "Mesh":
+    """Compute the exact convex Minkowski sum A (+) B (guaranteed MF=1 / chi=2)."""
+    return Mesh(_lib().krisite_minkowski_sum(mesh_a._handle, mesh_b._handle))
+
+
+def icp_rigid(
+    source_points: Sequence[Sequence[float]], target_points: Sequence[Sequence[float]]
+) -> dict:
+    """PCA-initialized Kabsch rigid ICP registration (source -> target)."""
+    ns = len(source_points)
+    nt = len(target_points)
+    s_flat = (ctypes.c_double * (3 * ns))()
+    for i, p in enumerate(source_points):
+        s_flat[3 * i + 0], s_flat[3 * i + 1], s_flat[3 * i + 2] = float(p[0]), float(p[1]), float(p[2])
+    t_flat = (ctypes.c_double * (3 * nt))()
+    for i, p in enumerate(target_points):
+        t_flat[3 * i + 0], t_flat[3 * i + 1], t_flat[3 * i + 2] = float(p[0]), float(p[1]), float(p[2])
+    rot = (ctypes.c_double * 9)()
+    trans = (ctypes.c_double * 3)()
+    rms = ctypes.c_double(0.0)
+    ok = _lib().krisite_icp_rigid(s_flat, ns, t_flat, nt, rot, trans, ctypes.byref(rms))
+    if not ok:
+        raise RuntimeError(f"Krisite ICP failed: {_last_error()}")
+    return {
+        "rotation": [
+            (float(rot[0]), float(rot[1]), float(rot[2])),
+            (float(rot[3]), float(rot[4]), float(rot[5])),
+            (float(rot[6]), float(rot[7]), float(rot[8])),
+        ],
+        "translation": (float(trans[0]), float(trans[1]), float(trans[2])),
+        "rms_error": float(rms.value),
+    }
 
 
 class Mesh:
@@ -375,6 +462,76 @@ class Mesh:
             )
         )
 
+    def bounding_sphere(self) -> Tuple[Tuple[float, float, float], float]:
+        """Welzl exact minimum enclosing sphere: returns ((cx, cy, cz), radius)."""
+        c = (ctypes.c_double * 3)()
+        r = ctypes.c_double(0.0)
+        if not _lib().krisite_mesh_bounding_sphere(self._handle, c, ctypes.byref(r)):
+            raise RuntimeError(_last_error())
+        return (float(c[0]), float(c[1]), float(c[2])), float(r.value)
+
+    def obb(self) -> dict:
+        """Minimum-volume Oriented Bounding Box via exact 3D convex hull + 2D calipers."""
+        c = (ctypes.c_double * 3)()
+        ax = (ctypes.c_double * 9)()
+        he = (ctypes.c_double * 3)()
+        if not _lib().krisite_mesh_obb(self._handle, c, ax, he):
+            raise RuntimeError(_last_error())
+        return {
+            "center": (float(c[0]), float(c[1]), float(c[2])),
+            "axes": [
+                (float(ax[0]), float(ax[1]), float(ax[2])),
+                (float(ax[3]), float(ax[4]), float(ax[5])),
+                (float(ax[6]), float(ax[7]), float(ax[8])),
+            ],
+            "half_extents": (float(he[0]), float(he[1]), float(he[2])),
+            "volume": float(8.0 * he[0] * he[1] * he[2]),
+        }
+
+    def parameterize_uv(self, method: str = "arap") -> List[Tuple[float, float]]:
+        """UV parameterization for disk-topology mesh ('tutte', 'lscm', or 'arap')."""
+        m_map = {"tutte": 0, "lscm": 1, "arap": 2}
+        mid = m_map.get(method.lower(), 2)
+        nv = self.vertex_count
+        buf = (ctypes.c_double * (2 * nv))()
+        if not _lib().krisite_mesh_parameterize_uv(self._handle, mid, buf, nv):
+            raise RuntimeError(_last_error())
+        return [(float(buf[2 * i]), float(buf[2 * i + 1])) for i in range(nv)]
+
+    def laplace_eigenvalues(self, num_modes: int = 8) -> List[float]:
+        """Smallest Laplace-Beltrami eigenvalues (0 <= lambda_0 <= ...)."""
+        buf = (ctypes.c_double * int(num_modes))()
+        if not _lib().krisite_mesh_laplace_eigenvalues(self._handle, int(num_modes), buf):
+            raise RuntimeError(_last_error())
+        return [float(buf[i]) for i in range(int(num_modes))]
+
+    def hks(self, time_t: float = 0.5, num_modes: int = 9) -> List[float]:
+        """Heat Kernel Signature HKS(v, time_t) across all vertices."""
+        nv = self.vertex_count
+        buf = (ctypes.c_double * nv)()
+        if not _lib().krisite_mesh_hks(self._handle, int(num_modes), float(time_t), buf, nv):
+            raise RuntimeError(_last_error())
+        return [float(buf[i]) for i in range(nv)]
+
+    def subdivide_loop(self, levels: int = 1) -> "Mesh":
+        """Loop C2/C1 triangle subdivision surface."""
+        return Mesh(_lib().krisite_mesh_subdivide_loop(self._handle, int(levels)))
+
+    def mcf_skeleton(self, iterations: int = 8) -> "Mesh":
+        """Conformalized Mean Curvature Flow skeleton contraction."""
+        return Mesh(_lib().krisite_mesh_mcf_skeleton(self._handle, int(iterations)))
+
+    def tetrahedralize(self, grid_res: int = 6) -> dict:
+        """Volumetric 3D tetrahedralization of a closed surface mesh."""
+        nv = ctypes.c_size_t(0)
+        nt = ctypes.c_size_t(0)
+        vol = ctypes.c_double(0.0)
+        if not _lib().krisite_mesh_tetrahedralize(
+            self._handle, int(grid_res), ctypes.byref(nv), ctypes.byref(nt), ctypes.byref(vol)
+        ):
+            raise RuntimeError(_last_error())
+        return {"vertices": int(nv.value), "tets": int(nt.value), "total_volume": float(vol.value)}
+
     def _bool(
         self,
         other: "Mesh",
@@ -419,6 +576,9 @@ __all__ = [
     "BoolOptions",
     "Mesh",
     "convex_hull",
+    "gjk_epa",
+    "minkowski_sum",
+    "icp_rigid",
     "version",
     "coord_bits",
     "gpu_available",
