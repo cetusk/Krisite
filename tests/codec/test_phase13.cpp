@@ -1,4 +1,4 @@
-// Krisite — Phase 13 Unit & Stress Tests: Exact Mesh Codec (KRMC) & Standard Mesh I/O
+// Krisite — Phase 13 Unit & Stress Tests: Exact Mesh Codec (KRS) & Standard Mesh I/O
 #include <algorithm>
 #include <array>
 #include <cmath>
@@ -361,14 +361,14 @@ void test_mesh_codec() {
                     enc.stats.raw_stl_ratio);
     }
 
-    // Open-boundary mesh automatic lossless fallback (KRMC_MODE_INDEXED)
+    // Open-boundary mesh automatic lossless fallback (KRS indexed mode)
     {
         ddg::SurfaceMesh open_m = make_box(1.0, 1.0, 1.0);
         open_m.triangles.pop_back();
         verify_surface_roundtrip("Open Box (fallback)", open_m, 14, false, 0);
     }
 
-    // P0 Security/DoS fuzz guards: OOM-bomb PLY, 32-bit overflow GLB, huge nv/off/NaN KRMC
+    // P0 Security/DoS fuzz guards: OOM-bomb PLY, 32-bit overflow GLB, huge nv/off/NaN KRS
     {
         const std::string oom_ply =
             "ply\nformat binary_little_endian 1.0\n"
@@ -404,7 +404,21 @@ void test_mesh_codec() {
         bad_glb[19] = 'N';
         CHECK(!io::read_glb(bad_glb.data(), bad_glb.size()).ok, "Overflow GLB cleanly rejected");
 
-        // Crafted valid-CRC KRMC with huge nv = 100,000,000 -> rejected before reserve()
+        // Verify primary KRS magic bytes ("KRS\0") and legacy v0.5.1 "KRMC" backward compatibility
+        {
+            const auto enc = codec::encode_surface_mesh(sph3);
+            CHECK(enc.stats.ok && enc.bytes.size() >= 12 && enc.bytes[0] == 'K' &&
+                      enc.bytes[1] == 'R' && enc.bytes[2] == 'S' && enc.bytes[3] == 0x00u,
+                  "KRS primary magic bytes are KRS\\0");
+            auto legacy = enc.bytes;
+            legacy[2] = 'M';
+            legacy[3] = 'C';
+            const auto dec_leg = codec::decode_surface_mesh(legacy);
+            CHECK(dec_leg.ok && dec_leg.mesh.triangles.size() == sph3.triangles.size(),
+                  "Legacy v0.5.1 KRMC magic remains backward-compatible on decode");
+        }
+
+        // Crafted valid-CRC KRS with huge nv = 100,000,000 -> rejected before reserve()
         codec::ByteWriter pl;
         pl.u8(1u);
         pl.u8(0u);
@@ -416,12 +430,12 @@ void test_mesh_codec() {
         pl.f64(0.0);
         pl.f64(1.0);
         const std::uint32_t crc = codec::crc32_ieee(pl.buf.data(), pl.buf.size());
-        codec::ByteWriter bad_krmc;
-        bad_krmc.u32(0x434D524Bu);
-        bad_krmc.u8(1u);
-        bad_krmc.u32(crc);
-        bad_krmc.bytes(pl.buf.data(), pl.buf.size());
-        CHECK(!codec::decode_surface_mesh(bad_krmc.buf).ok, "OOM-bomb KRMC cleanly rejected");
+        codec::ByteWriter bad_krs;
+        bad_krs.u32(0x0053524Bu);
+        bad_krs.u8(1u);
+        bad_krs.u32(crc);
+        bad_krs.bytes(pl.buf.data(), pl.buf.size());
+        CHECK(!codec::decode_surface_mesh(bad_krs.buf).ok, "OOM-bomb KRS cleanly rejected");
     }
 
     // CRC-32 corruption rejection

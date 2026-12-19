@@ -1,6 +1,6 @@
 // Krisite — Zero-Dependency Exact Manifold Mesh Compression Codec (Phase 13 / v0.6.0)
 //
-// Format "KRMC" v1:
+// Format "KRS" v1 (extension `.krs`, magic "KRS\0", legacy "KRMC" accepted on decode):
 //   - Topology: Single-pass arbitrary-genus Edgebreaker (C / R / L / E / S / M)
 //     with boundary-loop zip surgery + automatic lossless indexed fallback for
 //     open-boundary or non-manifold meshes.
@@ -77,8 +77,13 @@ struct DecodeExactResult {
 
 namespace detail {
 
-static constexpr std::uint32_t kKrmcMagic = 0x434D524Bu;  // "KRMC" LE
-static constexpr std::uint8_t kKrmcVersion = 1u;
+static constexpr std::uint32_t kKrsMagic = 0x0053524Bu;         // "KRS\0" LE
+static constexpr std::uint32_t kLegacyKrmcMagic = 0x434D524Bu;  // "KRMC" LE (v0.5.1 compat)
+static constexpr std::uint8_t kKrsVersion = 1u;
+
+[[nodiscard]] constexpr bool is_valid_krs_magic(std::uint32_t m) noexcept {
+    return m == kKrsMagic || m == kLegacyKrmcMagic;
+}
 static constexpr std::uint8_t kModeEdgebreaker = 1u;
 static constexpr std::uint8_t kModeIndexed = 2u;
 static constexpr std::uint8_t kFlagExactIPoint = 1u << 0u;
@@ -956,8 +961,8 @@ inline EncodeResult encode_surface_mesh(const ddg::SurfaceMesh& mesh,
     const std::uint32_t crc = crc32_ieee(payload.buf.data(), payload.buf.size());
 
     ByteWriter container;
-    container.u32(detail::kKrmcMagic);
-    container.u8(detail::kKrmcVersion);
+    container.u32(detail::kKrsMagic);
+    container.u8(detail::kKrsVersion);
     container.u32(crc);
     container.bytes(payload.buf.data(), payload.buf.size());
 
@@ -975,7 +980,7 @@ inline DecodeSurfaceResult decode_surface_mesh(const std::uint8_t* data, std::si
     const std::uint32_t magic = r.u32();
     const std::uint8_t ver = r.u8();
     const std::uint32_t expected_crc = r.u32();
-    if (!r.ok || magic != detail::kKrmcMagic || ver != detail::kKrmcVersion) return res;
+    if (!r.ok || !detail::is_valid_krs_magic(magic) || ver != detail::kKrsVersion) return res;
 
     const std::uint32_t actual_crc = crc32_ieee(data + r.pos, size - r.pos);
     if (actual_crc != expected_crc) return res;
@@ -1103,8 +1108,8 @@ inline EncodeResult encode_exact_trimesh(const mesh::TriMesh& mesh, bool use_edg
     const std::uint32_t crc = crc32_ieee(payload.buf.data(), payload.buf.size());
 
     ByteWriter container;
-    container.u32(detail::kKrmcMagic);
-    container.u8(detail::kKrmcVersion);
+    container.u32(detail::kKrsMagic);
+    container.u8(detail::kKrsVersion);
     container.u32(crc);
     container.bytes(payload.buf.data(), payload.buf.size());
 
@@ -1122,7 +1127,7 @@ inline DecodeExactResult decode_exact_trimesh(const std::uint8_t* data, std::siz
     const std::uint32_t magic = r.u32();
     const std::uint8_t ver = r.u8();
     const std::uint32_t expected_crc = r.u32();
-    if (!r.ok || magic != detail::kKrmcMagic || ver != detail::kKrmcVersion) return res;
+    if (!r.ok || !detail::is_valid_krs_magic(magic) || ver != detail::kKrsVersion) return res;
 
     const std::uint32_t actual_crc = crc32_ieee(data + r.pos, size - r.pos);
     if (actual_crc != expected_crc) return res;
