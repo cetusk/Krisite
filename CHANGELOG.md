@@ -2,10 +2,24 @@
 
 All notable changes to **Krisite** are documented in this file.
 
-## [Unreleased]
+## [0.5.2] - 2026-12-19
+
+Ecosystem, C11/Python API expansion, packaging, and benchmark suite release.
+
+### Added
+- **Expanded Pure C11 ABI (`include/krisite/krisite_c.h`, `src/c_api/krisite_c.cpp`)**:
+  - Exposed Phase 9–13 engines: `krisite_mesh_load_file` / `load_bytes` / `save_file` (`.krs`/`.glb`/`.stl`/`.ply`/`.obj`), `krisite_mesh_encode_krs` / `decode_krs`, `krisite_convex_hull_3d`, `krisite_mesh_fill_holes`, `krisite_mesh_simplify_qem`, `krisite_mesh_sdf_eval` (cached Exact SDF BVH), `krisite_mesh_heat_geodesics` (cached `HeatGeodesics`), and `krisite_mesh_euler_characteristic`.
+  - Upgraded default `krisite_boolean()` (when `merge_coplanar == 0`) to use the localized auto Boolean engine (`boolean_mesh_auto`).
+- **Python Package, Wheel Build & Zero-Dep CLI (`pyproject.toml`, `setup.py`, `python/krisite/`)**:
+  - PEP 517 CMake-backed packaging (`pip install .`) bundling `libkrisite_c` inside `krisite/_lib/`.
+  - Python `Mesh` methods: `load`, `from_bytes`, `save`, `encode_krs`, `decode_krs`, `fill_holes`, `simplify`, `sdf`, `heat_geodesics`, `euler_characteristic`, plus `krisite.convex_hull()`.
+  - Zero-dependency CLI (`python -m krisite` / `krisite`): `info`, `convert`, `seal`, and `simplify`.
+- **Full-Suite Phase 0–13 Benchmark (`bench/full_suite_bench.cpp`)**: Self-contained single-command benchmark outputting a Markdown table across all 10 engines.
+- **Cross-Platform C ABI CI & Smoke Script (`tests/c_api/test_c_api_bridge.cpp`, `scripts/smoke_c_python.sh`)**: Registered `c_api_bridge` in `ctest` (verified across all Linux/macOS/Windows/ASan+UBSan/`b=21`/`b=26` CI matrices) and added `scripts/smoke_c_python.sh` for strict C11 + Python/CLI verification.
 
 ### Changed
-- **Mesh Codec Format Renamed (`KRMC` → `KRS` / `.krs`)**: Standardized the Krisite compressed mesh file extension to 3 letters (`.krs`, magic `"KRS\0"`) to match `.obj`/`.stl`/`.ply`/`.glb`/`.drc` conventions.
+- **Mesh Codec Format Renamed (`KRMC` → `KRS` / `.krs`) (PR #110)**: Standardized the Krisite compressed mesh file extension to 3 letters (`.krs`, magic `"KRS\0"`) to match `.obj`/`.stl`/`.ply`/`.glb`/`.drc` conventions.
+- **English README (`README_en.md`)**: Synchronized with Phases 0–13, `.krs` codec, C11/Python API & CLI, and 9-mode Live Demo Studio.
 
 ## [0.5.1] - 2026-12-19
 

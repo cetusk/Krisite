@@ -17,7 +17,7 @@
 
 **固定幅整数の厳密演算による、平面の側・向き・交差の判定です**（浮動小数点や許容誤差を使わない）。
 
-現在は **Phase 0–13（厳密ブール核・CUDA GPU・3D 凸包/Delaunay・疎線形ソルバ・DDG・点群再構成/修復/QEM・TDA/パーシステントホモロジー・ARAP/弾塑性 FEM/スカルプト・精密 CAD・Exact SDF/ACD・厳密メッシュ圧縮コーデック KRS (`.krs`)・OBJ/STL/PLY/glTF I/O、Lean 4 全 37/37 定理証明済）** を完了しています（`v0.5.1`）。
+現在は **Phase 0–13（厳密ブール核・CUDA GPU・3D 凸包/Delaunay・疎線形ソルバ・DDG・点群再構成/修復/QEM・TDA/パーシステントホモロジー・ARAP/弾塑性 FEM/スカルプト・精密 CAD・Exact SDF/ACD・厳密メッシュ圧縮コーデック KRS (`.krs`)・OBJ/STL/PLY/glTF I/O・拡張 C11 ABI / Python パッケージ＆CLI、Lean 4 全 37/37 定理証明済）** を完了しています（`v0.5.2`）。
 
 > **Live Browser Demo（ゼロインストール WASM + WebGL2）**: https://cetusk.github.io/Krisite/demo/
 > 3D ソリッドのクリック彫り込み／溶着 CSG・直接ドラッグ ARAP 変形・NSI 自動修復クレイ造形・3D Alpha Complex パーシステンスバーコード・Exact SDF プローブをブラウザ上でリアルタイム体験できます。
@@ -32,7 +32,8 @@
 | `mesh/` `octree/` `csg/` | 厳密ブール演算（$\cup$ / $\cap$ / $\setminus$、**$n$ 項**）、位相検査、適応分割、局所 BSP、**接触の分裂**（辺のまわりの角度順による組の決定を含む）、WNV による分類、**退化三角形を作らない三角形化**、入口の凸分割 | [`SPEC-phase1.md`](docs/SPEC-phase1.md) 〜 [`SPEC-phase3.md`](docs/SPEC-phase3.md) |
 | `par/` | 永続スレッドプール。**出力はスレッド数に依らずビット単位で同一** | [`SPEC-phase4.md`](docs/SPEC-phase4.md) |
 | `gwn/` | 実数値一般化巻き数（`MeshGwn` / `PointCloudGwn`）。開曲面・欠損メッシュ・法線付き点群を 2 次多重極展開で高速評価 | [`ROADMAP.md`](docs/ROADMAP.md) |
-| `krisite_c.h` / `python/` | 外部依存 0 の純 C11 ABI 共有ライブラリ（`libkrisite_c`）と Python `ctypes` バインディング | [`ROADMAP.md`](docs/ROADMAP.md) |
+| `codec/` `io/` | ゼロ依存厳密メッシュ圧縮コーデック **KRS (`.krs`)**（Edgebreaker + Parallelogram + rANS、最大 35.8× vs STL）＆ OBJ/STL/PLY（Stanford BE 対応）/glTF `.glb` I/O | [`ROADMAP.md`](docs/ROADMAP.md) |
+| `krisite_c.h` / `python/` | 外部依存 0 の純 C11 ABI（`libkrisite_c`）・Python パッケージ（`pip install .` 対応）・CLI（`python -m krisite info / convert / seal / simplify`） | [`ROADMAP.md`](docs/ROADMAP.md) |
 
 ## 使い方
 
