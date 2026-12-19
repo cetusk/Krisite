@@ -137,9 +137,9 @@ Krisite は機能を総合計算幾何エンジンへ拡張しても、**MIT ラ
   - `include/krisite/voronoi/voronoi3d.hpp`: 3D Clipped Voronoi・重み付き Power Diagram (Laguerre)・Lloyd CVT（体積保存・水密凸セル）
   - `include/krisite/collision/bounding_gjk.hpp`: Welzl 最小包含球・最小体積 OBB（3D 凸包＋2D キャリパー）・GJK 最短距離/EPA 貫通深度・厳密凸 Minkowski 和/差
   - `include/krisite/geom2d/geom2d.hpp`: 2D 凸包・2D Bowyer–Watson Delaunay・2D Clipped Voronoi・2D 平面アレンジメントブール演算（非凸/穴対応）・2D ポリゴンオフセット・穴付きポリゴン三角形分割
-- **Phase 15（曲面パラメータ化・スペクトル幾何・厳密測地経路・スケルトン・ICP）**:
+- **Phase 15（曲面パラメータ化・スペクトル幾何・厳密測地経路・スケルトン・ICP — 完了）**:
   - Tutte / LSCM / ARAP-UV パラメータ化、Laplace–Beltrami 固有関数・HKS/WKS 形状記述子、厳密最短測地経路、Mean Curvature Flow スケルトン、剛体 ICP 位置合わせ
-- **Phase 16（パラメトリック曲線曲面・細分割・シャープ特徴抽出・境界適合四面体）**:
+- **Phase 16（パラメトリック曲線曲面・細分割・シャープ特徴抽出・境界適合四面体 — 完了）**:
   - NURBS / B-Spline 曲線曲面、Loop / Catmull-Clark 細分割曲面、QEF Dual Contouring、境界適合 3D 四面体メッシュ生成
 - **Phase 17（全面統合 & `v0.6.0`）**:
   - Phase 9–16 全機能の C11 ABI / Python / Live Studio 露出、属性（UV/法線/カラー）の通貫保持、PyPI wheel 公開
