@@ -23,7 +23,7 @@ def make_box(x0, y0, z0, x1, y1, z1):
 
 class TestKrisitePython(unittest.TestCase):
     def test_version_and_boolean_queries(self):
-        self.assertEqual(krisite.version(), "0.5.2")
+        self.assertEqual(krisite.version(), "0.6.0")
         self.assertEqual(krisite.coord_bits(), 26)
         with make_box(0, 0, 0, 2, 2, 2) as a, make_box(1, 0.5, 0.5, 3, 1.5, 1.5) as b:
             # Fast localized auto path (merge_coplanar=False)
@@ -116,6 +116,59 @@ class TestKrisitePython(unittest.TestCase):
                 with u.simplify(12, prevent_self_intersection=True) as simp:
                     self.assertTrue(simp.is_manifold())
                     self.assertLessEqual(simp.triangle_count, u.triangle_count)
+
+
+    def test_phase14_16_universal_geometry(self):
+        with make_box(0, 0, 0, 2, 2, 2) as a, make_box(2.5, 0, 0, 4.5, 2, 2) as b_sep:
+            center, rad = a.bounding_sphere()
+            self.assertAlmostEqual(rad, math.sqrt(3.0), places=4)
+            obb = a.obb()
+            self.assertAlmostEqual(obb["volume"], 8.0, places=3)
+
+            gjk = krisite.gjk_epa(a, b_sep)
+            self.assertFalse(gjk["intersecting"])
+            self.assertAlmostEqual(gjk["distance"], 0.5, places=4)
+
+            with krisite.minkowski_sum(a, b_sep) as ms:
+                self.assertTrue(ms.is_manifold())
+                self.assertAlmostEqual(ms.volume(), 64.0, places=2)
+
+            with a.subdivide_loop(2) as sph_like:
+                self.assertTrue(sph_like.is_manifold())
+                self.assertEqual(sph_like.triangle_count, 192)
+                evals = sph_like.laplace_eigenvalues(4)
+                self.assertLess(evals[0], 1e-3)
+                self.assertGreater(evals[1], 0.0)
+                hks = sph_like.hks(0.5, 6)
+                self.assertEqual(len(hks), sph_like.vertex_count)
+
+                with sph_like.mcf_skeleton(4) as sk:
+                    self.assertLess(sk.volume(), sph_like.volume())
+
+                tet = sph_like.tetrahedralize(4)
+                self.assertGreater(tet["tets"], 20)
+                self.assertGreater(tet["total_volume"], 1.0)
+
+                # ICP rigid pose recovery
+                verts, _ = sph_like.to_lists()
+                src = [(v[0] * 1.4, v[1] * 0.9, v[2] * 0.6) for v in verts]
+                c1, s1 = math.cos(0.25), math.sin(0.25)
+                dst = [(c1 * p[0] - s1 * p[1] + 0.5, s1 * p[0] + c1 * p[1] - 0.3, p[2] + 0.2) for p in src]
+                icp = krisite.icp_rigid(src, dst)
+                self.assertLess(icp["rms_error"], 1e-5)
+
+        # Open box UV parameterization (LSCM / ARAP-UV)
+        verts = [
+            (0, 0, 0), (1, 0, 0), (1, 1, 0), (0, 1, 0),
+            (0, 0, 1), (1, 0, 1), (1, 1, 1), (0, 1, 1),
+        ]
+        open_tris = [
+            (0, 2, 1), (0, 3, 2), (0, 1, 5), (0, 5, 4), (3, 7, 6),
+            (3, 6, 2), (0, 4, 7), (0, 7, 3), (1, 2, 6), (1, 6, 5),
+        ]
+        with krisite.Mesh.from_lists(verts, open_tris) as open_box:
+            uvs = open_box.parameterize_uv("tutte")
+            self.assertEqual(len(uvs), 8)
 
 
 if __name__ == "__main__":

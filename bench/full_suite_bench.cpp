@@ -1,4 +1,4 @@
-// Krisite — Full-Suite Phase 0-13 Benchmark (v0.5.2)
+// Krisite — Full-Suite Phase 0-16 Benchmark (v0.6.0)
 // Self-contained reproducible benchmark covering Exact Boolean, 3D Convex Hull,
 // 3D Delaunay, DDG Heat Geodesics, GWN Surface Reconstruction, Certified QEM,
 // 3D Alpha Persistence (TDA), Pre-factored ARAP, Exact SDF BVH, KRS Codec & I/O.
@@ -123,7 +123,7 @@ ddg::SurfaceMesh make_torus(double R, double r, int nu, int nv) {
 }  // namespace
 
 int main() {
-    std::printf("# Krisite v0.5.2 Full-Suite Benchmark (b=%d, single-thread median of 3)\n\n",
+    std::printf("# Krisite v0.6.0 Full-Suite Benchmark (b=%d, single-thread median of 3)\n\n",
                 KRISITE_COORD_BITS);
     std::printf("| Phase / Engine | Workload | Median (ms) | Verification / Metric |\n");
     std::printf("| :--- | :--- | ---: | :--- |\n");
@@ -302,6 +302,117 @@ int main() {
             static_cast<double>(stl_sz) / static_cast<double>(enc.bytes.size()),
             static_cast<double>(glb_sz) / static_cast<double>(enc.bytes.size()),
             enc.stats.bits_per_triangle);
+    }
+
+    // 11. 3D Clipped Voronoi & Lloyd CVT
+    {
+        std::mt19937 rng(1417);
+        std::uniform_real_distribution<double> uni(-0.92, 0.92);
+        std::vector<geom::Vec3d> sites(32);
+        for (auto& s : sites) s = {uni(rng), uni(rng), uni(rng)};
+        voronoi::Voronoi3DResult vr;
+        const double ms =
+            median_ms(3, [&] { vr = voronoi::compute_voronoi_3d(sites, {-1, -1, -1}, {1, 1, 1}); });
+        std::printf(
+            "| 11. 3D Clipped Voronoi | 32 sites in [-1,1]^3 | %.2f | vol=%.6f (err=%.1e) |\n", ms,
+            vr.total_volume, std::fabs(vr.total_volume - 8.0));
+    }
+
+    // 12. Welzl Sphere, Min-Vol OBB & GJK/EPA
+    {
+        std::vector<geom::Vec3d> ba = make_box(2.0, 2.0, 2.0).vertices;
+        std::vector<geom::Vec3d> bb = make_box(2.0, 2.0, 2.0).vertices;
+        for (auto& v : bb) v.x += 1.65;
+        collision::BoundingSphere bs;
+        collision::Obb3 obb;
+        collision::GjkEpaResult ge;
+        const double ms = median_ms(3, [&] {
+            bs = collision::minimum_enclosing_sphere(sph4.vertices);
+            obb = collision::compute_obb(sph3.vertices);
+            ge = collision::gjk_epa_convex(ba, bb);
+        });
+        std::printf(
+            "| 12. Welzl + OBB + GJK/EPA | 2,562v / 642v / box pen | %.2f | r=%.3f pen=%.3f |\n",
+            ms, bs.radius, ge.penetration_depth);
+    }
+
+    // 13. 2D Planar-Arrangement Boolean Ops
+    {
+        const geom2d::Polygon2 lshape = {{0, 0}, {3, 0}, {3, 1}, {1, 1}, {1, 3}, {0, 3}};
+        const geom2d::Polygon2 sq = {{0.5, 0.5}, {2.5, 0.5}, {2.5, 2.5}, {0.5, 2.5}};
+        std::vector<geom2d::Polygon2> u;
+        const double ms =
+            median_ms(3, [&] { u = geom2d::boolean_2d(lshape, sq, geom2d::BoolOp2D::Union); });
+        double area = 0.0;
+        for (const auto& l : u) area += geom2d::signed_area_2d(l);
+        std::printf("| 13. 2D Boolean (Non-Convex) | L-shape U Square | %.2f | area=%.2f |\n", ms,
+                    area);
+    }
+
+    // 14. Laplace-Beltrami Spectrum (9 modes) + Rigid ICP
+    {
+        const ddg::SurfaceMesh sph2 = make_icosphere(1.0, 2);
+        spectral::SpectrumResult sp;
+        const double sp_ms =
+            median_ms(3, [&] { sp = spectral::compute_laplace_beltrami_spectrum(sph2, 9, 25); });
+        std::vector<geom::Vec3d> src, dst;
+        const double c1 = std::cos(0.24), s1 = std::sin(0.24);
+        for (const auto& v : sph2.vertices) {
+            const geom::Vec3d p{v.x * 1.4, v.y * 0.9, v.z * 0.6};
+            src.push_back(p);
+            dst.push_back({c1 * p.x - s1 * p.y + 0.2, s1 * p.x + c1 * p.y - 0.1, p.z + 0.15});
+        }
+        spectral::IcpResult icp;
+        const double icp_ms = median_ms(3, [&] { icp = spectral::align_icp_rigid(src, dst, 40); });
+        std::printf(
+            "| 14. LB Spectrum & ICP | 162v (9 modes / rigid ICP) | %.2f / %.2f | l1=%.3f rms=%.1e "
+            "|\n",
+            sp_ms, icp_ms, sp.eigenvalues[1], icp.rms_error);
+    }
+
+    // 15. NURBS Surface + Loop Subdivision
+    {
+        const ddg::SurfaceMesh box = make_box(1.5, 1.2, 1.0);
+        ddg::SurfaceMesh sub;
+        const double ms = median_ms(3, [&] { sub = cad::subdivide_loop(box, 3); });
+        std::printf("| 15. Loop Subdivision | Box lv=3 (12t -> 768t) | %.2f | F=%zu, MF=%d |\n", ms,
+                    sub.triangles.size(), mesh::check_topology(sub.triangles).ok() ? 1 : 0);
+    }
+
+    // 16. QEF Dual Contouring + Volumetric 3D TetMesh
+    {
+        const double hs = 0.8;
+        auto bsdf = [&](const geom::Vec3d& q) noexcept -> double {
+            const double qx = std::fabs(q.x) - hs, qy = std::fabs(q.y) - hs,
+                         qz = std::fabs(q.z) - hs;
+            return std::sqrt(std::max(qx, 0.0) * std::max(qx, 0.0) +
+                             std::max(qy, 0.0) * std::max(qy, 0.0) +
+                             std::max(qz, 0.0) * std::max(qz, 0.0)) +
+                   std::min(std::max({qx, qy, qz}), 0.0);
+        };
+        auto bgrad = [&](const geom::Vec3d& q) noexcept -> geom::Vec3d {
+            const double ax = std::fabs(q.x), ay = std::fabs(q.y), az = std::fabs(q.z);
+            if (ax >= ay && ax >= az) return {(q.x >= 0.0) ? 1.0 : -1.0, 0.0, 0.0};
+            if (ay >= ax && ay >= az) return {0.0, (q.y >= 0.0) ? 1.0 : -1.0, 0.0};
+            return {0.0, 0.0, (q.z >= 0.0) ? 1.0 : -1.0};
+        };
+        remesh::DualContourOptions dcopt;
+        dcopt.bmin = {-1.3, -1.3, -1.3};
+        dcopt.bmax = {1.3, 1.3, 1.3};
+        dcopt.nx = dcopt.ny = dcopt.nz = 16;
+        ddg::SurfaceMesh dcm;
+        const double dc_ms = median_ms(
+            3, [&] { dcm = remesh::extract_isosurface_dual_contouring(bsdf, bgrad, dcopt); });
+        const ddg::SurfaceMesh tor24 = make_torus(1.0, 0.38, 24, 14);
+        remesh::TetMeshOptions topt;
+        topt.interior_grid_res = 7;
+        remesh::TetMeshResult tm;
+        const double tet_ms =
+            median_ms(3, [&] { tm = remesh::tetrahedralize_closed_mesh(tor24, topt); });
+        std::printf(
+            "| 16. Dual Contour & TetMesh | 16^3 QEF / Torus 3D Tet | %.2f / %.2f | DC_F=%zu "
+            "Tets=%zu |\n",
+            dc_ms, tet_ms, dcm.triangles.size(), tm.tets.size());
     }
 
     return 0;

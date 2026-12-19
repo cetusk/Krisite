@@ -14,14 +14,14 @@
 **Krisite** is a zero-dependency, MIT-licensed **C++20 header-only 3D computational geometry engine**.
 Side-of-plane, orientation, and intersection predicates run entirely in **fixed-width exact integer arithmetic** — no floating-point tolerances, no epsilon failures.
 
-Current release: **`v0.5.2`** (**Phases 0–13 complete · 37/37 Lean 4.37.0 formal proofs verified · 28/28 CI checks passing**).
+Current release: **`v0.6.0`** (**Phases 0–17 complete · 27 modules · 37/37 Lean 4.37.0 formal proofs verified · all CI passing**).
 
-> **Live Browser Studio (Zero-Install WASM + WebGL2 · 9 Modes)**: https://cetusk.github.io/Krisite/demo/
-> Try exact 3D CSG carving/stamping, 3D Convex Hull/Delaunay, Heat Geodesics, GWN reconstruction/hole filling/QEM, 3D Alpha persistence barcodes, ARAP/FEM/NSI-auto-repair sculpting, CAD/Exact SDF, and **KRS (`.krs`) compression + OBJ/STL/PLY/GLB import/export** directly in your browser.
+> **Live Browser Studio (Zero-Install WASM + WebGL2 · 10 Modes)**: https://cetusk.github.io/Krisite/demo/
+> Try exact 3D CSG carving/stamping, 3D Convex Hull/Delaunay, Heat Geodesics, GWN reconstruction/hole filling/QEM, 3D Alpha persistence barcodes, ARAP/FEM/NSI-auto-repair sculpting, CAD/Exact SDF, **KRS (`.krs`) compression + OBJ/STL/PLY/GLB import/export**, and **`10. Geo Lab` (3D Voronoi/CVT, Spectral/HKS, Dual Contouring/Loop, 3D TetMesh Slice)** directly in your browser.
 
 ---
 
-## Modules (Phases 0–13)
+## Modules (Phases 0–17)
 
 | Layer | Capabilities |
 |---|---|
@@ -31,6 +31,8 @@ Current release: **`v0.5.2`** (**Phases 0–13 complete · 37/37 Lean 4.37.0 for
 | `reconstruct/` `repair/` `remesh/` `tda/` | GWN & Alpha Shape point-cloud reconstruction, biharmonic hole filling & exact self-intersection repair, spatial-grid Certified QEM (non-self-intersecting), simplicial & 3D Alpha persistent homology |
 | `deform/` `cad/` `sdf/` | Pre-factored `ArapSolver` / Biharmonic / elasto-plastic FEM / NSI-safe clay sculpting, exact CAD (extrude/revolve/loft/offset/shell), Exact SDF BVH & Approximate Convex Decomposition (ACD) |
 | `codec/` `io/` | Zero-dependency **KRS (`.krs`)** mesh codec (arbitrary-genus Edgebreaker + Parallelogram prediction + rANS + CRC-32, up to 35.8× vs STL) & OBJ / STL / PLY (incl. Stanford big-endian) / glTF 2.0 `.glb` I/O |
+| `voronoi/` `collision/` `geom2d/` | 3D Clipped Voronoi / Power Diagram / Lloyd CVT, Welzl min-sphere, min-volume OBB, GJK/EPA, exact convex Minkowski sum, full 2D geometry (hull/Delaunay/Voronoi/non-convex Booleans/offset/holes) |
+| `param/` `spectral/` `cad/nurbs` | Tutte/LSCM/ARAP-UV parameterization, Laplace–Beltrami eigenpairs & HKS, geodesic shortest paths, MCF skeleton, PCA rigid ICP, NURBS curves/surfaces, Loop & Catmull–Clark subdivision, QEF Dual Contouring & 3D TetMesh |
 | `krisite_c.h` `python/` | Pure C11 ABI shared library (`libkrisite_c`), PEP 517 Python package (`pip install .`, zero Python deps), and CLI (`krisite info / convert / seal / simplify`) |
 
 ---
@@ -112,22 +114,28 @@ ctest --test-dir build --output-on-failure
 
 ---
 
-## Benchmarks (`v0.5.2`)
+## Benchmarks (`v0.6.0`)
 
 `bench/full_suite_bench.cpp` (GCC 13 `-O3`, `b=26`, single-thread median of 3):
 
 | Engine | Workload | Median (ms) | Verification / Metric |
 |---|---|---:|---|
-| 1. Exact CSG (Localized) | Box \ Sphere (`1,280t`) | **7.39** | `F=914`, `MF=1` |
-| 2. Exact 3D Convex Hull | `4,096` ball points | **1.03** | `F=578`, `MF=1` |
-| 3. Exact 3D Delaunay | `512` random points | **2.81** | `Tets=3,142` |
-| 4. DDG Heat Geodesics | Torus `4,096t` (pre / query) | **10.89 / 0.40** | `max_d=3.559` |
-| 5. GWN Reconstruction | `642` pts, Grid `20³` | **4.10** | `F=6,288`, `MF=1` |
-| 6. Certified QEM (NSI) | `5,120t → 1,280t` | **15.11** | `F=1,280`, `MF=1` |
-| 7. TDA Alpha Persistence | `192` torus points | **2.58** | `pairs=456` |
-| 8. Pre-factored ARAP | Torus `1,152t` (pre / drag) | **0.61 / 1.03** | `iters=5` |
-| 9. Exact SDF (BVH+GWN) | Torus `4,096t` (build / 1K q) | **1.31 / 4.00** | `q0=0.450` |
-| 10. KRS Codec (`.krs`) | Sphere `5,120t` (enc / dec) | **0.81 / 0.21** | `7,154 B` (**35.8× STL**, **17.3× GLB**) |
+| 1. Exact CSG (Localized) | Box \ Sphere (`1,280t`) | **6.22** | `F=914`, `MF=1` |
+| 2. Exact 3D Convex Hull | `4,096` ball points | **0.98** | `F=578`, `MF=1` |
+| 3. Exact 3D Delaunay | `512` random points | **2.82** | `Tets=3,142` |
+| 4. DDG Heat Geodesics | Torus `4,096t` (pre / query) | **9.63 / 0.37** | `max_d=3.559` |
+| 5. GWN Reconstruction | `642` pts, Grid `20³` | **3.96** | `F=6,288`, `MF=1` |
+| 6. Certified QEM (NSI) | `5,120t → 1,280t` | **14.45** | `F=1,280`, `MF=1` |
+| 7. TDA Alpha Persistence | `192` torus points | **2.47** | `pairs=456` |
+| 8. Pre-factored ARAP | Torus `1,152t` (pre / drag) | **0.60 / 1.07** | `iters=5` |
+| 9. Exact SDF (BVH+GWN) | Torus `4,096t` (build / 1K q) | **1.29 / 4.19** | `q0=0.450` |
+| 10. KRS Codec (`.krs`) | Sphere `5,120t` (enc / dec) | **0.76 / 0.22** | `7,154 B` (**35.8× STL**, **17.3× GLB**) |
+| 11. 3D Clipped Voronoi | `32` sites in `[-1,1]³` | **0.33** | `vol=8.000000`, `err=0.0e+00` |
+| 12. Welzl + OBB + GJK/EPA | `2,562v` / `642v` / box pen | **21.05** | `r=1.000`, `pen=0.350` |
+| 13. 2D Boolean (Non-Convex) | L-shape $\cup$ Square | **0.01** | `area=7.25` |
+| 14. LB Spectrum & ICP | `162v` (9 modes / rigid ICP) | **1.71 / 0.15** | `λ1=2.000`, `rms=2.0e-16` |
+| 15. Loop Subdivision | Box `lv=3` (`12t → 768t`) | **0.05** | `F=768`, `MF=1` |
+| 16. Dual Contour & TetMesh | `16³` QEF / Torus 3D Tet | **0.14 / 11.85** | `DC_F=972`, `Tets=1,272` |
 
 - **Large-Scale & GPU Highlights**: Thingi10K CP1 **500/500 pairs (1,500 ops), 0 failures, bit-exact**; VRAM-resident CUDA pipeline `Torus100K` **`108.4 ms`** / `Torus500K` **`493.3 ms`** on Tesla T4 (`EX=1 / MF=1`). Full tables including [EMBER++](https://github.com/cetusk/ember-cpp) comparisons live in [`docs/BENCH.md`](docs/BENCH.md).
 
@@ -140,8 +148,9 @@ ctest --test-dir build --output-on-failure
 | `v0.1.0` – `v0.4.1` | Phases 0–8: Exact Boolean core, deterministic parallelism, Thingi10K validation, `b=26`, GWN, CUDA GPU | Complete |
 | `v0.5.0` | Phases 9–12: Hull/Delaunay, sparse LA, DDG, reconstruction/repair/QEM, TDA, ARAP/FEM/sculpt, CAD/SDF, 37 Lean 4 proofs, Live Studio | Complete |
 | `v0.5.1` | Phase 13: Zero-dep mesh codec, OBJ/STL/PLY (Stanford BE)/GLB I/O, 9-mode Studio, full Undo/Redo, P0/P1/P2 audit optimizations | Complete |
-| **`v0.5.2`** | **3-letter KRS (`.krs`) format, expanded Phase 9–13 C11 ABI, Python package/CLI & full-suite benchmark** | **Current** |
-| `v0.6.0` | PyPI wheel distribution & integration of standalone point-cloud compression research | Planned |
+| `v0.5.2` | 3-letter KRS (`.krs`) format, expanded Phase 9–13 C11 ABI, Python package/CLI & full-suite benchmark | Complete |
+| **`v0.6.0`** | **Phases 14–17 Universal Geometry (3D Voronoi/CVT, OBB/GJK-EPA, 2D Suite, UV, Spectral/HKS, ICP, NURBS, Subdiv, Dual Contouring, 3D TetMesh & 10-Mode Studio)** | **Current** |
+| `v0.7.0` | PyPI wheel distribution, standalone point-cloud compression integration & end-to-end attribute preservation | Planned |
 
 ---
 

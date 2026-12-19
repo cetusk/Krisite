@@ -2,6 +2,24 @@
 
 All notable changes to **Krisite** are documented in this file.
 
+## [0.6.0] - 2026-12-20
+
+Universal Computational Geometry Milestone (Phases 14–17): 3D Voronoi/Power/CVT, Welzl/OBB/GJK-EPA/Minkowski, 2D geometry suite, UV parameterization, Laplace–Beltrami spectral geometry & HKS, geodesic shortest paths, MCF skeleton, PCA-initialized rigid ICP, NURBS curves/surfaces, Loop & Catmull–Clark subdivision, QEF Dual Contouring, volumetric 3D tetrahedralization, full C11/Python exposure, and **10-Mode Live Demo Studio (`10. Geo Lab`)**.
+
+### Added
+- **Phase 14 (`voronoi/voronoi3d.hpp`, `collision/bounding_gjk.hpp`, `geom2d/geom2d.hpp`)**:
+  - 3D Clipped Voronoi, weighted Power (Laguerre) diagrams, and Lloyd CVT relaxation (`vol_err = 1.78e-15`, `MF=1`).
+  - Exact Welzl minimum enclosing sphere, convex-hull + 2D-caliper minimum-volume OBB, GJK closest distance & outward-certified EPA penetration depth, and exact convex Minkowski sum/difference.
+  - Full 2D geometry suite: 2D Convex Hull, Bowyer–Watson Delaunay, clipped 2D Voronoi, planar-arrangement non-convex Boolean operations, self-intersection-free polygon offset, and polygon-with-holes triangulation.
+- **Phase 15 (`param/uv_param.hpp`, `spectral/spectral_geo.hpp`)**:
+  - Tutte harmonic disk, LSCM conformal, and ARAP-UV isometric parameterization with distortion metrics.
+  - Shift-Invert Subspace Iteration Laplace–Beltrami eigenpairs + HKS, surface geodesic shortest path with curve shortening, Conformalized MCF skeleton contraction, and PCA-initialized Kabsch rigid ICP (`RMS = 3.65e-16`).
+- **Phase 16 (`cad/nurbs_subdiv.hpp`, `remesh/dual_contouring_tet.hpp`)**:
+  - NURBS curves (Cox–de Boor, exact derivatives, Boehm knot insertion, exact circle `err = 4.4e-16`) & surfaces, Loop and Catmull–Clark subdivision surfaces.
+  - Sharp-feature-preserving QEF Dual Contouring (`corner_err = 0.0e+00`, `MF=1`) and volumetric 3D tetrahedral meshing (`Delaunay3D + GWN`) for closed non-convex solids.
+- **Phase 17 (Full Ecosystem Integration)**:
+  - Exposed Phase 14–16 engines across pure C11 ABI (`krisite_c.h`), Python bindings (`python/krisite/`), 16-engine `bench/full_suite_bench.cpp`, and **Mode 10 (`10. Geo Lab`)** in the WebAssembly Live Demo Studio.
+
 ## [0.5.2] - 2026-12-19
 
 Ecosystem, C11/Python API expansion, packaging, and benchmark suite release.

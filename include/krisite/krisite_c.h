@@ -1,4 +1,4 @@
-/* Krisite — C ABI (Phase 0-13 / v0.5.2)
+/* Krisite — C ABI (Phase 0-17 / v0.6.0)
  *
  * Pure C99/C11 interface for Python, Rust, C#, and CAD/DCC plugins.
  * Enable building the library with -DKRISITE_BUILD_C_API=ON.
@@ -129,6 +129,56 @@ KRISITE_C_API int krisite_mesh_sdf_eval(const krisite_mesh_t* mesh, const double
  * Returns 1 on success. */
 KRISITE_C_API int krisite_mesh_heat_geodesics(const krisite_mesh_t* mesh, uint32_t source_vertex,
                                               double* out_dist, size_t max_vertices);
+
+/* ---- Phase 14-16: Bounding/GJK-EPA/Minkowski, UV, Spectral/HKS, Subdiv, MCF, ICP & TetMesh ----
+ */
+
+/* Welzl exact minimum enclosing sphere of mesh vertices. Returns 1 on success. */
+KRISITE_C_API int krisite_mesh_bounding_sphere(const krisite_mesh_t* mesh, double out_center_xyz[3],
+                                               double* out_radius);
+
+/* Minimum-volume Oriented Bounding Box (axes stored row-major: 3 unit vectors). */
+KRISITE_C_API int krisite_mesh_obb(const krisite_mesh_t* mesh, double out_center_xyz[3],
+                                   double out_axes_9[9], double out_half_extents_3[3]);
+
+/* GJK shortest distance / EPA penetration depth between two convex meshes. */
+KRISITE_C_API int krisite_gjk_epa(const krisite_mesh_t* a, const krisite_mesh_t* b,
+                                  int* out_intersecting, double* out_dist_or_pen,
+                                  double out_normal_xyz[3], double out_closest_a_xyz[3],
+                                  double out_closest_b_xyz[3]);
+
+/* Exact convex Minkowski sum A (+) B (guaranteed MF=1 / chi=2). */
+KRISITE_C_API krisite_mesh_t* krisite_minkowski_sum(const krisite_mesh_t* a,
+                                                    const krisite_mesh_t* b);
+
+/* UV parameterization for disk-topology open mesh: method 0=Tutte, 1=LSCM, 2=ARAP-UV.
+ * Writes interleaved [u, v] into out_uv_2v[2 * max_vertices]. Returns 1 on success. */
+KRISITE_C_API int krisite_mesh_parameterize_uv(const krisite_mesh_t* mesh, int method,
+                                               double* out_uv_2v, size_t max_vertices);
+
+/* Smallest num_modes Laplace-Beltrami eigenvalues (0 <= lambda_0 <= ...). Returns 1 on success. */
+KRISITE_C_API int krisite_mesh_laplace_eigenvalues(const krisite_mesh_t* mesh, size_t num_modes,
+                                                   double* out_evals);
+
+/* Heat Kernel Signature HKS(v, time_t) using num_modes Laplace-Beltrami eigenpairs. */
+KRISITE_C_API int krisite_mesh_hks(const krisite_mesh_t* mesh, size_t num_modes, double time_t,
+                                   double* out_hks, size_t max_vertices);
+
+/* Loop triangle subdivision surface (levels >= 1). */
+KRISITE_C_API krisite_mesh_t* krisite_mesh_subdivide_loop(const krisite_mesh_t* mesh, int levels);
+
+/* Conformalized Mean Curvature Flow skeleton contraction. */
+KRISITE_C_API krisite_mesh_t* krisite_mesh_mcf_skeleton(const krisite_mesh_t* mesh, int iterations);
+
+/* PCA-initialized Kabsch rigid ICP registration (src -> dst). */
+KRISITE_C_API int krisite_icp_rigid(const double* src_xyz, size_t src_count, const double* dst_xyz,
+                                    size_t dst_count, double out_rot_9[9], double out_trans_3[3],
+                                    double* out_rms);
+
+/* Volumetric 3D tetrahedralization of a closed surface mesh (reports tet count & volume). */
+KRISITE_C_API int krisite_mesh_tetrahedralize(const krisite_mesh_t* mesh, int grid_res,
+                                              size_t* out_vert_count, size_t* out_tet_count,
+                                              double* out_total_volume);
 
 #ifdef __cplusplus
 }

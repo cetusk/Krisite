@@ -22,7 +22,7 @@ static krisite_mesh_t* make_box(double x0, double y0, double z0, double x1, doub
 }
 
 int main() {
-    if (std::strcmp(krisite_version(), "0.5.2") != 0) return 1;
+    if (std::strcmp(krisite_version(), "0.6.0") != 0) return 1;
     if (krisite_coord_bits() != KRISITE_COORD_BITS) return 2;
 
     krisite_mesh_t* a = make_box(0.0, 0.0, 0.0, 2.0, 2.0, 2.0);
@@ -110,6 +110,50 @@ int main() {
     if (!simp || !krisite_mesh_is_manifold(simp) ||
         krisite_mesh_triangle_count(simp) > krisite_mesh_triangle_count(u_fast)) {
         return 20;
+    }
+
+    // 7. Phase 14-16 C ABI: Welzl, OBB, GJK-EPA, Minkowski, Loop Subdiv, MCF, LB Spectrum, TetMesh
+    {
+        double sph_c[3], sph_r = 0.0;
+        if (!krisite_mesh_bounding_sphere(a, sph_c, &sph_r) ||
+            std::fabs(sph_r - std::sqrt(3.0)) > 1e-4)
+            return 21;
+
+        double obb_c[3], obb_ax[9], obb_he[3];
+        if (!krisite_mesh_obb(u, obb_c, obb_ax, obb_he) ||
+            std::fabs(8.0 * obb_he[0] * obb_he[1] * obb_he[2] - 12.0) > 1e-3)
+            return 22;
+
+        int hit = 0;
+        double pen = 0.0, norm[3];
+        if (!krisite_gjk_epa(a, b, &hit, &pen, norm, nullptr, nullptr) || !hit ||
+            std::fabs(pen - 1.0) > 1e-3)
+            return 23;
+
+        krisite_mesh_t* msum = krisite_minkowski_sum(a, b);
+        if (!msum || !krisite_mesh_is_manifold(msum) ||
+            std::fabs(krisite_mesh_signed_volume(msum) - 64.0) > 1e-2)
+            return 24;
+
+        krisite_mesh_t* sub = krisite_mesh_subdivide_loop(a, 1);
+        if (!sub || !krisite_mesh_is_manifold(sub) || krisite_mesh_triangle_count(sub) != 48)
+            return 25;
+
+        double evals[4];
+        if (!krisite_mesh_laplace_eigenvalues(sub, 4, evals) || evals[0] > 1e-3 || evals[1] <= 0.0)
+            return 26;
+
+        krisite_mesh_t* skel = krisite_mesh_mcf_skeleton(sub, 4);
+        if (!skel || krisite_mesh_signed_volume(skel) >= krisite_mesh_signed_volume(sub)) return 27;
+
+        size_t tv = 0, tt = 0;
+        double tvol = 0.0;
+        if (!krisite_mesh_tetrahedralize(sub, 4, &tv, &tt, &tvol) || tt < 10 || tvol <= 0.0)
+            return 28;
+
+        krisite_mesh_destroy(skel);
+        krisite_mesh_destroy(sub);
+        krisite_mesh_destroy(msum);
     }
 
     krisite_mesh_destroy(simp);
