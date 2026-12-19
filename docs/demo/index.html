@@ -1080,7 +1080,7 @@
             </div>
             <div class="drop-zone" id="codec-drop" style="margin-top:6px;">
               Drop or click to import <b>.obj / .stl / .ply (incl. Stanford BE) / .glb / .krs</b>
-              <input type="file" id="codec-file" accept=".obj,.stl,.ply,.glb,.krs,.krmc" style="display:none;" />
+              <input type="file" id="codec-file" accept=".obj,.stl,.ply,.glb,.krs" style="display:none;" />
             </div>
             <div style="display:flex; gap:4px; margin-top:6px;">
               <input type="text" id="codec-url" placeholder="Mesh URL (.ply/.obj/.stl/.glb, CORS)" style="flex:1; background:var(--track); color:var(--fg); border:1px solid var(--border); border-radius:6px; padding:4px 7px; font-size:11px; min-width:0;" />
@@ -2852,7 +2852,7 @@
       if (!file) return;
       const buf = new Uint8Array(await file.arrayBuffer());
       const ext = (file.name.split('.').pop() || '').toLowerCase();
-      const hint = (ext === 'krs' || ext === 'krmc') ? 1 : (ext === 'glb' ? 2 : (ext === 'stl' ? 3 : (ext === 'ply' ? 4 : (ext === 'obj' ? 5 : 0))));
+      const hint = ext === 'krs' ? 1 : (ext === 'glb' ? 2 : (ext === 'stl' ? 3 : (ext === 'ply' ? 4 : (ext === 'obj' ? 5 : 0))));
       const ptr = M._malloc(buf.length);
       M.HEAPU8.set(buf, ptr);
       const ok = M._kri_demo_codec_import(ptr, buf.length, hint);
@@ -2954,7 +2954,7 @@
         const buf = new Uint8Array(await resp.arrayBuffer());
         const fname = u.split('/').pop().split('?')[0] || 'remote.ply';
         const ext = (fname.split('.').pop() || '').toLowerCase();
-        const hint = (ext === 'krs' || ext === 'krmc') ? 1 : (ext === 'glb' ? 2 : (ext === 'stl' ? 3 : (ext === 'ply' ? 4 : (ext === 'obj' ? 5 : 0))));
+        const hint = ext === 'krs' ? 1 : (ext === 'glb' ? 2 : (ext === 'stl' ? 3 : (ext === 'ply' ? 4 : (ext === 'obj' ? 5 : 0))));
         const ptr = M._malloc(buf.length);
         M.HEAPU8.set(buf, ptr);
         const ok = M._kri_demo_codec_import(ptr, buf.length, hint);

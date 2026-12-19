@@ -5,7 +5,7 @@ All notable changes to **Krisite** are documented in this file.
 ## [Unreleased]
 
 ### Changed
-- **Mesh Codec Format Renamed (`KRMC` → `KRS` / `.krs`)**: Standardized the Krisite compressed mesh file extension to 3 letters (`.krs`, magic `"KRS\0"`) to match `.obj`/`.stl`/`.ply`/`.glb`/`.drc` conventions. Legacy `v0.5.1` `"KRMC"` streams remain seamlessly readable on decode.
+- **Mesh Codec Format Renamed (`KRMC` → `KRS` / `.krs`)**: Standardized the Krisite compressed mesh file extension to 3 letters (`.krs`, magic `"KRS\0"`) to match `.obj`/`.stl`/`.ply`/`.glb`/`.drc` conventions.
 
 ## [0.5.1] - 2026-12-19
 

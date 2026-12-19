@@ -3335,9 +3335,7 @@ KRI_EXPORT int kri_demo_codec_import(const std::uint8_t* ptr, int len, int fmt_h
     const std::size_t sz = static_cast<std::size_t>(len);
     ddg::SurfaceMesh loaded;
 
-    const bool is_krs = (sz >= 12 && ptr[0] == 'K' && ptr[1] == 'R' &&
-                         ((ptr[2] == 'S' && ptr[3] == '\0') || (ptr[2] == 'M' && ptr[3] == 'C')));
-    if (is_krs) {
+    if (sz >= 12 && ptr[0] == 'K' && ptr[1] == 'R' && ptr[2] == 'S' && ptr[3] == '\0') {
         const auto dec = codec::decode_surface_mesh(ptr, sz);
         if (!dec.ok) return 0;
         loaded = dec.mesh;

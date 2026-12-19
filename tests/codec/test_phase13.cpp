@@ -404,18 +404,15 @@ void test_mesh_codec() {
         bad_glb[19] = 'N';
         CHECK(!io::read_glb(bad_glb.data(), bad_glb.size()).ok, "Overflow GLB cleanly rejected");
 
-        // Verify primary KRS magic bytes ("KRS\0") and legacy v0.5.1 "KRMC" backward compatibility
+        // Verify KRS magic bytes ("KRS\0") and rejection of unknown magic
         {
             const auto enc = codec::encode_surface_mesh(sph3);
             CHECK(enc.stats.ok && enc.bytes.size() >= 12 && enc.bytes[0] == 'K' &&
                       enc.bytes[1] == 'R' && enc.bytes[2] == 'S' && enc.bytes[3] == 0x00u,
-                  "KRS primary magic bytes are KRS\\0");
-            auto legacy = enc.bytes;
-            legacy[2] = 'M';
-            legacy[3] = 'C';
-            const auto dec_leg = codec::decode_surface_mesh(legacy);
-            CHECK(dec_leg.ok && dec_leg.mesh.triangles.size() == sph3.triangles.size(),
-                  "Legacy v0.5.1 KRMC magic remains backward-compatible on decode");
+                  "KRS magic bytes are KRS\\0");
+            auto bad_magic = enc.bytes;
+            bad_magic[3] = 'X';
+            CHECK(!codec::decode_surface_mesh(bad_magic).ok, "Invalid KRS magic rejected");
         }
 
         // Crafted valid-CRC KRS with huge nv = 100,000,000 -> rejected before reserve()
