@@ -2,7 +2,7 @@
 #
 # Phase 0: 固定幅厳密整数演算と平面ベース述語（docs/SPEC-phase0.md）
 cmake_minimum_required(VERSION 3.20)
-project(Krisite VERSION 0.5.1 LANGUAGES CXX
+project(Krisite VERSION 0.5.2 LANGUAGES CXX
         DESCRIPTION "Exact, plane-based geometry for point clouds and meshes")
 
 # ---- オプション（README.md「CMake オプション」の表）--------------------------
@@ -198,6 +198,12 @@ if(KRISITE_INSTALL)
     install(TARGETS krisite EXPORT KrisiteTargets)
     if(KRISITE_ENABLE_CUDA)
         install(TARGETS krisite_cuda EXPORT KrisiteTargets ARCHIVE DESTINATION ${CMAKE_INSTALL_LIBDIR})
+    endif()
+    if(KRISITE_BUILD_C_API)
+        install(TARGETS krisite_c EXPORT KrisiteTargets
+            RUNTIME DESTINATION ${CMAKE_INSTALL_BINDIR}
+            LIBRARY DESTINATION ${CMAKE_INSTALL_LIBDIR}
+            ARCHIVE DESTINATION ${CMAKE_INSTALL_LIBDIR})
     endif()
     install(DIRECTORY include/krisite DESTINATION ${CMAKE_INSTALL_INCLUDEDIR})
     install(EXPORT KrisiteTargets

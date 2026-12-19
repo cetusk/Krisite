@@ -127,8 +127,8 @@ Krisite は機能を総合計算幾何エンジンへ拡張しても、**MIT ラ
   - OBJ（多角形ファン三角形分割・負インデックス対応）/ STL（Binary & ASCII、厳密頂点ウェルド付き）/ PLY（Binary LE & ASCII、頂点 RGB カラー対応）/ glTF 2.0 Binary（`.glb`）の完全ゼロ依存読み書きアダプタ。
 - **Milestone Live Demo 4（GitHub Pages / WASM + WebGL2 — Mode 9: Codec / I/O）**:
   - `krisite-codec` の **圧縮率・bit/tri・量子化誤差ヒートマップ・Edgebreaker 螺旋トラバーサル可視化・`.krs/.glb/.stl/.ply/.obj` 実ファイル出力＆ドラッグ＆ドロップ読込** を GitHub Pages に統合。
-- **エコシステム配布**:
-  - Python wheel 配布・GitHub Pages 全 9 モードリアルタイム WASM デモ・全機能ベンチマークスイートの整備をもって **`v0.6.0`** を発行。
+- **エコシステム配布（`v0.5.2` で基盤完了 → `v0.6.0` で PyPI 公開）**:
+  - 拡張 C11 ABI（Phase 9–13 全露出）・PEP 517 Python パッケージ＆Wheel ビルド基盤（`pyproject.toml` / `setup.py` / `krisite` CLI）・Phase 0–13 総合ベンチマークスイート（`bench/full_suite_bench.cpp`）・全プラットフォーム C ABI テスト（`ctest` + `scripts/smoke_c_python.sh`）を **`v0.5.2`** で整備完了。
 
 ---
 

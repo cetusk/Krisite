@@ -1,8 +1,10 @@
-// Krisite — C ABI 実装（Phase 7 / v0.3.0）
+// Krisite — C ABI 実装（Phase 0-13 / v0.5.2）
 #include "krisite/krisite_c.h"
 
 #include <algorithm>
+#include <cctype>
 #include <cmath>
+#include <cstdlib>
 #include <cstring>
 #include <exception>
 #include <memory>
@@ -19,6 +21,8 @@ struct krisite_mesh {
     krisite::mesh::TriMesh grid_mesh;
     bool has_grid = false;
     std::unique_ptr<krisite::gwn::MeshGwn> gwn_acc;
+    std::unique_ptr<krisite::sdf::ExactSdf> sdf_acc;
+    std::unique_ptr<krisite::ddg::HeatGeodesics> heat_acc;
 
     void ensure_grid() {
         if (has_grid) return;
@@ -26,6 +30,20 @@ struct krisite_mesh {
         const auto qm = krisite::geom::quantize_mesh(world_vertices, triangles, xform);
         grid_mesh = qm.mesh;
         has_grid = true;
+    }
+
+    krisite::ddg::SurfaceMesh to_surface() const {
+        krisite::ddg::SurfaceMesh s;
+        s.vertices = world_vertices;
+        s.triangles = triangles;
+        return s;
+    }
+
+    static std::unique_ptr<krisite_mesh> from_surface(krisite::ddg::SurfaceMesh s) {
+        auto out = std::make_unique<krisite_mesh>();
+        out->world_vertices = std::move(s.vertices);
+        out->triangles = std::move(s.triangles);
+        return out;
     }
 };
 
@@ -39,6 +57,18 @@ void set_error(const char* msg) {
 
 void clear_error() {
     g_last_error.clear();
+}
+
+std::string lowercase_ext(const char* path) {
+    if (path == nullptr) return "";
+    std::string s(path);
+    const auto dot = s.find_last_of('.');
+    if (dot == std::string::npos) return "";
+    std::string ext = s.substr(dot + 1);
+    for (char& c : ext) {
+        c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+    }
+    return ext;
 }
 
 krisite::csg::BoolOp map_op(krisite_bool_op_t op) noexcept {
@@ -97,7 +127,6 @@ krisite::geom::PlaneD plane_from_world_point_normal(const krisite::geom::GridTra
         ax = 0.0;
         ay = 1.0;
     }
-    // t1 = u x a
     double t1x = uy * az - uz * ay;
     double t1y = uz * ax - ux * az;
     double t1z = ux * ay - uy * ax;
@@ -105,7 +134,6 @@ krisite::geom::PlaneD plane_from_world_point_normal(const krisite::geom::GridTra
     t1x /= t1l;
     t1y /= t1l;
     t1z /= t1l;
-    // t2 = u x t1 (これにより t1 x t2 == +u)
     const double t2x = uy * t1z - uz * t1y;
     const double t2y = uz * t1x - ux * t1z;
     const double t2z = ux * t1y - uy * t1x;
@@ -122,7 +150,7 @@ krisite::geom::PlaneD plane_from_world_point_normal(const krisite::geom::GridTra
 extern "C" {
 
 KRISITE_C_API const char* krisite_version(void) {
-    return "0.5.1";
+    return "0.5.2";
 }
 
 KRISITE_C_API int krisite_coord_bits(void) {
@@ -135,6 +163,10 @@ KRISITE_C_API int krisite_gpu_available(void) {
 
 KRISITE_C_API const char* krisite_last_error(void) {
     return g_last_error.c_str();
+}
+
+KRISITE_C_API void krisite_free_bytes(uint8_t* data) {
+    std::free(data);
 }
 
 KRISITE_C_API krisite_bool_options_t krisite_bool_options_default(void) {
@@ -232,6 +264,12 @@ KRISITE_C_API int krisite_mesh_is_manifold(const krisite_mesh_t* mesh) {
     return krisite::mesh::check_topology(mesh->triangles).ok() ? 1 : 0;
 }
 
+KRISITE_C_API int64_t krisite_mesh_euler_characteristic(const krisite_mesh_t* mesh) {
+    if (mesh == nullptr || mesh->triangles.empty()) return 0;
+    const auto topo = krisite::ddg::build_topology(mesh->to_surface());
+    return static_cast<int64_t>(topo.euler_characteristic);
+}
+
 KRISITE_C_API double krisite_mesh_signed_volume(const krisite_mesh_t* mesh) {
     if (mesh == nullptr || mesh->triangles.empty()) return 0.0;
     double sum6 = 0.0;
@@ -325,29 +363,35 @@ KRISITE_C_API krisite_mesh_t* krisite_boolean(const krisite_mesh_t* a, const kri
         const auto qa = krisite::geom::quantize_mesh(a->world_vertices, a->triangles, xf);
         const auto qb = krisite::geom::quantize_mesh(b->world_vertices, b->triangles, xf);
 
-        krisite::csg::FromMeshOptions fm_opt{};
-        fm_opt.use_gpu = (copt.use_gpu != 0);
-        krisite::csg::BoolOptions b_opt{};
-        b_opt.adaptive = true;
-        b_opt.depth = 10;
-        b_opt.leaf_threshold = 24;
-        b_opt.threads = (copt.threads > 1) ? static_cast<unsigned>(copt.threads) : 1;
-        b_opt.use_gpu = (copt.use_gpu != 0);
+        krisite::csg::SoupMesh sm;
+        if (copt.merge_coplanar == 0) {
+            krisite::csg::AutoBoolOptions aopt{};
+            aopt.threads = (copt.threads > 1) ? static_cast<unsigned>(copt.threads) : 1;
+            aopt.use_gpu = (copt.use_gpu != 0);
+            sm = krisite::csg::boolean_mesh_auto(qa.mesh, qb.mesh, map_op(op), false, false, aopt);
+        } else {
+            krisite::csg::FromMeshOptions fm_opt{};
+            fm_opt.use_gpu = (copt.use_gpu != 0);
+            krisite::csg::BoolOptions b_opt{};
+            b_opt.adaptive = true;
+            b_opt.depth = 10;
+            b_opt.leaf_threshold = 24;
+            b_opt.threads = (copt.threads > 1) ? static_cast<unsigned>(copt.threads) : 1;
+            b_opt.use_gpu = (copt.use_gpu != 0);
 
-        const auto soup =
-            krisite::csg::boolean(krisite::csg::from_mesh(qa.mesh, fm_opt),
-                                  krisite::csg::from_mesh(qb.mesh, fm_opt), map_op(op), b_opt);
+            const auto soup =
+                krisite::csg::boolean(krisite::csg::from_mesh(qa.mesh, fm_opt),
+                                      krisite::csg::from_mesh(qb.mesh, fm_opt), map_op(op), b_opt);
 
-        krisite::csg::ToMeshOptions tm_opt{};
-        tm_opt.split_contacts = true;
-        tm_opt.verify_split_manifold = false;
-        tm_opt.verify_split_delta = false;
-        tm_opt.radial_sort = true;
-        tm_opt.repair_unresolved = true;
-        tm_opt.use_gpu = (copt.use_gpu != 0);
+            krisite::csg::ToMeshOptions tm_opt{};
+            tm_opt.split_contacts = true;
+            tm_opt.verify_split_manifold = false;
+            tm_opt.verify_split_delta = false;
+            tm_opt.radial_sort = true;
+            tm_opt.repair_unresolved = true;
+            tm_opt.use_gpu = (copt.use_gpu != 0);
 
-        krisite::csg::SoupMesh sm = krisite::csg::to_mesh(soup, tm_opt);
-        if (copt.merge_coplanar != 0) {
+            sm = krisite::csg::to_mesh(soup, tm_opt);
             krisite::csg::MergeCoplanarOptions mopt{};
             mopt.preserve_attributes = false;
             sm = krisite::csg::merge_coplanar(sm, soup, mopt);
@@ -399,6 +443,325 @@ KRISITE_C_API krisite_mesh_t* krisite_clip_plane(const krisite_mesh_t* mesh, dou
     } catch (...) {
         set_error("krisite_clip_plane: unknown exception");
         return nullptr;
+    }
+}
+
+/* ---- Phase 13: Standard Mesh I/O & KRS Codec ---- */
+
+KRISITE_C_API krisite_mesh_t* krisite_mesh_load_bytes(const uint8_t* data, size_t size,
+                                                      const char* filename_hint) {
+    clear_error();
+    try {
+        if (data == nullptr || size == 0) {
+            set_error("krisite_mesh_load_bytes: empty input");
+            return nullptr;
+        }
+        if (size >= 12 && data[0] == 'K' && data[1] == 'R' && data[2] == 'S' && data[3] == '\0') {
+            auto dec = krisite::codec::decode_surface_mesh(data, size);
+            if (!dec.ok) {
+                set_error("krisite_mesh_load_bytes: invalid or corrupted KRS stream");
+                return nullptr;
+            }
+            return krisite_mesh::from_surface(std::move(dec.mesh)).release();
+        }
+        const std::string hint = (filename_hint != nullptr) ? std::string(filename_hint) : "";
+        auto res = krisite::io::read_mesh_bytes(data, size, hint);
+        if (!res.ok) {
+            set_error("krisite_mesh_load_bytes: unsupported or invalid mesh data");
+            return nullptr;
+        }
+        return krisite_mesh::from_surface(std::move(res.mesh)).release();
+    } catch (const std::exception& e) {
+        set_error(e.what());
+        return nullptr;
+    } catch (...) {
+        set_error("krisite_mesh_load_bytes: unknown exception");
+        return nullptr;
+    }
+}
+
+KRISITE_C_API krisite_mesh_t* krisite_mesh_load_file(const char* path) {
+    clear_error();
+    try {
+        if (path == nullptr || path[0] == '\0') {
+            set_error("krisite_mesh_load_file: empty path");
+            return nullptr;
+        }
+        std::vector<std::uint8_t> buf;
+        if (!krisite::io::read_bytes_file(path, buf) || buf.empty()) {
+            set_error("krisite_mesh_load_file: failed to read file");
+            return nullptr;
+        }
+        return krisite_mesh_load_bytes(buf.data(), buf.size(), path);
+    } catch (const std::exception& e) {
+        set_error(e.what());
+        return nullptr;
+    } catch (...) {
+        set_error("krisite_mesh_load_file: unknown exception");
+        return nullptr;
+    }
+}
+
+KRISITE_C_API int krisite_mesh_save_file(const krisite_mesh_t* mesh, const char* path,
+                                         int quant_bits) {
+    clear_error();
+    try {
+        if (mesh == nullptr || path == nullptr || path[0] == '\0') {
+            set_error("krisite_mesh_save_file: invalid arguments");
+            return 0;
+        }
+        const auto surf = mesh->to_surface();
+        const std::string ext = lowercase_ext(path);
+        std::vector<std::uint8_t> bytes;
+        if (ext == "krs") {
+            krisite::codec::MeshEncodeOptions opt;
+            opt.quant_bits = (quant_bits > 0) ? std::clamp(quant_bits, 8, 26) : 14;
+            opt.use_edgebreaker = true;
+            auto enc = krisite::codec::encode_surface_mesh(surf, opt);
+            if (!enc.stats.ok) {
+                set_error("krisite_mesh_save_file: KRS encode failed");
+                return 0;
+            }
+            bytes = std::move(enc.bytes);
+        } else if (ext == "glb") {
+            bytes = krisite::io::write_glb(surf);
+        } else if (ext == "stl") {
+            bytes = krisite::io::write_stl_binary(surf);
+        } else if (ext == "ply") {
+            bytes = krisite::io::write_ply_binary(surf);
+        } else if (ext == "obj") {
+            const std::string txt = krisite::io::write_obj_string(surf);
+            bytes.assign(txt.begin(), txt.end());
+        } else {
+            set_error(
+                "krisite_mesh_save_file: unsupported extension (use .krs/.glb/.stl/.ply/.obj)");
+            return 0;
+        }
+        if (!krisite::io::write_bytes_file(path, bytes.data(), bytes.size())) {
+            set_error("krisite_mesh_save_file: failed to write file");
+            return 0;
+        }
+        return 1;
+    } catch (const std::exception& e) {
+        set_error(e.what());
+        return 0;
+    } catch (...) {
+        set_error("krisite_mesh_save_file: unknown exception");
+        return 0;
+    }
+}
+
+KRISITE_C_API int krisite_mesh_encode_krs(const krisite_mesh_t* mesh, int quant_bits,
+                                          uint8_t** out_data, size_t* out_size) {
+    clear_error();
+    try {
+        if (mesh == nullptr || out_data == nullptr || out_size == nullptr) {
+            set_error("krisite_mesh_encode_krs: null argument");
+            return 0;
+        }
+        *out_data = nullptr;
+        *out_size = 0;
+        krisite::codec::MeshEncodeOptions opt;
+        opt.quant_bits = (quant_bits > 0) ? std::clamp(quant_bits, 8, 26) : 14;
+        opt.use_edgebreaker = true;
+        const auto enc = krisite::codec::encode_surface_mesh(mesh->to_surface(), opt);
+        if (!enc.stats.ok || enc.bytes.empty()) {
+            set_error("krisite_mesh_encode_krs: encode failed");
+            return 0;
+        }
+        auto* buf = static_cast<uint8_t*>(std::malloc(enc.bytes.size()));
+        if (buf == nullptr) {
+            set_error("krisite_mesh_encode_krs: out of memory");
+            return 0;
+        }
+        std::memcpy(buf, enc.bytes.data(), enc.bytes.size());
+        *out_data = buf;
+        *out_size = enc.bytes.size();
+        return 1;
+    } catch (const std::exception& e) {
+        set_error(e.what());
+        return 0;
+    } catch (...) {
+        set_error("krisite_mesh_encode_krs: unknown exception");
+        return 0;
+    }
+}
+
+KRISITE_C_API krisite_mesh_t* krisite_mesh_decode_krs(const uint8_t* data, size_t size) {
+    clear_error();
+    try {
+        if (data == nullptr || size < 12) {
+            set_error("krisite_mesh_decode_krs: invalid input");
+            return nullptr;
+        }
+        auto dec = krisite::codec::decode_surface_mesh(data, size);
+        if (!dec.ok) {
+            set_error("krisite_mesh_decode_krs: invalid or corrupted KRS stream");
+            return nullptr;
+        }
+        return krisite_mesh::from_surface(std::move(dec.mesh)).release();
+    } catch (const std::exception& e) {
+        set_error(e.what());
+        return nullptr;
+    } catch (...) {
+        set_error("krisite_mesh_decode_krs: unknown exception");
+        return nullptr;
+    }
+}
+
+/* ---- Phase 9-12: Convex Hull, Repair, Certified QEM, Exact SDF & Heat Geodesics ---- */
+
+KRISITE_C_API krisite_mesh_t* krisite_convex_hull_3d(const double* points_xyz, size_t point_count) {
+    clear_error();
+    try {
+        if (points_xyz == nullptr || point_count < 4) {
+            set_error("krisite_convex_hull_3d: need at least 4 points");
+            return nullptr;
+        }
+        std::vector<krisite::geom::Vec3d> pts(point_count);
+        for (size_t i = 0; i < point_count; ++i) {
+            pts[i] = {points_xyz[3 * i + 0], points_xyz[3 * i + 1], points_xyz[3 * i + 2]};
+        }
+        const auto xf = krisite::geom::GridTransform::from_points(pts, 0.9);
+        std::vector<krisite::geom::IPoint> qpts(point_count);
+        for (size_t i = 0; i < point_count; ++i) {
+            qpts[i] = krisite::geom::quantize(pts[i], xf);
+        }
+        const auto hull = krisite::geom::convex_hull_3d(qpts);
+        if (hull.degenerate || hull.mesh.triangles.empty()) {
+            set_error("krisite_convex_hull_3d: degenerate input point set");
+            return nullptr;
+        }
+        auto out = std::make_unique<krisite_mesh>();
+        out->world_vertices.resize(hull.mesh.vertices.size());
+        for (size_t i = 0; i < hull.mesh.vertices.size(); ++i) {
+            if (i < hull.vertex_to_input.size() && hull.vertex_to_input[i] < point_count) {
+                out->world_vertices[i] = pts[hull.vertex_to_input[i]];
+            } else {
+                out->world_vertices[i] = krisite::geom::dequantize(hull.mesh.vertices[i], xf);
+            }
+        }
+        out->triangles = hull.mesh.triangles;
+        return out.release();
+    } catch (const std::exception& e) {
+        set_error(e.what());
+        return nullptr;
+    } catch (...) {
+        set_error("krisite_convex_hull_3d: unknown exception");
+        return nullptr;
+    }
+}
+
+KRISITE_C_API krisite_mesh_t* krisite_mesh_fill_holes(const krisite_mesh_t* mesh,
+                                                      int fair_biharmonic) {
+    clear_error();
+    try {
+        if (mesh == nullptr || mesh->triangles.empty()) {
+            set_error("krisite_mesh_fill_holes: null or empty mesh");
+            return nullptr;
+        }
+        krisite::repair::HoleFillOptions opt;
+        opt.fair_biharmonic = (fair_biharmonic != 0);
+        auto res = krisite::repair::fill_holes_biharmonic(mesh->to_surface(), opt);
+        return krisite_mesh::from_surface(std::move(res.surface)).release();
+    } catch (const std::exception& e) {
+        set_error(e.what());
+        return nullptr;
+    } catch (...) {
+        set_error("krisite_mesh_fill_holes: unknown exception");
+        return nullptr;
+    }
+}
+
+KRISITE_C_API krisite_mesh_t* krisite_mesh_simplify_qem(const krisite_mesh_t* mesh,
+                                                        size_t target_triangles,
+                                                        int prevent_self_intersection) {
+    clear_error();
+    try {
+        if (mesh == nullptr || mesh->triangles.empty()) {
+            set_error("krisite_mesh_simplify_qem: null or empty mesh");
+            return nullptr;
+        }
+        krisite::remesh::QemOptions opt;
+        opt.target_triangles = target_triangles;
+        opt.prevent_self_intersection = (prevent_self_intersection != 0);
+        auto res = krisite::remesh::simplify_qem_certified(mesh->to_surface(), opt);
+        return krisite_mesh::from_surface(std::move(res.surface)).release();
+    } catch (const std::exception& e) {
+        set_error(e.what());
+        return nullptr;
+    } catch (...) {
+        set_error("krisite_mesh_simplify_qem: unknown exception");
+        return nullptr;
+    }
+}
+
+KRISITE_C_API int krisite_mesh_sdf_eval(const krisite_mesh_t* mesh, const double* query_xyz,
+                                        size_t query_count, double* out_sdf, int threads) {
+    clear_error();
+    try {
+        if (mesh == nullptr || mesh->triangles.empty()) {
+            set_error("krisite_mesh_sdf_eval: null or empty mesh");
+            return 0;
+        }
+        if (query_count > 0 && (query_xyz == nullptr || out_sdf == nullptr)) {
+            set_error("krisite_mesh_sdf_eval: null query/output buffer");
+            return 0;
+        }
+        if (query_count == 0) return 1;
+        auto* mut = const_cast<krisite_mesh_t*>(mesh);
+        if (!mut->sdf_acc) {
+            mut->sdf_acc = std::make_unique<krisite::sdf::ExactSdf>(mut->to_surface());
+        }
+        std::vector<krisite::geom::Vec3d> qs(query_count);
+        for (size_t i = 0; i < query_count; ++i) {
+            qs[i] = {query_xyz[3 * i + 0], query_xyz[3 * i + 1], query_xyz[3 * i + 2]};
+        }
+        const unsigned nt = (threads > 1) ? static_cast<unsigned>(threads) : 1u;
+        const auto vals = mut->sdf_acc->eval_batch(qs, nt, 2.0);
+        std::memcpy(out_sdf, vals.data(), query_count * sizeof(double));
+        return 1;
+    } catch (const std::exception& e) {
+        set_error(e.what());
+        return 0;
+    } catch (...) {
+        set_error("krisite_mesh_sdf_eval: unknown exception");
+        return 0;
+    }
+}
+
+KRISITE_C_API int krisite_mesh_heat_geodesics(const krisite_mesh_t* mesh, uint32_t source_vertex,
+                                              double* out_dist, size_t max_vertices) {
+    clear_error();
+    try {
+        if (mesh == nullptr || mesh->triangles.empty()) {
+            set_error("krisite_mesh_heat_geodesics: null or empty mesh");
+            return 0;
+        }
+        if (out_dist == nullptr || max_vertices < mesh->world_vertices.size() ||
+            source_vertex >= mesh->world_vertices.size()) {
+            set_error("krisite_mesh_heat_geodesics: invalid source vertex or output buffer");
+            return 0;
+        }
+        auto* mut = const_cast<krisite_mesh_t*>(mesh);
+        if (!mut->heat_acc) {
+            auto hg = std::make_unique<krisite::ddg::HeatGeodesics>();
+            if (!hg->precompute(mut->to_surface())) {
+                set_error("krisite_mesh_heat_geodesics: precompute failed");
+                return 0;
+            }
+            mut->heat_acc = std::move(hg);
+        }
+        const auto dist =
+            mut->heat_acc->compute_distance({static_cast<std::int32_t>(source_vertex)});
+        std::memcpy(out_dist, dist.data(), mesh->world_vertices.size() * sizeof(double));
+        return 1;
+    } catch (const std::exception& e) {
+        set_error(e.what());
+        return 0;
+    } catch (...) {
+        set_error("krisite_mesh_heat_geodesics: unknown exception");
+        return 0;
     }
 }
 

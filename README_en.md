@@ -19,10 +19,10 @@ point-cloud compression, meshing, and exact boolean operations.
 **Side-of-plane, orientation and intersection decisions are made in fixed-width exact
 integer arithmetic** — no floating point, no tolerances.
 
-**Phases 0–12 (exact boolean core, optional CUDA GPU backend, exact 3D Convex Hull/Delaunay, zero-dep sparse LDLT/PCG, DDG/Heat geodesics, GWN reconstruction/repair/certified QEM, TDA/persistent homology, ARAP/elasto-plastic FEM/NSI-auto-repair sculpting, exact CAD modeling, and Exact SDF/ACD; 37/37 Lean 4 theorems verified) are complete** (`v0.5.0`).
+**Phases 0–13 (exact boolean core, optional CUDA GPU backend, exact 3D Convex Hull/Delaunay, zero-dep sparse LDLT/PCG, DDG/Heat geodesics, GWN reconstruction/repair/certified QEM, TDA/persistent homology, ARAP/elasto-plastic FEM/NSI-auto-repair sculpting, exact CAD modeling, Exact SDF/ACD, zero-dep KRS (`.krs`) mesh codec, OBJ/STL/PLY/glTF I/O, and full C11 ABI + Python package/CLI; 37/37 Lean 4 theorems verified) are complete** (`v0.5.2`).
 
 > **Live Browser Demo (Zero-Install WASM + WebGL2)**: https://cetusk.github.io/Krisite/demo/
-> Try direct-touch 3D CSG carving/stamping, live 3D ARAP grab deformation, NSI-auto-repair clay sculpting, 3D Alpha Complex persistence barcodes, and Exact SDF hover probing directly in your browser.
+> Try all 9 interactive modes in your browser: direct-touch 3D CSG carving/stamping, live 3D ARAP grab deformation, NSI-auto-repair clay sculpting, 3D Alpha Complex persistence barcodes, Exact SDF probing, and KRS (`.krs`) compression + OBJ/STL/PLY/GLB drag-and-drop import/export with full Undo/Redo.
 [`docs/ROADMAP.md`](docs/ROADMAP.md) is the single source of truth for project status (Japanese).
 
 ## What exists today
@@ -34,7 +34,11 @@ integer arithmetic** — no floating point, no tolerances.
 | `mesh/` `octree/` `csg/` | Exact booleans ($\cup$ / $\cap$ / $\setminus$, **$n$-ary**), topology checks, adaptive subdivision, local BSP, **contact splitting** (including radial ordering about an edge), winding-vector classification, **degeneracy-free triangulation**, convex splitting at the entry | [`SPEC-phase1.md`](docs/SPEC-phase1.md) – [`SPEC-phase3.md`](docs/SPEC-phase3.md) |
 | `par/` | Persistent thread pool. **Output is bit-identical regardless of thread count** | [`SPEC-phase4.md`](docs/SPEC-phase4.md) |
 | `gwn/` | Real-valued Generalized Winding Numbers (`MeshGwn` / `PointCloudGwn`) via 2nd-order multipole BVH for open/cracked meshes and oriented point clouds | [`ROADMAP.md`](docs/ROADMAP.md) |
-| `krisite_c.h` / `python/` | Zero-dependency pure C11 ABI shared library (`libkrisite_c`) and Python `ctypes` bindings | [`ROADMAP.md`](docs/ROADMAP.md) |
+| `delaunay/` `linalg/` `ddg/` | Exact 3D Quickhull & Bowyer–Watson Delaunay, zero-dep sparse `SimplicialLDLT` / `PCG`, cotangent Laplacian, curvature & Heat Geodesics | [`ROADMAP.md`](docs/ROADMAP.md) |
+| `reconstruct/` `repair/` `remesh/` `tda/` | GWN & Alpha Shape reconstruction, biharmonic hole filling, certified non-self-intersecting QEM, simplicial & persistent homology | [`ROADMAP.md`](docs/ROADMAP.md) |
+| `deform/` `cad/` `sdf/` | Pre-factored ARAP / Biharmonic / elasto-plastic FEM, NSI-safe clay sculpt, exact CAD offset/shell/loft, Exact SDF BVH & ACD | [`ROADMAP.md`](docs/ROADMAP.md) |
+| `codec/` `io/` | Zero-dependency **KRS (`.krs`)** mesh codec (Edgebreaker + Parallelogram + rANS, up to 35.8× vs STL) & OBJ/STL/PLY (incl. Stanford big-endian)/glTF `.glb` I/O | [`ROADMAP.md`](docs/ROADMAP.md) |
+| `krisite_c.h` / `python/` | Pure C11 ABI (`libkrisite_c`), zero-dep Python package (`pip install .`), and CLI (`python -m krisite info / convert / seal / simplify`) | [`ROADMAP.md`](docs/ROADMAP.md) |
 
 ## Usage
 

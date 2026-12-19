@@ -18,3 +18,7 @@ target_include_directories(soup_bench PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/../tes
 # **コーパスは使いません**（葉の分布を独立に振る必要があるため、入力を自分で作ります）。
 add_executable(stage_bench stage_bench.cpp)
 target_link_libraries(stage_bench PRIVATE krisite)
+
+# Phase 0-13 全機能総合ベンチマーク（v0.5.2）
+add_executable(full_suite_bench full_suite_bench.cpp)
+target_link_libraries(full_suite_bench PRIVATE krisite)
