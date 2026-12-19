@@ -15,6 +15,7 @@
 #include "krisite/cad/cad_modeling.hpp"
 #include "krisite/codec/mesh_codec.hpp"
 #include "krisite/codec/rans.hpp"
+#include "krisite/collision/bounding_gjk.hpp"
 #include "krisite/config.hpp"
 #include "krisite/csg/engine_router.hpp"
 #include "krisite/csg/localized_boolean.hpp"
@@ -34,6 +35,7 @@
 #include "krisite/geom/predicates.hpp"
 #include "krisite/geom/quantize.hpp"
 #include "krisite/geom/widths.hpp"
+#include "krisite/geom2d/geom2d.hpp"
 #include "krisite/gpu/gpu_backend.hpp"
 #include "krisite/gwn/mesh_gwn.hpp"
 #include "krisite/gwn/point_cloud_gwn.hpp"
@@ -50,6 +52,7 @@
 #include "krisite/sdf/exact_sdf_acd.hpp"
 #include "krisite/tda/homology.hpp"
 #include "krisite/tda/persistent_homology.hpp"
+#include "krisite/voronoi/voronoi3d.hpp"
 
 namespace kri = krisite;
 
