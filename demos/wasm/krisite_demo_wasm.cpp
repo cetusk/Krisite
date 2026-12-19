@@ -1226,6 +1226,8 @@ struct ArapInteractiveState {
     std::vector<geom::Vec3d> handle_pos;
     std::vector<ArapSnapshot> history;
     std::vector<ArapSnapshot> redo_history;
+    deform::ArapSolver cached_solver;
+    std::vector<std::uint8_t> cached_is_h;
     int mesh_id = -1;
 };
 ArapInteractiveState g_arap_state;
@@ -1240,7 +1242,9 @@ struct SculptInteractiveState {
 };
 SculptInteractiveState g_sculpt_state;
 
-// Tracks the latest active 3D surface across ALL modes for universal Export & Send-To pipeline
+// Zero-copy active 3D surface source tracker across ALL modes (eliminates per-tick deep copies!)
+enum class ActiveSurfKind { None, Csg, Arap, Sculpt, Codec, Custom };
+ActiveSurfKind g_active_kind = ActiveSurfKind::None;
 ddg::SurfaceMesh g_active_surface;
 
 inline void push_arap_history() {
@@ -1288,6 +1292,23 @@ std::size_t g_codec_ply_bytes = 0;
 std::size_t g_codec_glb_bytes = 0;
 std::vector<std::uint8_t> g_codec_krmc_bytes;
 std::vector<std::uint8_t> g_export_buf;
+
+inline const ddg::SurfaceMesh& get_active_surface() noexcept {
+    switch (g_active_kind) {
+        case ActiveSurfKind::Csg:
+            return g_csg_canvas.mesh;
+        case ActiveSurfKind::Arap:
+            return g_arap_state.current;
+        case ActiveSurfKind::Sculpt:
+            return g_sculpt_state.mesh;
+        case ActiveSurfKind::Codec:
+            return g_codec_decoded.empty() ? g_codec_orig : g_codec_decoded;
+        case ActiveSurfKind::Custom:
+            return g_codec_custom;
+        default:
+            return g_active_surface;
+    }
+}
 
 std::vector<geom::Vec3d> g_alpha5d_pts;
 delaunay::Delaunay3D g_alpha5d_del;
@@ -1413,7 +1434,7 @@ inline void append_wire_edges(const ddg::SurfaceMesh& m) {
 inline void emit_csg_canvas(double compute_ms) {
     g_buf.clear();
     const auto& m = g_csg_canvas.mesh;
-    g_active_surface = m;
+    g_active_kind = ActiveSurfKind::Csg;
     const mesh::TopologyReport topo = mesh::check_topology(m.triangles);
     const ddg::SurfaceTopology stopo = ddg::build_topology(m);
     std::vector<std::array<float, 3>> tri_rgb(m.triangles.size(), {0.25f, 0.65f, 0.98f});
@@ -1441,7 +1462,7 @@ inline void emit_arap_interactive(double compute_ms, int iters, int active_v) {
     g_buf.clear();
     const auto& rest = g_arap_state.rest;
     const auto& curr = g_arap_state.current;
-    g_active_surface = curr;
+    g_active_kind = ActiveSurfKind::Arap;
     const std::size_t nv = curr.vertices.size();
     const ddg::SurfaceTopology topo = ddg::build_topology(curr);
 
@@ -1484,7 +1505,7 @@ inline void emit_sculpt_interactive(double compute_ms, bool had_si, bool repaire
                                     bool check_nsi_now = true) {
     g_buf.clear();
     const auto& m = g_sculpt_state.mesh;
-    g_active_surface = m;
+    g_active_kind = ActiveSurfKind::Sculpt;
     const ddg::SurfaceTopology topo = ddg::build_topology(m);
     const bool final_nsi = check_nsi_now ? surface_is_self_intersecting(m) : false;
 
@@ -2782,6 +2803,7 @@ KRI_EXPORT void kri_demo_arap_interactive_init(int mesh_id) {
     studio::g_arap_state.current = studio::g_arap_state.rest;
     studio::g_arap_state.history.clear();
     studio::g_arap_state.redo_history.clear();
+    studio::g_arap_state.cached_is_h.clear();
     const std::size_t nv = studio::g_arap_state.rest.vertices.size();
     studio::g_arap_state.pinned.assign(nv, 0);
     studio::g_arap_state.handle_pos = studio::g_arap_state.rest.vertices;
@@ -2877,8 +2899,13 @@ KRI_EXPORT void kri_demo_arap_interactive_drag(int grab_v, float gx, float gy, f
     deform::ArapOptions aopt;
     aopt.max_iters = 8;
     aopt.rel_tol = 1e-5;
-    const deform::DeformResult dres =
-        deform::deform_arap(studio::g_arap_state.rest, is_h, hpos, aopt);
+    if (!studio::g_arap_state.cached_solver.is_ready() ||
+        studio::g_arap_state.cached_is_h != is_h) {
+        studio::g_arap_state.cached_solver.precompute(studio::g_arap_state.rest, is_h);
+        studio::g_arap_state.cached_is_h = is_h;
+    }
+    const deform::DeformResult dres = studio::g_arap_state.cached_solver.solve(
+        hpos, aopt, &studio::g_arap_state.current.vertices);
     studio::g_arap_state.current = dres.surface;
     if (commit_pin != 0) {
         studio::g_arap_state.pinned[static_cast<std::size_t>(grab_v)] = 1;
@@ -3177,7 +3204,7 @@ KRI_EXPORT void kri_demo_run_codec(int preset, int quant_bits, int view_mode) {
 
     studio::g_codec_krmc_bytes = enc.bytes;
     studio::g_codec_decoded = dec.ok ? dec.mesh : orig;
-    studio::g_active_surface = studio::g_codec_decoded;
+    studio::g_active_kind = studio::ActiveSurfKind::Codec;
     const ddg::SurfaceMesh& vis = studio::g_codec_decoded;
     const ddg::SurfaceTopology topo = ddg::build_topology(vis);
 
@@ -3346,18 +3373,18 @@ KRI_EXPORT int kri_demo_codec_import(const std::uint8_t* ptr, int len, int fmt_h
     }
 
     studio::g_codec_custom = std::move(loaded);
-    studio::g_active_surface = studio::g_codec_custom;
+    studio::g_active_kind = studio::ActiveSurfKind::Custom;
     studio::g_codec_preset = -1;  // force refresh on next run_codec(4, ...)
     return 1;
 }
 
 KRI_EXPORT int kri_demo_export_active(int fmt) {
     studio::g_export_buf.clear();
+    const ddg::SurfaceMesh& active = studio::get_active_surface();
     const ddg::SurfaceMesh& m =
-        !studio::g_active_surface.empty()
-            ? studio::g_active_surface
-            : (!studio::g_codec_decoded.empty() ? studio::g_codec_decoded
-                                                : studio::g_csg_canvas.mesh);
+        !active.empty() ? active
+                        : (!studio::g_codec_decoded.empty() ? studio::g_codec_decoded
+                                                            : studio::g_csg_canvas.mesh);
     if (m.empty()) return 0;
 
     if (fmt == 0) {
@@ -3381,8 +3408,9 @@ KRI_EXPORT int kri_demo_export_active(int fmt) {
 // Send active/imported mesh directly into CSG (0), ARAP (1), Sculpt (2), Codec (3), or Hole-Fill
 // Seal (4)
 KRI_EXPORT int kri_demo_send_active_to(int target, int max_tris) {
-    if (studio::g_active_surface.empty()) return 0;
-    ddg::SurfaceMesh m = studio::g_active_surface;
+    const ddg::SurfaceMesh& active = studio::get_active_surface();
+    if (active.empty()) return 0;
+    ddg::SurfaceMesh m = active;
 
     // Auto-seal open boundary holes (e.g. classic Stanford Bunny bottom scan holes!) for CSG or
     // Seal mode
@@ -3463,7 +3491,7 @@ KRI_EXPORT int kri_demo_send_active_to(int target, int max_tris) {
     if (target == 3 || target == 4) {
         // Send to Codec / I/O (target 4 also applies watertight hole seal first!)
         studio::g_codec_custom = m;
-        studio::g_active_surface = m;
+        studio::g_active_kind = studio::ActiveSurfKind::Custom;
         studio::g_codec_preset = -1;
         return 1;
     }

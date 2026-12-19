@@ -116,8 +116,14 @@ struct ManifoldHalfEdge {
         if (nf == 0 || num_verts == 0) return he;
 
         he.opp.assign(nf * 3u, std::numeric_limits<std::uint32_t>::max());
-        std::unordered_map<std::uint64_t, std::uint32_t> dir_map;
-        dir_map.reserve(nf * 3u);
+        // Flat sorted undirected edge array: zero hash-node heap churn, 3x lower memory!
+        struct HalfEntry {
+            std::uint64_t ukey;  // (min(u,v) << 32) | max(u,v)
+            std::uint32_t h;
+            bool fwd;  // u < v
+        };
+        std::vector<HalfEntry> entries;
+        entries.reserve(nf * 3u);
 
         for (std::size_t t = 0; t < nf; ++t) {
             const auto& tri = tris[t];
@@ -127,22 +133,22 @@ struct ManifoldHalfEdge {
                 const std::uint32_t u = tri[k];
                 const std::uint32_t v = tri[(k + 1u) % 3u];
                 const std::uint32_t h = static_cast<std::uint32_t>(t * 3u + k);
-                const std::uint64_t key = edge_key(u, v);
-                // Duplicate directed half-edge -> non-manifold or non-orientable
-                if (!dir_map.emplace(key, h).second) return he;
+                const bool fwd = (u < v);
+                const std::uint64_t ukey = fwd ? edge_key(u, v) : edge_key(v, u);
+                entries.push_back({ukey, h, fwd});
             }
         }
+        std::sort(entries.begin(), entries.end(),
+                  [](const HalfEntry& a, const HalfEntry& b) { return a.ukey < b.ukey; });
 
-        for (std::size_t t = 0; t < nf; ++t) {
-            const auto& tri = tris[t];
-            for (std::uint32_t k = 0; k < 3; ++k) {
-                const std::uint32_t u = tri[k];
-                const std::uint32_t v = tri[(k + 1u) % 3u];
-                const std::uint32_t h = static_cast<std::uint32_t>(t * 3u + k);
-                const auto it = dir_map.find(edge_key(v, u));
-                if (it == dir_map.end()) return he;  // boundary edge or inconsistent winding
-                he.opp[h] = it->second;
-            }
+        if ((entries.size() & 1u) != 0) return he;
+        for (std::size_t i = 0; i < entries.size(); i += 2) {
+            const HalfEntry& a = entries[i];
+            const HalfEntry& b = entries[i + 1u];
+            if (a.ukey != b.ukey || a.fwd == b.fwd) return he;
+            if (i + 2u < entries.size() && entries[i + 2u].ukey == a.ukey) return he;
+            he.opp[a.h] = b.h;
+            he.opp[b.h] = a.h;
         }
 
         // Also reject vertex-pinch non-manifold meshes (multiple disconnected fans at one vertex)
@@ -317,7 +323,7 @@ struct BoundaryState {
 // Core Integer Mesh Encoder (Edgebreaker Mode + Indexed Fallback Mode)
 // ============================================================================
 
-inline void encode_integer_mesh_edgebreaker(const std::vector<Int3>& qpts,
+inline bool encode_integer_mesh_edgebreaker(const std::vector<Int3>& qpts,
                                             const std::vector<mesh::Tri>& tris,
                                             const ManifoldHalfEdge& mhe, ByteWriter& out,
                                             MeshCodecStats& stats) {
@@ -505,6 +511,9 @@ inline void encode_integer_mesh_edgebreaker(const std::vector<Int3>& qpts,
                         break;
                     }
                 }
+                if (stack_idx == BoundaryState::kNone || stack_idx >= bs.stack.size()) {
+                    return false;
+                }
                 ops.push_back(kOpM);
                 ++stats.op_counts[kOpM];
                 extra_u.push_back(stack_idx);
@@ -566,6 +575,7 @@ inline void encode_integer_mesh_edgebreaker(const std::vector<Int3>& qpts,
     encode_signed_residuals(ry, out);
     encode_signed_residuals(rz, out);
     stats.geometry_bytes = out.buf.size() - geom_start;
+    return true;
 }
 
 inline bool decode_integer_mesh_edgebreaker(ByteReader& in, std::size_t expected_verts,
@@ -690,11 +700,13 @@ inline bool decode_integer_mesh_edgebreaker(ByteReader& in, std::size_t expected
                 if (op == kOpS) {
                     if (ex_cur >= extra_u.size()) return false;
                     const std::uint64_t off = extra_u[ex_cur++];
+                    if (off == 0 || off >= bs.edges.size()) return false;
                     in_e = bs.advance_on_loop(g, static_cast<std::uint32_t>(off));
                 } else {
                     if (ex_cur + 1 >= extra_u.size()) return false;
                     const std::uint64_t sidx = extra_u[ex_cur++];
                     const std::uint64_t off = extra_u[ex_cur++];
+                    if (off >= bs.edges.size()) return false;
                     bs.prune_stack_excluding(g);
                     if (sidx >= bs.stack.size()) return false;
                     const std::uint32_t rep = bs.stack[static_cast<std::size_t>(sidx)];
@@ -930,7 +942,13 @@ inline EncodeResult encode_surface_mesh(const ddg::SurfaceMesh& mesh,
     res.stats.exact_ipoint = false;
 
     if (mode == detail::kModeEdgebreaker) {
-        detail::encode_integer_mesh_edgebreaker(qpts, compact_t, mhe, payload, res.stats);
+        const std::size_t snap_sz = payload.buf.size();
+        if (!detail::encode_integer_mesh_edgebreaker(qpts, compact_t, mhe, payload, res.stats)) {
+            payload.buf.resize(snap_sz);
+            payload.buf[0] = detail::kModeIndexed;
+            res.stats.op_counts = {};
+            detail::encode_integer_mesh_indexed(qpts, compact_t, payload, res.stats);
+        }
     } else {
         detail::encode_integer_mesh_indexed(qpts, compact_t, payload, res.stats);
     }
@@ -967,13 +985,20 @@ inline DecodeSurfaceResult decode_surface_mesh(const std::uint8_t* data, std::si
     const std::uint8_t qbits = r.u8();
     const std::uint64_t nv = r.varint();
     const std::uint64_t nf = r.varint();
-    if (!r.ok || nv == 0 || nf == 0 || (flags & detail::kFlagExactIPoint) != 0) return res;
+    if (!r.ok || nv == 0 || nf == 0 || nv > (std::uint64_t(1) << 25) ||
+        nf > (std::uint64_t(1) << 26) || nv > size * 16u + 64u || nf > size * 32u + 64u ||
+        (flags & detail::kFlagExactIPoint) != 0) {
+        return res;
+    }
 
     const double bx = r.f64();
     const double by = r.f64();
     const double bz = r.f64();
     const double step = r.f64();
-    if (!r.ok || !std::isfinite(step) || step <= 0.0) return res;
+    if (!r.ok || !std::isfinite(bx) || !std::isfinite(by) || !std::isfinite(bz) ||
+        !std::isfinite(step) || step <= 0.0) {
+        return res;
+    }
 
     std::vector<detail::Int3> qpts;
     std::vector<mesh::Tri> tris;
@@ -1064,7 +1089,13 @@ inline EncodeResult encode_exact_trimesh(const mesh::TriMesh& mesh, bool use_edg
     res.stats.exact_ipoint = true;
 
     if (mode == detail::kModeEdgebreaker) {
-        detail::encode_integer_mesh_edgebreaker(qpts, compact_t, mhe, payload, res.stats);
+        const std::size_t snap_sz = payload.buf.size();
+        if (!detail::encode_integer_mesh_edgebreaker(qpts, compact_t, mhe, payload, res.stats)) {
+            payload.buf.resize(snap_sz);
+            payload.buf[0] = detail::kModeIndexed;
+            res.stats.op_counts = {};
+            detail::encode_integer_mesh_indexed(qpts, compact_t, payload, res.stats);
+        }
     } else {
         detail::encode_integer_mesh_indexed(qpts, compact_t, payload, res.stats);
     }
@@ -1101,7 +1132,11 @@ inline DecodeExactResult decode_exact_trimesh(const std::uint8_t* data, std::siz
     const std::uint8_t cbits = r.u8();
     const std::uint64_t nv = r.varint();
     const std::uint64_t nf = r.varint();
-    if (!r.ok || nv == 0 || nf == 0 || (flags & detail::kFlagExactIPoint) == 0) return res;
+    if (!r.ok || nv == 0 || nf == 0 || nv > (std::uint64_t(1) << 25) ||
+        nf > (std::uint64_t(1) << 26) || nv > size * 16u + 64u || nf > size * 32u + 64u ||
+        (flags & detail::kFlagExactIPoint) == 0) {
+        return res;
+    }
 
     std::vector<detail::Int3> qpts;
     std::vector<mesh::Tri> tris;

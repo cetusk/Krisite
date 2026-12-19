@@ -155,151 +155,214 @@ inline TopologyReport check_topology(const std::vector<Tri>& tris) {
         if (t[0] == t[1] || t[1] == t[2] || t[0] == t[2]) r.no_degenerate = false;
     }
 
-    // ---- 辺の集計 ----
-    // 無向辺 → (接する面数, 有向 (a,b) の出現数, 有向 (b,a) の出現数)
-    struct EdgeInfo {
-        int count = 0;
-        int fwd = 0;  // (u,v) の向き（u < v）
-        int bwd = 0;  // (v,u) の向き
-        std::size_t face[2] = {0, 0};
+    // ---- 辺の集計（フラット配列ソート・赤黒木ゼロ）----
+    const std::size_t nf = tris.size();
+    std::vector<VertexId> used_verts;
+    used_verts.reserve(nf * 3u);
+    struct RawEdge {
+        std::uint64_t ukey;
+        std::uint32_t face;
+        bool fwd;
     };
-    std::map<std::pair<VertexId, VertexId>, EdgeInfo> edges;
-    std::set<VertexId> used;
+    std::vector<RawEdge> raw_edges;
+    raw_edges.reserve(nf * 3u);
 
-    for (std::size_t fi = 0; fi < tris.size(); ++fi) {
+    for (std::size_t fi = 0; fi < nf; ++fi) {
         const Tri& t = tris[fi];
-        for (int k = 0; k < 3; ++k) used.insert(t[k]);
+        used_verts.push_back(t[0]);
+        used_verts.push_back(t[1]);
+        used_verts.push_back(t[2]);
         for (int k = 0; k < 3; ++k) {
             const VertexId a = t[k], b = t[(k + 1) % 3];
-            EdgeInfo& ei = edges[detail::undirected(a, b)];
-            if (ei.count < 2) ei.face[ei.count] = fi;
-            ++ei.count;
-            if (a < b) {
-                ++ei.fwd;
-            } else {
-                ++ei.bwd;
-            }
+            const bool fwd = (a < b);
+            const VertexId lo = fwd ? a : b;
+            const VertexId hi = fwd ? b : a;
+            raw_edges.push_back(
+                {(static_cast<std::uint64_t>(lo) << 32u) | static_cast<std::uint64_t>(hi),
+                 static_cast<std::uint32_t>(fi), fwd});
         }
     }
-    r.v = used.size();
-    r.e = edges.size();
+    std::sort(used_verts.begin(), used_verts.end());
+    used_verts.erase(std::unique(used_verts.begin(), used_verts.end()), used_verts.end());
+    const std::size_t nv = used_verts.size();
+    r.v = nv;
 
-    // ---- 辺多様体と向きの整合 ----
+    // 頂点 ID -> 0..nv-1 への高速変換（密 ID なら O(1)、疎 ID なら O(log V)）
+    const bool dense_v = (!used_verts.empty() && used_verts.back() <= nv * 4u + 64u);
+    std::vector<std::uint32_t> dense_map;
+    if (dense_v) {
+        dense_map.assign(static_cast<std::size_t>(used_verts.back()) + 1u,
+                         std::numeric_limits<std::uint32_t>::max());
+        for (std::size_t i = 0; i < nv; ++i)
+            dense_map[used_verts[i]] = static_cast<std::uint32_t>(i);
+    }
+    auto vid_to_dense = [&](VertexId v) noexcept -> std::uint32_t {
+        if (dense_v) return dense_map[v];
+        const auto it = std::lower_bound(used_verts.begin(), used_verts.end(), v);
+        return static_cast<std::uint32_t>(it - used_verts.begin());
+    };
+
+    std::sort(raw_edges.begin(), raw_edges.end(),
+              [](const RawEdge& a, const RawEdge& b) { return a.ukey < b.ukey; });
+
     r.edge_manifold = true;
     r.oriented = true;
-    for (const auto& kv : edges) {
-        const EdgeInfo& ei = kv.second;
-        if (ei.count != 2) r.edge_manifold = false;
-        if (ei.count == 1) ++r.edges_deficient;
-        if (ei.count >= 3) ++r.edges_excess;
-        if (ei.count % 2 != 0) ++r.edges_odd_degree;
-        r.max_edge_degree = std::max(r.max_edge_degree, static_cast<std::size_t>(ei.count));
-        // SPEC-phase1 §9.3.0.1: 向きの整合は「各辺で #(u,v) = #(v,u)」。
-        // 多様体辺なら 1 = 1、次数 4 の接触辺なら 2 = 2。次数 2 を前提にした
-        // 「fwd == 1 && bwd == 1」は接触辺で必ず落ちるので、こちらが正しい一般形です。
-        if (ei.fwd != ei.bwd) r.oriented = false;
-    }
+    detail::DisjointSet ds(nf);
+    std::vector<std::uint8_t> on_excess_edge(nv, 0);
+    std::size_t unique_edges = 0;
 
-    // ---- 連結成分（辺を共有する面どうしを併合）----
-    detail::DisjointSet ds(tris.size());
-    for (const auto& kv : edges) {
-        if (kv.second.count == 2) ds.unite(kv.second.face[0], kv.second.face[1]);
+    for (std::size_t i = 0; i < raw_edges.size();) {
+        const std::uint64_t key = raw_edges[i].ukey;
+        std::size_t j = i + 1u;
+        int fwd = raw_edges[i].fwd ? 1 : 0;
+        int bwd = raw_edges[i].fwd ? 0 : 1;
+        while (j < raw_edges.size() && raw_edges[j].ukey == key) {
+            if (raw_edges[j].fwd)
+                ++fwd;
+            else
+                ++bwd;
+            ++j;
+        }
+        ++unique_edges;
+        const int cnt = static_cast<int>(j - i);
+        if (cnt != 2) r.edge_manifold = false;
+        if (cnt == 1) ++r.edges_deficient;
+        if (cnt >= 3) {
+            ++r.edges_excess;
+            on_excess_edge[vid_to_dense(static_cast<VertexId>(key >> 32u))] = 1;
+            on_excess_edge[vid_to_dense(static_cast<VertexId>(key & 0xFFFFFFFFu))] = 1;
+        }
+        if (cnt % 2 != 0) ++r.edges_odd_degree;
+        r.max_edge_degree = std::max(r.max_edge_degree, static_cast<std::size_t>(cnt));
+        if (fwd != bwd) r.oriented = false;
+        if (cnt == 2) ds.unite(raw_edges[i].face, raw_edges[i + 1u].face);
+        i = j;
     }
-    std::set<std::size_t> roots;
-    for (std::size_t i = 0; i < tris.size(); ++i) roots.insert(ds.find(i));
+    r.e = unique_edges;
+
+    // ---- 連結成分 ----
+    std::vector<std::uint32_t> roots(nf);
+    for (std::size_t i = 0; i < nf; ++i) roots[i] = static_cast<std::uint32_t>(ds.find(i));
+    std::sort(roots.begin(), roots.end());
+    roots.erase(std::unique(roots.begin(), roots.end()), roots.end());
     r.components = roots.size();
 
-    // 次数 3 以上の辺に接する頂点（辺接触の説明範囲。§9.3.1）
-    std::set<VertexId> on_excess_edge;
-    for (const auto& kv : edges) {
-        if (kv.second.count >= 3) {
-            on_excess_edge.insert(kv.first.first);
-            on_excess_edge.insert(kv.first.second);
-        }
-    }
-
-    // ---- 頂点多様体（頂点まわりのリンクが単一の閉路）----
-    //
-    // 頂点 v に接する三角形 (v,a,b) は、リンク上の有向辺 a→b を与える。
-    // 単一の扇 ⟺ 各頂点の出次数・入次数が 1 で、全体が 1 本の閉路になる。
+    // ---- 頂点多様体（フラット CSR リンク走査・赤黒木ゼロ）----
     {
-        // 三角形の添字も持つ。扇がどの連結成分に属するかを見るため（§9.3.2）
         struct Arc {
-            VertexId from, to;
-            std::size_t tri;
+            VertexId from;
+            VertexId to;
+            std::uint32_t tri;
         };
-        std::map<VertexId, std::vector<Arc>> link;
-        for (std::size_t ti = 0; ti < tris.size(); ++ti) {
+        std::vector<std::uint32_t> deg(nv, 0);
+        for (std::size_t ti = 0; ti < nf; ++ti) {
+            const Tri& t = tris[ti];
+            ++deg[vid_to_dense(t[0])];
+            ++deg[vid_to_dense(t[1])];
+            ++deg[vid_to_dense(t[2])];
+        }
+        std::vector<std::uint32_t> head(nv + 1u, 0);
+        for (std::size_t i = 0; i < nv; ++i) head[i + 1u] = head[i] + deg[i];
+        std::vector<std::uint32_t> cur_pos = head;
+        std::vector<Arc> arcs_flat(nf * 3u);
+        for (std::size_t ti = 0; ti < nf; ++ti) {
             const Tri& t = tris[ti];
             for (int k = 0; k < 3; ++k) {
-                const VertexId v = t[k], a = t[(k + 1) % 3], bb = t[(k + 2) % 3];
-                link[v].push_back(Arc{a, bb, ti});
+                const std::uint32_t dv = vid_to_dense(t[k]);
+                arcs_flat[cur_pos[dv]++] =
+                    Arc{t[(k + 1) % 3], t[(k + 2) % 3], static_cast<std::uint32_t>(ti)};
             }
         }
+
         r.vertex_manifold = true;
-        for (const auto& kv : link) {
-            const auto& arcs = kv.second;
-            std::map<VertexId, VertexId> next;
-            std::map<VertexId, std::size_t> arc_tri;
-            std::map<VertexId, int> indeg;
+        std::vector<std::uint8_t> vis;
+        std::vector<std::size_t> fan_comps;
+        std::vector<VertexId> sorted_to;
+
+        for (std::size_t dv = 0; dv < nv; ++dv) {
+            const std::uint32_t beg = head[dv];
+            const std::uint32_t end = head[dv + 1u];
+            const std::size_t m = static_cast<std::size_t>(end - beg);
+            if (m == 0) continue;
+
+            // Sort local arcs by `from` so lookup & out-degree check are O(m log m) with zero heap
+            // maps!
+            auto ab = arcs_flat.begin() + static_cast<std::ptrdiff_t>(beg);
+            auto ae = arcs_flat.begin() + static_cast<std::ptrdiff_t>(end);
+            std::sort(ab, ae, [](const Arc& x, const Arc& y) { return x.from < y.from; });
+
             bool ok = true;
-            for (const Arc& e : arcs) {
-                if (!next.emplace(e.from, e.to).second) ok = false;  // 出次数 > 1
-                arc_tri.emplace(e.from, e.tri);
-                ++indeg[e.to];
+            sorted_to.resize(m);
+            for (std::size_t i = 0; i < m; ++i) {
+                if (i > 0 && ab[static_cast<std::ptrdiff_t>(i)].from ==
+                                 ab[static_cast<std::ptrdiff_t>(i - 1u)].from) {
+                    ok = false;  // 出次数 > 1
+                    break;
+                }
+                sorted_to[i] = ab[static_cast<std::ptrdiff_t>(i)].to;
             }
             if (!ok) {
                 r.vertex_manifold = false;
                 ++r.nonmanifold_vertices;
-                if (!on_excess_edge.count(kv.first)) ++r.nonmanifold_vertices_unexplained;
+                if (!on_excess_edge[dv]) ++r.nonmanifold_vertices_unexplained;
                 continue;
             }
-            for (const auto& d : indeg) {
-                if (d.second != 1) ok = false;
+            // In-degree == 1 iff sorted_to matches sorted_from identically!
+            std::sort(sorted_to.begin(), sorted_to.end());
+            for (std::size_t i = 0; i < m; ++i) {
+                if (sorted_to[i] != ab[static_cast<std::ptrdiff_t>(i)].from) {
+                    ok = false;
+                    break;
+                }
             }
-            if (!ok || next.size() != arcs.size()) {
+            if (!ok) {
                 r.vertex_manifold = false;
                 ++r.nonmanifold_vertices;
-                if (!on_excess_edge.count(kv.first)) ++r.nonmanifold_vertices_unexplained;
+                if (!on_excess_edge[dv]) ++r.nonmanifold_vertices_unexplained;
                 continue;
             }
-            // リンクは閉路の直和になっている。本数（= 扇の数）を数える
-            std::set<VertexId> visited;
+
+            // Count disjoint cycles (fans) via binary search in local sorted `ab..ae` (typically m
+            // ~= 6)
+            vis.assign(m, 0);
+            fan_comps.clear();
             std::size_t fans = 0;
-            std::set<std::size_t> fan_components;
-            for (const auto& e : next) {
-                if (visited.count(e.first)) continue;
+            std::size_t vis_cnt = 0;
+            for (std::size_t i = 0; i < m; ++i) {
+                if (vis[i]) continue;
                 ++fans;
-                VertexId cur = e.first;
+                std::size_t idx = i;
                 std::size_t steps = 0;
                 do {
-                    visited.insert(cur);
-                    fan_components.insert(ds.find(arc_tri[cur]));
-                    auto it = next.find(cur);
-                    if (it == next.end()) {
+                    vis[idx] = 1;
+                    ++vis_cnt;
+                    fan_comps.push_back(ds.find(ab[static_cast<std::ptrdiff_t>(idx)].tri));
+                    const VertexId nxt_v = ab[static_cast<std::ptrdiff_t>(idx)].to;
+                    auto it = std::lower_bound(
+                        ab, ae, nxt_v, [](const Arc& a, VertexId val) { return a.from < val; });
+                    if (it == ae || it->from != nxt_v) {
                         ok = false;
                         break;
                     }
-                    cur = it->second;
+                    idx = static_cast<std::size_t>(it - ab);
                     ++steps;
-                } while (cur != e.first && steps <= next.size());
-                if (!ok || cur != e.first) break;
+                } while (idx != i && steps <= m);
+                if (!ok || idx != i) break;
             }
-            if (!ok || visited.size() != next.size()) {
+            if (!ok || vis_cnt != m) {
                 r.vertex_manifold = false;
                 ++r.nonmanifold_vertices;
-                if (!on_excess_edge.count(kv.first)) ++r.nonmanifold_vertices_unexplained;
+                if (!on_excess_edge[dv]) ++r.nonmanifold_vertices_unexplained;
                 continue;
             }
             r.max_vertex_fans = std::max(r.max_vertex_fans, fans);
             if (fans != 1) {
                 r.vertex_manifold = false;
                 ++r.nonmanifold_vertices;
-                // **$k \ge 2$ 個の扇はそれ自体が説明です**（§9.3.1）。接触辺に接して
-                // いなくても $k$ 分裂で多様体化できるので、未説明には数えません。
                 r.extra_fans += static_cast<long long>(fans) - 1;
-                // 扇が 1 つの連結成分に収まっている = 錐が分離していない可能性
-                if (fan_components.size() == 1) ++r.vertices_fans_in_one_component;
+                std::sort(fan_comps.begin(), fan_comps.end());
+                fan_comps.erase(std::unique(fan_comps.begin(), fan_comps.end()), fan_comps.end());
+                if (fan_comps.size() == 1) ++r.vertices_fans_in_one_component;
             }
         }
     }

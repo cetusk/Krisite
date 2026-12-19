@@ -368,6 +368,62 @@ void test_mesh_codec() {
         verify_surface_roundtrip("Open Box (fallback)", open_m, 14, false, 0);
     }
 
+    // P0 Security/DoS fuzz guards: OOM-bomb PLY, 32-bit overflow GLB, huge nv/off/NaN KRMC
+    {
+        const std::string oom_ply =
+            "ply\nformat binary_little_endian 1.0\n"
+            "element vertex 999999999\nproperty float x\nproperty float y\nproperty float z\n"
+            "element face 999999999\nproperty list uchar int vertex_indices\nend_header\n"
+            "0123456789abcdef";
+        const auto rp = io::read_ply_bytes(reinterpret_cast<const std::uint8_t*>(oom_ply.data()),
+                                           oom_ply.size());
+        CHECK(!rp.ok, "OOM-bomb binary PLY cleanly rejected without allocation");
+
+        const std::string oom_asc =
+            "ply\nformat ascii 1.0\nelement vertex 99999999\nproperty float x\nproperty float y\n"
+            "property float z\nelement face 1\nproperty list uchar int "
+            "vertex_indices\nend_header\n0 0 0\n";
+        const auto ra = io::read_ply_bytes(reinterpret_cast<const std::uint8_t*>(oom_asc.data()),
+                                           oom_asc.size());
+        CHECK(!ra.ok, "OOM-bomb ASCII PLY cleanly rejected");
+
+        // 32-bit chunk-length overflow GLB
+        std::vector<std::uint8_t> bad_glb(32, 0);
+        bad_glb[0] = 'g';
+        bad_glb[1] = 'l';
+        bad_glb[2] = 'T';
+        bad_glb[3] = 'F';
+        bad_glb[4] = 2;
+        bad_glb[12] = 0xFF;
+        bad_glb[13] = 0xFF;
+        bad_glb[14] = 0xFF;
+        bad_glb[15] = 0xFF;
+        bad_glb[16] = 'J';
+        bad_glb[17] = 'S';
+        bad_glb[18] = 'O';
+        bad_glb[19] = 'N';
+        CHECK(!io::read_glb(bad_glb.data(), bad_glb.size()).ok, "Overflow GLB cleanly rejected");
+
+        // Crafted valid-CRC KRMC with huge nv = 100,000,000 -> rejected before reserve()
+        codec::ByteWriter pl;
+        pl.u8(1u);
+        pl.u8(0u);
+        pl.u8(14u);
+        pl.varint(100000000u);
+        pl.varint(200000000u);
+        pl.f64(0.0);
+        pl.f64(0.0);
+        pl.f64(0.0);
+        pl.f64(1.0);
+        const std::uint32_t crc = codec::crc32_ieee(pl.buf.data(), pl.buf.size());
+        codec::ByteWriter bad_krmc;
+        bad_krmc.u32(0x434D524Bu);
+        bad_krmc.u8(1u);
+        bad_krmc.u32(crc);
+        bad_krmc.bytes(pl.buf.data(), pl.buf.size());
+        CHECK(!codec::decode_surface_mesh(bad_krmc.buf).ok, "OOM-bomb KRMC cleanly rejected");
+    }
+
     // CRC-32 corruption rejection
     {
         const auto enc = codec::encode_surface_mesh(sph3);

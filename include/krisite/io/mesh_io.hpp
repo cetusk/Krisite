@@ -681,6 +681,25 @@ inline MeshIoResult read_ply_bytes(const std::uint8_t* data, std::size_t size) {
     if (ix < 0 || iy < 0 || iz < 0) return res;
     const bool has_col = (ir >= 0 && ig >= 0 && ib >= 0);
 
+    const std::size_t body_rem = static_cast<std::size_t>((data + size) - body);
+    if (is_binary) {
+        std::size_t v_stride = 0;
+        for (const auto& vp : vprops) {
+            const std::size_t sb = scalar_bytes(vp.type);
+            if (sb == 0) return res;
+            v_stride += sb;
+        }
+        const std::size_t cnt_b_chk = scalar_bytes(face_count_type);
+        const std::size_t idx_b_chk = scalar_bytes(face_idx_type);
+        if (v_stride == 0 || cnt_b_chk == 0 || idx_b_chk == 0) return res;
+        if (n_verts > body_rem / v_stride) return res;
+        const std::size_t face_rem = body_rem - n_verts * v_stride;
+        if (n_faces > face_rem / cnt_b_chk) return res;
+    } else {
+        // ASCII PLY requires at least 5 bytes per vertex ("0 0 0") and 5 bytes per face ("3 0 1 2")
+        if (n_verts > body_rem / 5u || n_faces > body_rem / 5u) return res;
+    }
+
     res.mesh.vertices.resize(n_verts);
     if (has_col) res.vertex_colors.resize(n_verts, {0.5f, 0.5f, 0.5f});
     res.mesh.triangles.reserve(n_faces);
@@ -927,7 +946,7 @@ inline MeshIoResult read_glb(const std::uint8_t* data, std::size_t size) {
         const std::uint32_t clen = detail::read_u32_le(data + off);
         const std::uint32_t ctype = detail::read_u32_le(data + off + 4);
         off += 8;
-        if (off + clen > size) return res;
+        if (clen > size - off) return res;
         if (ctype == 0x4E4F534Au) {
             json = std::string_view(reinterpret_cast<const char*>(data + off), clen);
         } else if (ctype == 0x004E4942u) {
@@ -1025,8 +1044,10 @@ inline MeshIoResult read_glb(const std::uint8_t* data, std::size_t size) {
     }
     const BvInfo& pbv = bvs[static_cast<std::size_t>(pa.bv)];
     const std::size_t p_stride = (pbv.byte_stride >= 12) ? pbv.byte_stride : 12u;
+    if (pbv.byte_offset > bin_len || pa.byte_offset > bin_len - pbv.byte_offset) return res;
     const std::size_t p_base = pbv.byte_offset + pa.byte_offset;
-    if (p_base + (pa.count - 1u) * p_stride + 12u > bin_len) return res;
+    const std::size_t p_rem = bin_len - p_base;
+    if (p_rem < 12u || (pa.count - 1u) > (p_rem - 12u) / p_stride) return res;
 
     res.mesh.vertices.resize(pa.count);
     for (std::size_t i = 0; i < pa.count; ++i) {
@@ -1045,8 +1066,9 @@ inline MeshIoResult read_glb(const std::uint8_t* data, std::size_t size) {
                 ? 1u
                 : ((ia.comp_type == 5123) ? 2u : (ia.comp_type == 5125 ? 4u : 0u));
         if (elem_b == 0) return res;
+        if (ibv.byte_offset > bin_len || ia.byte_offset > bin_len - ibv.byte_offset) return res;
         const std::size_t i_base = ibv.byte_offset + ia.byte_offset;
-        if (i_base + ia.count * elem_b > bin_len) return res;
+        if (ia.count > (bin_len - i_base) / elem_b) return res;
 
         auto get_i = [&](std::size_t k) -> std::uint32_t {
             const std::uint8_t* ip = bin + i_base + k * elem_b;
