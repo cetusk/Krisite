@@ -159,10 +159,14 @@ inline SurfaceTopology build_topology(const SurfaceMesh& m) {
         return (static_cast<std::uint64_t>(a) << 32) | static_cast<std::uint64_t>(b);
     };
 
-    std::unordered_map<std::uint64_t, std::uint32_t> edge_counts;
-    edge_counts.reserve(nf * 2 + 16);
-    std::unordered_map<std::uint64_t, std::uint32_t> dir_counts;
-    dir_counts.reserve(nf * 3 + 16);
+    (void)pack_edge;
+    struct RawEdge {
+        std::uint64_t ukey;
+        std::uint32_t u;
+        std::uint32_t v;
+    };
+    std::vector<RawEdge> raw_edges;
+    raw_edges.reserve(nf * 3u);
 
     for (std::uint32_t fi = 0; fi < static_cast<std::uint32_t>(nf); ++fi) {
         const mesh::Tri& t = m.triangles[fi];
@@ -172,52 +176,49 @@ inline SurfaceTopology build_topology(const SurfaceMesh& m) {
             const std::uint32_t v = t[static_cast<std::size_t>((k + 1) % 3)];
             topo.vertex_triangles[u].push_back(fi);
             if (u != v) {
-                topo.vertex_neighbors[u].push_back(v);
-                topo.vertex_neighbors[v].push_back(u);
-                ++edge_counts[pack_edge(u, v)];
-                ++dir_counts[pack_dir_edge(u, v)];
+                const std::uint32_t a = (u < v) ? u : v;
+                const std::uint32_t b = (u < v) ? v : u;
+                raw_edges.push_back(
+                    {(static_cast<std::uint64_t>(a) << 32u) | static_cast<std::uint64_t>(b), u, v});
             }
         }
     }
 
-    for (auto& nbrs : topo.vertex_neighbors) {
-        std::sort(nbrs.begin(), nbrs.end());
-        nbrs.erase(std::unique(nbrs.begin(), nbrs.end()), nbrs.end());
-    }
+    // 1 回のフラットソートで無向辺集計・1-ring 隣接構築・境界有向辺抽出を同時完了（ハッシュゼロ！）
+    std::sort(raw_edges.begin(), raw_edges.end(),
+              [](const RawEdge& a, const RawEdge& b) { return a.ukey < b.ukey; });
 
-    // 決定論的ソート済み無向辺リスト
-    std::vector<std::pair<std::uint64_t, std::uint32_t>> sorted_edges(edge_counts.begin(),
-                                                                      edge_counts.end());
-    std::sort(sorted_edges.begin(), sorted_edges.end(),
-              [](const auto& a, const auto& b) { return a.first < b.first; });
-
-    topo.edges.reserve(sorted_edges.size());
-    for (const auto& [key, cnt] : sorted_edges) {
-        const auto v0 = static_cast<std::uint32_t>(key >> 32);
+    std::vector<std::pair<std::uint32_t, std::uint32_t>> bnd_dir_edges;
+    topo.edges.reserve(nf * 3u / 2u + 8u);
+    for (std::size_t i = 0; i < raw_edges.size();) {
+        const std::uint64_t key = raw_edges[i].ukey;
+        std::size_t j = i + 1u;
+        while (j < raw_edges.size() && raw_edges[j].ukey == key) ++j;
+        const auto cnt = static_cast<std::uint32_t>(j - i);
+        const auto v0 = static_cast<std::uint32_t>(key >> 32u);
         const auto v1 = static_cast<std::uint32_t>(key & 0xFFFFFFFFu);
         topo.edges.push_back({v0, v1, cnt});
+        topo.vertex_neighbors[v0].push_back(v1);
+        topo.vertex_neighbors[v1].push_back(v0);
         if (cnt == 1) {
             ++topo.boundary_edges;
             topo.is_boundary_vertex[v0] = 1;
             topo.is_boundary_vertex[v1] = 1;
+            bnd_dir_edges.emplace_back(raw_edges[i].u, raw_edges[i].v);
         } else if (cnt > 2) {
             ++topo.non_manifold_edges;
             topo.is_edge_manifold = false;
         }
+        i = j;
+    }
+    for (auto& nbrs : topo.vertex_neighbors) {
+        std::sort(nbrs.begin(), nbrs.end());
     }
     topo.num_edges = topo.edges.size();
     topo.is_closed = (topo.boundary_edges == 0) && (nf > 0);
 
-    // 境界ループ抽出（有向境界辺 u->v で逆辺 v->u が存在しないものを辿る）
+    // 境界ループ抽出（閉メッシュ時はマップ確保ゼロ！）
     std::unordered_map<std::uint32_t, std::vector<std::uint32_t>> bnd_next;
-    std::vector<std::pair<std::uint32_t, std::uint32_t>> bnd_dir_edges;
-    for (const auto& [dkey, cnt] : dir_counts) {
-        const auto u = static_cast<std::uint32_t>(dkey >> 32);
-        const auto v = static_cast<std::uint32_t>(dkey & 0xFFFFFFFFu);
-        if (cnt == 1 && edge_counts[pack_edge(u, v)] == 1) {
-            bnd_dir_edges.emplace_back(u, v);
-        }
-    }
     std::sort(bnd_dir_edges.begin(), bnd_dir_edges.end());
     for (const auto& [u, v] : bnd_dir_edges) {
         bnd_next[u].push_back(v);

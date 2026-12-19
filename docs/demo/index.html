@@ -3,7 +3,7 @@
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>Krisite v0.5.0 — Live WebAssembly 3D Exact Geometry Studio (Phase 1–12)</title>
+  <title>Krisite v0.5.1 — Live WebAssembly 3D Exact Geometry Studio (Phase 1–13)</title>
   <link rel="preload" href="./krisite_demo.wasm" as="fetch" crossorigin />
   <style>
     :root {
@@ -159,7 +159,7 @@
     }
     .mode-tabs {
       display: grid;
-      grid-template-columns: repeat(4, 1fr);
+      grid-template-columns: repeat(3, 1fr);
       gap: 5px;
       padding: 10px 10px 9px;
       border-bottom: 1px solid var(--border);
@@ -403,6 +403,16 @@
       z-index: 20;
     }
     .loading-mask.hidden { display: none; }
+    .codec-bars { display: flex; flex-direction: column; gap: 5px; margin-top: 4px; }
+    .cbar-row { display: grid; grid-template-columns: 44px 1fr 56px; align-items: center; gap: 6px; font-size: 11px; }
+    .cbar-track { height: 8px; background: var(--track); border-radius: 4px; overflow: hidden; border: 1px solid #1e2636; }
+    .cbar-fill { height: 100%; border-radius: 3px; transition: width 0.16s ease; }
+    .drop-zone {
+      border: 1.5px dashed #334155; border-radius: 8px; padding: 9px 10px; text-align: center;
+      color: var(--muted); font-size: 11px; cursor: pointer; background: rgba(10, 14, 22, 0.7);
+      transition: border-color 0.15s ease, background 0.15s ease, color 0.15s ease;
+    }
+    .drop-zone:hover, .drop-zone.dragover { border-color: var(--accent); color: var(--fg); background: var(--accent-soft); }
     .footer-note {
       padding: 7px 12px;
       border-top: 1px solid var(--border);
@@ -521,8 +531,8 @@
 
       <div class="hud-top">
         <div class="hud-brand">
-          <h1>Krisite <span class="pill info mono" style="padding:2px 7px;">v0.5.0 Studio · WASM</span></h1>
-          <div class="sub">Zero-Dep MIT C++20 Exact 3D Geometry · Phase 1–12 Live Playground</div>
+          <h1>Krisite <span class="pill info mono" style="padding:2px 7px;">v0.5.1 Studio · WASM</span></h1>
+          <div class="sub">Zero-Dep MIT C++20 Exact 3D Geometry · Phase 1–13 Live Playground</div>
         </div>
         <div id="hud-badges" class="hud-badges"></div>
       </div>
@@ -603,6 +613,7 @@
         <button class="tab" data-mode="tda">6. TDA / PH</button>
         <button class="tab" data-mode="deform">7. Deform</button>
         <button class="tab" data-mode="cad">8. CAD / SDF</button>
+        <button class="tab" data-mode="codec">9. Codec / I/O</button>
       </div>
 
       <div class="panel-body">
@@ -648,9 +659,10 @@
               <button class="btn" data-v="2">Torus</button>
               <button class="btn" data-v="3">Cyl</button>
             </div>
-            <div class="btn-row" style="margin-top:4px;">
-              <button class="btn" id="btn-csg-undo">↶ Undo (Ctrl+Z)</button>
-              <button class="btn" id="btn-csg-reset">↺ Reset Solid</button>
+            <div class="btn-row three" style="margin-top:4px;">
+              <button class="btn" id="btn-csg-undo" title="Ctrl+Z">↶ Undo</button>
+              <button class="btn" id="btn-csg-redo" title="Ctrl+Y / Ctrl+Shift+Z">↷ Redo</button>
+              <button class="btn" id="btn-csg-reset">↺ Reset</button>
             </div>
 
           </div>
@@ -893,7 +905,11 @@
                 <div class="slider-head"><span>Grab Handle Radius</span><span class="mono" id="val-agrab">0.28</span></div>
                 <input type="range" id="sl-agrab" min="0.0" max="0.60" step="0.02" value="0.28" />
               </div>
-              <button class="btn" id="btn-arap-reset">↺ Reset Pose &amp; Handles</button>
+              <div class="btn-row three">
+                <button class="btn" id="btn-arap-undo" title="Ctrl+Z">↶ Undo</button>
+                <button class="btn" id="btn-arap-redo" title="Ctrl+Y / Ctrl+Shift+Z">↷ Redo</button>
+                <button class="btn" id="btn-arap-reset">↺ Reset</button>
+              </div>
               <div style="font-size:11px; color:var(--info); background:rgba(56,189,248,0.1); border:1px solid rgba(56,189,248,0.28); border-radius:6px; padding:6px 8px;">
                 <strong>Grab &amp; Pull:</strong> Left-drag any point on the mesh to deform via prefactored LDL^T ARAP! Shift+Click pins/unpins anchors.
               </div>
@@ -935,9 +951,10 @@
                 <div class="slider-head"><span>Brush Strength</span><span class="mono" id="val-sstr2">0.20</span></div>
                 <input type="range" id="sl-sstr2" min="0.04" max="0.55" step="0.02" value="0.20" />
               </div>
-              <div class="btn-row">
-                <button class="btn" id="btn-sculpt-undo">↶ Undo</button>
-                <button class="btn" id="btn-sculpt-reset">↺ Reset Clay</button>
+              <div class="btn-row three">
+                <button class="btn" id="btn-sculpt-undo" title="Ctrl+Z">↶ Undo</button>
+                <button class="btn" id="btn-sculpt-redo" title="Ctrl+Y / Ctrl+Shift+Z">↷ Redo</button>
+                <button class="btn" id="btn-sculpt-reset">↺ Reset</button>
               </div>
             </div>
             <div id="sculpt-preset-ctrl" class="hidden" style="display:flex; flex-direction:column; gap:6px; margin-top:4px;">
@@ -1018,6 +1035,86 @@
               <div class="slider-head"><span>Slice Plane Z</span><span class="mono" id="val-csdfz">0.05</span></div>
               <input type="range" id="sl-csdfz" min="-0.90" max="0.90" step="0.05" value="0.05" />
             </div>
+          </div>
+        </div>
+
+        <!-- MODE 9: PHASE 13 EXACT MESH CODEC & STANDARD I/O -->
+        <div id="ctrl-codec" class="mode-pane hidden" style="display:flex; flex-direction:column; gap:10px;">
+          <div class="section">
+            <div class="sec-title"><span>Phase 13 Mesh Codec (KRMC)</span><span class="mono ok">rANS + EB</span></div>
+            <div class="btn-row three" id="codec-preset">
+              <button class="btn active" data-v="0">Sphere 5K</button>
+              <button class="btn" data-v="1">Torus 4K</button>
+              <button class="btn" data-v="2">Genus-2</button>
+            </div>
+            <div class="btn-row" id="codec-preset2" style="margin-top:4px;">
+              <button class="btn" data-v="3">CSG Box \ Sph</button>
+              <button class="btn" data-v="4" id="btn-codec-custom">Custom File</button>
+            </div>
+            <div class="btn-row three seg" id="codec-view" style="margin-top:6px;">
+              <button class="btn active" data-v="0">Decoded Solid</button>
+              <button class="btn" data-v="1">EB Spiral</button>
+              <button class="btn" data-v="2">Quant Error</button>
+            </div>
+            <div class="slider-row" style="margin-top:6px;">
+              <div class="slider-head"><span>Quantization Bits</span><span class="mono" id="val-qbits">14 bit</span></div>
+              <input type="range" id="sl-qbits" min="8" max="26" step="1" value="14" />
+            </div>
+          </div>
+
+          <div class="section">
+            <div class="sec-title"><span>Format Size Comparison</span><span class="mono info" id="codec-ratio-badge">35.8× vs STL</span></div>
+            <div class="codec-bars" id="codec-bars"></div>
+          </div>
+
+          <div class="section">
+            <div class="sec-title"><span>Zero-Dep Mesh I/O</span><span class="mono ok">Export / Drop</span></div>
+            <div class="btn-row three" id="codec-export">
+              <button class="btn primary" data-fmt="0">↓ .krmc</button>
+              <button class="btn" data-fmt="1">↓ .glb</button>
+              <button class="btn" data-fmt="2">↓ .stl</button>
+            </div>
+            <div class="btn-row" id="codec-export2" style="margin-top:4px;">
+              <button class="btn" data-fmt="3">↓ .ply (bin)</button>
+              <button class="btn" data-fmt="4">↓ .obj</button>
+            </div>
+            <div class="drop-zone" id="codec-drop" style="margin-top:6px;">
+              Drop or click to import <b>.obj / .stl / .ply (incl. Stanford BE) / .glb / .krmc</b>
+              <input type="file" id="codec-file" accept=".obj,.stl,.ply,.glb,.krmc" style="display:none;" />
+            </div>
+            <div style="display:flex; gap:4px; margin-top:6px;">
+              <input type="text" id="codec-url" placeholder="Mesh URL (.ply/.obj/.stl/.glb, CORS)" style="flex:1; background:var(--track); color:var(--fg); border:1px solid var(--border); border-radius:6px; padding:4px 7px; font-size:11px; min-width:0;" />
+              <button class="btn" id="btn-codec-url" style="flex:0 0 auto; padding:4px 9px;">Load URL</button>
+            </div>
+            <div style="font-size:10.5px; color:var(--muted); margin-top:5px; line-height:1.4;">
+              Stanford Bunny / Dragon / Armadillo: download <a href="https://graphics.stanford.edu/data/3Dscanrep/" target="_blank" rel="noopener" style="color:var(--info);">Stanford 3D Repo ↗</a> (<span class="mono">.ply</span> big-endian supported natively!) and drop anywhere on the viewport.
+            </div>
+          </div>
+
+          <div class="section">
+            <div class="sec-title"><span>Edit Imported / Active Mesh In</span><span class="mono ok">Pipeline</span></div>
+            <div class="btn-row four" id="codec-sendto">
+              <button class="btn" data-to="0" title="Auto-seals holes & sends to Exact CSG">→ CSG</button>
+              <button class="btn" data-to="1" title="Sends to Live ARAP deformation">→ ARAP</button>
+              <button class="btn" data-to="2" title="Sends to NSI Clay Sculpt">→ Sculpt</button>
+              <button class="btn primary" data-to="4" title="Fill open scan holes (e.g. Bunny base)">✦ Seal</button>
+            </div>
+          </div>
+        </div>
+
+        <!-- GLOBAL ACTIVE MESH IMPORT / EXPORT (ANY MODE) -->
+        <div class="section">
+          <div class="sec-title"><span>Active Mesh I/O</span><span class="mono info" id="global-io-status">Drop anywhere</span></div>
+          <div class="btn-row four" id="global-export-row">
+            <button class="btn" id="btn-global-import" title="Import .ply/.obj/.stl/.glb/.krmc">↑ Import</button>
+            <button class="btn" data-gfmt="1" title="Export edited mesh as glTF 2.0 .glb">↓ .glb</button>
+            <button class="btn" data-gfmt="2" title="Export edited mesh as Binary STL">↓ .stl</button>
+            <button class="btn" data-gfmt="0" title="Export edited mesh as KRMC compressed">↓ .krmc</button>
+          </div>
+          <div class="btn-row three" style="margin-top:4px;" id="global-export-row2">
+            <button class="btn" data-gfmt="3" title="Export edited mesh as Binary PLY">↓ .ply</button>
+            <button class="btn" data-gfmt="4" title="Export edited mesh as Wavefront OBJ">↓ .obj</button>
+            <button class="btn" id="btn-global-to-codec" title="Inspect compression of current edited mesh">→ Codec</button>
           </div>
         </div>
 
@@ -1397,7 +1494,8 @@
       rec: { sub: 0, res: 18, noise: 0.015, shape: 0, holeView: 0, holeFair: 1, qTarget: 280, qNsi: 1, alpha: 0.60, aShape: 0 },
       tda: { preset: 0, alpha: 0.34 },
       def: { sub: 0, arapTouch: 1, arapInit: false, grabR: 0.28, mesh: 0, twist: 75, bend: 0.45, sculptTouch: 1, sculptInit: false, sBrush: 0, sMesh: 0, sRad2: 0.42, sStr2: 0.20, sStr: 2.10, sRad: 0.85, sRep: 1, fPlastic: 1, fLoad: 1.35 },
-      cad: { sub: 0, bevel: 0.24, wall: 0.24, zCut: 0.20, aShape: 0, explode: 0.26, sdfShape: 0, sdfZ: 0.05 }
+      cad: { sub: 0, bevel: 0.24, wall: 0.24, zCut: 0.20, aShape: 0, explode: 0.26, sdfShape: 0, sdfZ: 0.05 },
+      codec: { preset: 0, qbits: 14, view: 0, customName: "" }
     };
 
     const cam = {
@@ -1745,6 +1843,37 @@
           cells.push(['Zero Contour', 'White band (d=0)', '']);
           hint.textContent = 'Blue = Inside (d<0) · White = Exact Zero Surface · Coral = Outside (d>0) + concentric isolines';
         }
+      } else if (s.mode === 'codec') {
+        const ok = s.manifold === 1;
+        bHtml = `
+          <span class="pill ok mono">${s.used_eb ? 'Edgebreaker' : 'Indexed'} · ${s.quant_bits}b</span>
+          <span class="pill info mono">${Number(s.ratio_stl).toFixed(1)}× vs STL</span>
+          <span class="pill ${ok ? 'ok' : 'warn'} mono">MF=${s.manifold} (χ=${s.euler_chi})</span>`;
+        cells.push(['KRMC Size', `${(s.krmc_bytes/1024).toFixed(2)} KB (${s.krmc_bytes} B)`, 'ok']);
+        cells.push(['Compression', `${Number(s.ratio_stl).toFixed(1)}× STL · ${Number(s.ratio_glb).toFixed(1)}× GLB`, 'ok']);
+        cells.push(['Bitrate', `${Number(s.topo_bpt).toFixed(2)} b/t topo · ${Number(s.bits_per_vert).toFixed(1)} b/v`, 'info']);
+        cells.push(['Encode / Decode', `${Number(s.encode_ms).toFixed(2)} / ${Number(s.decode_ms).toFixed(2)} ms`, 'ok']);
+        cells.push(['Max Quant Err', `${Number(s.max_err).toExponential(2)}`, 'info']);
+        cells.push(['CLERS Ops', `C:${s.op_c} R:${s.op_r} L:${s.op_l} S:${s.op_s} M:${s.op_m}`, '']);
+        hint.textContent = 'Scrub Quantization Bits (8–26 bit), inspect EB Spiral traversal, export .glb/.stl/.krmc, or drop your own 3D mesh!';
+        const rb = document.getElementById('codec-ratio-badge');
+        if (rb) rb.textContent = `${Number(s.ratio_stl).toFixed(1)}× vs STL`;
+        const barsEl = document.getElementById('codec-bars');
+        if (barsEl) {
+          const items = [
+            ['KRMC', s.krmc_bytes, '#22c55e'],
+            ['PLY',  s.ply_bytes,  '#38bdf8'],
+            ['GLB',  s.glb_bytes,  '#818cf8'],
+            ['OBJ',  s.obj_bytes,  '#f59e0b'],
+            ['STL',  s.stl_bytes,  '#64748b'],
+          ];
+          const mx = Math.max(1, ...items.map(x => x[1]));
+          barsEl.innerHTML = items.map(([lbl, b, col]) => {
+            const pct = Math.max(2, Math.round((b / mx) * 100));
+            const kb = b >= 1024 ? `${(b/1024).toFixed(1)} KB` : `${b} B`;
+            return `<div class="cbar-row"><span class="mono" style="color:${col};font-weight:700">${lbl}</span><div class="cbar-track"><div class="cbar-fill" style="width:${pct}%;background:${col}"></div></div><span class="mono" style="text-align:right;color:var(--muted)">${kb}</span></div>`;
+          }).join('');
+        }
       }
       badges.innerHTML = bHtml;
       grid.innerHTML = cells.map(([k, v, cls]) =>
@@ -1869,6 +1998,10 @@
         else if (c.sub === 1) M._kri_demo_run_cad(1, c.wall, c.zCut, 0);
         else if (c.sub === 2) M._kri_demo_run_cad(2, c.explode, 0.0, c.aShape);
         else M._kri_demo_run_cad(3, c.sdfZ, 0.0, c.sdfShape);
+      }
+      else if (currentMode === 'codec') {
+        const k = state.codec;
+        M._kri_demo_run_codec(k.preset, k.qbits, k.view);
       }
       uploadBuffers();
     }
@@ -2213,6 +2346,7 @@
             }
             activeTool = 'arap_grab';
             arapGrabV = hit.vertex;
+            M._kri_demo_arap_interactive_begin_drag();
             dragPlanePt = hit.point;
             dragPlaneN = viewDir();
           }
@@ -2455,7 +2589,7 @@
       if (e.target.tagName === 'INPUT') return;
       const k = e.key.toLowerCase();
       if (!e.ctrlKey && !e.metaKey && !e.altKey) {
-        if (k >= '1' && k <= '8') {
+        if (k >= '1' && k <= '9') {
           const tabs = document.querySelectorAll('.tab');
           const idx = Number(k) - 1;
           if (tabs[idx]) tabs[idx].click();
@@ -2475,13 +2609,18 @@
           return;
         }
       }
-      if ((e.ctrlKey || e.metaKey) && k === 'z') {
+      if ((e.ctrlKey || e.metaKey) && (k === 'z' || k === 'y')) {
         e.preventDefault();
+        const isRedo = (k === 'y') || (k === 'z' && e.shiftKey);
         if (currentMode === 'csg' && state.csg.interactive) {
-          M._kri_demo_csg_canvas_undo();
+          if (isRedo) M._kri_demo_csg_canvas_redo(); else M._kri_demo_csg_canvas_undo();
           state.csg.toolState = 'idle'; gizmoActive = false; syncObjToolbar(); uploadBuffers();
+        } else if (currentMode === 'deform' && state.def.sub === 0 && state.def.arapTouch) {
+          if (isRedo) M._kri_demo_arap_interactive_redo(); else M._kri_demo_arap_interactive_undo();
+          uploadBuffers();
         } else if (currentMode === 'deform' && state.def.sub === 1 && state.def.sculptTouch) {
-          M._kri_demo_sculpt_interactive_undo(); uploadBuffers();
+          if (isRedo) M._kri_demo_sculpt_interactive_redo(); else M._kri_demo_sculpt_interactive_undo();
+          uploadBuffers();
         }
         return;
       }
@@ -2560,6 +2699,7 @@
     document.getElementById('tb-cancel').addEventListener('click', cancelCsgTool);
     bindButtonGroup('csg-cbase', v => { state.csg.base = v; state.csg.toolState = 'idle'; gizmoActive = false; syncObjToolbar(); M._kri_demo_csg_canvas_reset(v); uploadBuffers(); });
     document.getElementById('btn-csg-undo').addEventListener('click', () => { state.csg.toolState = 'idle'; gizmoActive = false; syncObjToolbar(); M._kri_demo_csg_canvas_undo(); uploadBuffers(); });
+    document.getElementById('btn-csg-redo').addEventListener('click', () => { state.csg.toolState = 'idle'; gizmoActive = false; syncObjToolbar(); M._kri_demo_csg_canvas_redo(); uploadBuffers(); });
     document.getElementById('btn-csg-reset').addEventListener('click', () => { state.csg.toolState = 'idle'; gizmoActive = false; syncObjToolbar(); M._kri_demo_csg_canvas_reset(state.csg.base); uploadBuffers(); });
     bindButtonGroup('csg-presets', v => { state.csg.preset = v; runCurrentMode(); });
     bindButtonGroup('csg-ops', v => { state.csg.op = v; runCurrentMode(); });
@@ -2634,6 +2774,8 @@
       runCurrentMode();
     });
     bindSl('sl-agrab', 'val-agrab', v => v.toFixed(2), v => { state.def.grabR = v; });
+    document.getElementById('btn-arap-undo').addEventListener('click', () => { M._kri_demo_arap_interactive_undo(); uploadBuffers(); });
+    document.getElementById('btn-arap-redo').addEventListener('click', () => { M._kri_demo_arap_interactive_redo(); uploadBuffers(); });
     document.getElementById('btn-arap-reset').addEventListener('click', () => { M._kri_demo_arap_interactive_init(state.def.mesh); uploadBuffers(); });
     bindButtonGroup('def-smode', v => {
       state.def.sculptTouch = v;
@@ -2647,6 +2789,7 @@
     bindSl('sl-srad2', 'val-srad2', v => v.toFixed(2), v => { state.def.sRad2 = v; });
     bindSl('sl-sstr2', 'val-sstr2', v => v.toFixed(2), v => { state.def.sStr2 = v; });
     document.getElementById('btn-sculpt-undo').addEventListener('click', () => { M._kri_demo_sculpt_interactive_undo(); uploadBuffers(); });
+    document.getElementById('btn-sculpt-redo').addEventListener('click', () => { M._kri_demo_sculpt_interactive_redo(); uploadBuffers(); });
     document.getElementById('btn-sculpt-reset').addEventListener('click', () => { M._kri_demo_sculpt_interactive_init(state.def.sMesh); uploadBuffers(); });
     bindButtonGroup('def-mesh', v => { state.def.mesh = v; runCurrentMode(); });
     bindSl('sl-dtwist', 'val-dtwist', v => `${v}°`, v => { state.def.twist = v; runCurrentMode(); });
@@ -2669,6 +2812,186 @@
     bindSl('sl-cexplode', 'val-cexplode', v => v.toFixed(2), v => { state.cad.explode = v; runCurrentMode(); });
     bindButtonGroup('cad-sdfshape', v => { state.cad.sdfShape = v; runCurrentMode(); });
     bindSl('sl-csdfz', 'val-csdfz', v => v.toFixed(2), v => { state.cad.sdfZ = v; runCurrentMode(); });
+
+    // Mode 9: Codec / I/O Wiring
+    const setCodecPreset = v => {
+      state.codec.preset = v;
+      document.querySelectorAll('#codec-preset button, #codec-preset2 button').forEach(b => {
+        b.classList.toggle('active', Number(b.dataset.v) === v);
+      });
+      runCurrentMode();
+    };
+    document.querySelectorAll('#codec-preset button, #codec-preset2 button').forEach(btn => {
+      btn.addEventListener('click', () => setCodecPreset(Number(btn.dataset.v)));
+    });
+    bindButtonGroup('codec-view', v => { state.codec.view = v; runCurrentMode(); });
+    bindSl('sl-qbits', 'val-qbits', v => `${v} bit`, v => { state.codec.qbits = v; runCurrentMode(); });
+
+    const exts = ['krmc', 'glb', 'stl', 'ply', 'obj'];
+    const mimes = ['application/octet-stream', 'model/gltf-binary', 'model/stl', 'application/octet-stream', 'text/plain'];
+    document.querySelectorAll('#codec-export button, #codec-export2 button').forEach(btn => {
+      btn.addEventListener('click', () => {
+        const fmt = Number(btn.dataset.fmt);
+        const len = M._kri_demo_codec_export(fmt);
+        if (len <= 0) return;
+        const ptr = M._kri_demo_export_ptr();
+        const bytes = new Uint8Array(M.HEAPU8.subarray(ptr, ptr + len));
+        const blob = new Blob([bytes], { type: mimes[fmt] });
+        const url = URL.createObjectURL(blob);
+        const a = document.createElement('a');
+        a.href = url;
+        a.download = `krisite_mesh.${exts[fmt]}`;
+        a.click();
+        setTimeout(() => URL.revokeObjectURL(url), 1000);
+      });
+    });
+
+    const dropEl = document.getElementById('codec-drop');
+    const fileEl = document.getElementById('codec-file');
+    const loadDroppedFile = async file => {
+      if (!file) return;
+      const buf = new Uint8Array(await file.arrayBuffer());
+      const ext = (file.name.split('.').pop() || '').toLowerCase();
+      const hint = ext === 'krmc' ? 1 : (ext === 'glb' ? 2 : (ext === 'stl' ? 3 : (ext === 'ply' ? 4 : (ext === 'obj' ? 5 : 0))));
+      const ptr = M._malloc(buf.length);
+      M.HEAPU8.set(buf, ptr);
+      const ok = M._kri_demo_codec_import(ptr, buf.length, hint);
+      M._free(ptr);
+      if (ok) {
+        state.codec.customName = file.name;
+        const cb = document.getElementById('btn-codec-custom');
+        if (cb) cb.textContent = file.name.slice(0, 14);
+        const st = document.getElementById('global-io-status');
+        if (st) st.textContent = `Loaded ${file.name.slice(0, 14)}`;
+        if (currentMode === 'codec') setCodecPreset(4);
+        else if (currentMode === 'csg' && state.csg.interactive) sendActiveMeshTo(0);
+        else if (currentMode === 'deform' && state.def.sub === 0 && state.def.arapTouch) sendActiveMeshTo(1);
+        else if (currentMode === 'deform' && state.def.sub === 1 && state.def.sculptTouch) sendActiveMeshTo(2);
+        else { switchToTab('codec'); setCodecPreset(4); }
+      }
+    };
+    dropEl.addEventListener('click', () => fileEl.click());
+    fileEl.addEventListener('change', () => { if (fileEl.files[0]) loadDroppedFile(fileEl.files[0]); fileEl.value = ''; });
+    dropEl.addEventListener('dragover', e => { e.preventDefault(); dropEl.classList.add('dragover'); });
+    dropEl.addEventListener('dragleave', () => dropEl.classList.remove('dragover'));
+    dropEl.addEventListener('drop', e => {
+      e.preventDefault();
+      dropEl.classList.remove('dragover');
+      if (e.dataTransfer.files && e.dataTransfer.files[0]) loadDroppedFile(e.dataTransfer.files[0]);
+    });
+
+    const switchToTab = modeName => {
+      const tab = document.querySelector(`.tab[data-mode="${modeName}"]`);
+      if (tab) {
+        currentMode = modeName;
+        document.querySelectorAll('.tab').forEach(t => t.classList.toggle('active', t === tab));
+        document.querySelectorAll('.mode-pane').forEach(p => p.classList.toggle('hidden', p.id !== 'ctrl-' + currentMode));
+        clearCursor();
+        gizmoActive = false;
+        syncObjToolbar();
+      }
+    };
+
+    const sendActiveMeshTo = target => {
+      const maxTris = target === 1 ? 2000 : 3000;
+      const ok = M._kri_demo_send_active_to(target, maxTris);
+      if (!ok) return;
+      if (target === 0) {
+        state.csg.interactive = 1;
+        document.getElementById('csg-touch-box').classList.remove('hidden');
+        document.getElementById('csg-pair-box').classList.add('hidden');
+        switchToTab('csg');
+        uploadBuffers();
+      } else if (target === 1) {
+        state.def.sub = 0; state.def.arapTouch = 1; state.def.arapInit = true;
+        syncDefPanes();
+        switchToTab('deform');
+        uploadBuffers();
+      } else if (target === 2) {
+        state.def.sub = 1; state.def.sculptTouch = 1; state.def.sculptInit = true;
+        syncDefPanes();
+        switchToTab('deform');
+        uploadBuffers();
+      } else if (target === 3 || target === 4) {
+        switchToTab('codec');
+        setCodecPreset(4);
+      }
+    };
+
+    document.querySelectorAll('#codec-sendto button').forEach(btn => {
+      btn.addEventListener('click', () => sendActiveMeshTo(Number(btn.dataset.to)));
+    });
+    document.getElementById('btn-global-to-codec').addEventListener('click', () => sendActiveMeshTo(3));
+
+    const triggerDownloadActive = fmt => {
+      const len = M._kri_demo_export_active(fmt);
+      if (len <= 0) return;
+      const ptr = M._kri_demo_export_ptr();
+      const bytes = new Uint8Array(M.HEAPU8.subarray(ptr, ptr + len));
+      const blob = new Blob([bytes], { type: mimes[fmt] });
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement('a');
+      a.href = url;
+      a.download = `krisite_edited.${exts[fmt]}`;
+      a.click();
+      setTimeout(() => URL.revokeObjectURL(url), 1000);
+    };
+    document.querySelectorAll('#global-export-row button[data-gfmt], #global-export-row2 button[data-gfmt]').forEach(btn => {
+      btn.addEventListener('click', () => triggerDownloadActive(Number(btn.dataset.gfmt)));
+    });
+    document.getElementById('btn-global-import').addEventListener('click', () => fileEl.click());
+
+    // Load mesh directly from CORS-enabled URL (.ply / .obj / .stl / .glb / .krmc)
+    document.getElementById('btn-codec-url').addEventListener('click', async () => {
+      const inp = document.getElementById('codec-url');
+      const st = document.getElementById('global-io-status');
+      const u = (inp.value || '').trim();
+      if (!u) return;
+      try {
+        if (st) st.textContent = 'Fetching...';
+        const resp = await fetch(u);
+        if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
+        const buf = new Uint8Array(await resp.arrayBuffer());
+        const fname = u.split('/').pop().split('?')[0] || 'remote.ply';
+        const ext = (fname.split('.').pop() || '').toLowerCase();
+        const hint = ext === 'krmc' ? 1 : (ext === 'glb' ? 2 : (ext === 'stl' ? 3 : (ext === 'ply' ? 4 : (ext === 'obj' ? 5 : 0))));
+        const ptr = M._malloc(buf.length);
+        M.HEAPU8.set(buf, ptr);
+        const ok = M._kri_demo_codec_import(ptr, buf.length, hint);
+        M._free(ptr);
+        if (ok) {
+          const cb = document.getElementById('btn-codec-custom');
+          if (cb) cb.textContent = fname.slice(0, 14);
+          if (st) st.textContent = `Loaded ${fname.slice(0, 14)}`;
+          switchToTab('codec');
+          setCodecPreset(4);
+        } else if (st) {
+          st.textContent = 'Parse failed';
+        }
+      } catch (err) {
+        if (st) st.textContent = 'CORS/Fetch err';
+      }
+    });
+
+    // Global Drag & Drop anywhere on the 3D viewport!
+    const vpEl = document.querySelector('.viewport');
+    if (vpEl) {
+      vpEl.addEventListener('dragover', e => { e.preventDefault(); });
+      vpEl.addEventListener('drop', async e => {
+        e.preventDefault();
+        if (e.dataTransfer.files && e.dataTransfer.files[0]) {
+          const file = e.dataTransfer.files[0];
+          await loadDroppedFile(file);
+          const st = document.getElementById('global-io-status');
+          if (st) st.textContent = `Loaded ${file.name.slice(0, 14)}`;
+          // If user dropped while in CSG / ARAP / Sculpt, send right into that editor; else show in Codec!
+          if (currentMode === 'csg' && state.csg.interactive) sendActiveMeshTo(0);
+          else if (currentMode === 'deform' && state.def.sub === 0 && state.def.arapTouch) sendActiveMeshTo(1);
+          else if (currentMode === 'deform' && state.def.sub === 1 && state.def.sculptTouch) sendActiveMeshTo(2);
+          else { switchToTab('codec'); setCodecPreset(4); }
+        }
+      });
+    }
 
     document.getElementById('btn-spin').addEventListener('click', e => {
       cam.spin = !cam.spin;

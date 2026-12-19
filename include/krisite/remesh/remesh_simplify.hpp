@@ -825,25 +825,70 @@ inline QemResult simplify_qem_certified(const ddg::SurfaceMesh& input,
         }
     }
 
-    // 2. 局所自己交差検査用 AABB キャッシュ
+    // 2. 局所自己交差検査用 AABB キャッシュ + O(1) 均一 3D 空間グリッド
     std::vector<detail::Aabb3> tri_boxes(em.tris.size());
+    geom::Vec3d g_lo{1e300, 1e300, 1e300}, g_hi{-1e300, -1e300, -1e300};
     for (std::size_t ti = 0; ti < em.tris.size(); ++ti) {
         if (!em.t_alive[ti]) continue;
         const mesh::Tri& t = em.tris[ti];
         tri_boxes[ti] = detail::tri_aabb(em.verts[t[0]], em.verts[t[1]], em.verts[t[2]]);
+        g_lo.x = std::min(g_lo.x, tri_boxes[ti].lo.x);
+        g_lo.y = std::min(g_lo.y, tri_boxes[ti].lo.y);
+        g_lo.z = std::min(g_lo.z, tri_boxes[ti].lo.z);
+        g_hi.x = std::max(g_hi.x, tri_boxes[ti].hi.x);
+        g_hi.y = std::max(g_hi.y, tri_boxes[ti].hi.y);
+        g_hi.z = std::max(g_hi.z, tri_boxes[ti].hi.z);
     }
+    const double g_span = std::max({g_hi.x - g_lo.x, g_hi.y - g_lo.y, g_hi.z - g_lo.z, 1e-9});
+    const int g_dim = std::clamp(
+        static_cast<int>(std::cbrt(static_cast<double>(std::max<std::size_t>(em.tris.size(), 1)))),
+        2, 24);
+    const double inv_cell = static_cast<double>(g_dim) / (g_span * 1.0001);
+    const auto cell_coord = [&](double val, double lo) noexcept -> int {
+        return std::clamp(static_cast<int>(std::floor((val - lo) * inv_cell)), 0, g_dim - 1);
+    };
+    std::vector<std::vector<std::uint32_t>> grid_cells;
+    auto grid_insert = [&](std::uint32_t ti, const detail::Aabb3& bx) {
+        const int x0 = cell_coord(bx.lo.x, g_lo.x), x1 = cell_coord(bx.hi.x, g_lo.x);
+        const int y0 = cell_coord(bx.lo.y, g_lo.y), y1 = cell_coord(bx.hi.y, g_lo.y);
+        const int z0 = cell_coord(bx.lo.z, g_lo.z), z1 = cell_coord(bx.hi.z, g_lo.z);
+        for (int gz = z0; gz <= z1; ++gz) {
+            for (int gy = y0; gy <= y1; ++gy) {
+                const std::size_t row = static_cast<std::size_t>((gz * g_dim + gy) * g_dim);
+                for (int gx = x0; gx <= x1; ++gx) {
+                    grid_cells[row + static_cast<std::size_t>(gx)].push_back(ti);
+                }
+            }
+        }
+    };
+    if (opts.prevent_self_intersection) {
+        grid_cells.resize(static_cast<std::size_t>(g_dim * g_dim * g_dim));
+        for (std::uint32_t ti = 0; ti < static_cast<std::uint32_t>(em.tris.size()); ++ti) {
+            if (em.t_alive[ti]) grid_insert(ti, tri_boxes[ti]);
+        }
+    }
+
+    // Zero-alloc reusable epoch stamp arrays for ring & spatial-grid dedup
+    std::vector<std::uint32_t> ring_stamp(em.tris.size(), 0);
+    std::vector<std::uint32_t> visit_stamp(em.tris.size(), 0);
+    std::uint32_t cur_epoch = 0;
+    struct CandTri {
+        std::uint32_t id;
+        mesh::Tri v_ids;
+        geom::Vec3d p0, p1, p2;
+        detail::Aabb3 box;
+    };
+    std::vector<CandTri> moved;
+    moved.reserve(32);
 
     auto would_self_intersect = [&](std::uint32_t u, std::uint32_t v,
                                     const geom::Vec3d& new_pos) -> bool {
-        // 縮約後に変形して残る 1-ring 三角形を列挙
-        struct CandTri {
-            std::uint32_t id;
-            mesh::Tri v_ids;
-            geom::Vec3d p0, p1, p2;
-            detail::Aabb3 box;
-        };
-        std::vector<CandTri> moved;
-        std::unordered_set<std::uint32_t> ring_set;
+        if (++cur_epoch == 0) {
+            std::fill(ring_stamp.begin(), ring_stamp.end(), 0);
+            std::fill(visit_stamp.begin(), visit_stamp.end(), 0);
+            cur_epoch = 1;
+        }
+        moved.clear();
         detail::Aabb3 ring_box{
             {std::numeric_limits<double>::infinity(), std::numeric_limits<double>::infinity(),
              std::numeric_limits<double>::infinity()},
@@ -852,7 +897,8 @@ inline QemResult simplify_qem_certified(const ddg::SurfaceMesh& input,
 
         auto collect = [&](std::uint32_t w) {
             for (std::uint32_t ti : em.v_tris[w]) {
-                if (!em.t_alive[ti] || !ring_set.insert(ti).second) continue;
+                if (!em.t_alive[ti] || ring_stamp[ti] == cur_epoch) continue;
+                ring_stamp[ti] = cur_epoch;
                 const mesh::Tri& t = em.tris[ti];
                 if ((t[0] == u || t[1] == u || t[2] == u) &&
                     (t[0] == v || t[1] == v || t[2] == v)) {
@@ -875,6 +921,7 @@ inline QemResult simplify_qem_certified(const ddg::SurfaceMesh& input,
         };
         collect(u);
         collect(v);
+        if (moved.empty()) return false;
 
         auto shares_vertex = [](const mesh::Tri& a, const mesh::Tri& b) noexcept -> bool {
             for (int i = 0; i < 3; ++i) {
@@ -887,18 +934,34 @@ inline QemResult simplify_qem_certified(const ddg::SurfaceMesh& input,
             return false;
         };
 
-        // 変形 1-ring と AABB が重なるすべての非隣接アクティブ三角形を厳密検査
-        for (std::uint32_t tj = 0; tj < static_cast<std::uint32_t>(em.tris.size()); ++tj) {
-            if (!em.t_alive[tj] || ring_set.count(tj)) continue;
-            if (!detail::aabb_overlap(ring_box, tri_boxes[tj])) continue;
-            const mesh::Tri& tb = em.tris[tj];
-            const geom::Vec3d& b0 = em.verts[tb[0]];
-            const geom::Vec3d& b1 = em.verts[tb[1]];
-            const geom::Vec3d& b2 = em.verts[tb[2]];
-            for (const CandTri& ct : moved) {
-                if (shares_vertex(ct.v_ids, tb)) continue;
-                if (detail::disjoint_tris_intersect(ct.p0, ct.p1, ct.p2, b0, b1, b2)) {
-                    return true;
+        // O(1) 均一空間グリッド照会: ring_box が跨ぐセル内の非隣接アクティブ三角形のみ厳密検査
+        const int x0 = cell_coord(ring_box.lo.x, g_lo.x), x1 = cell_coord(ring_box.hi.x, g_lo.x);
+        const int y0 = cell_coord(ring_box.lo.y, g_lo.y), y1 = cell_coord(ring_box.hi.y, g_lo.y);
+        const int z0 = cell_coord(ring_box.lo.z, g_lo.z), z1 = cell_coord(ring_box.hi.z, g_lo.z);
+        for (int gz = z0; gz <= z1; ++gz) {
+            for (int gy = y0; gy <= y1; ++gy) {
+                const std::size_t row = static_cast<std::size_t>((gz * g_dim + gy) * g_dim);
+                for (int gx = x0; gx <= x1; ++gx) {
+                    const auto& bucket = grid_cells[row + static_cast<std::size_t>(gx)];
+                    for (std::uint32_t tj : bucket) {
+                        if (!em.t_alive[tj] || ring_stamp[tj] == cur_epoch ||
+                            visit_stamp[tj] == cur_epoch) {
+                            continue;
+                        }
+                        visit_stamp[tj] = cur_epoch;
+                        if (!detail::aabb_overlap(ring_box, tri_boxes[tj])) continue;
+                        const mesh::Tri& tb = em.tris[tj];
+                        const geom::Vec3d& b0 = em.verts[tb[0]];
+                        const geom::Vec3d& b1 = em.verts[tb[1]];
+                        const geom::Vec3d& b2 = em.verts[tb[2]];
+                        for (const CandTri& ct : moved) {
+                            if (shares_vertex(ct.v_ids, tb)) continue;
+                            if (!detail::aabb_overlap(ct.box, tri_boxes[tj])) continue;
+                            if (detail::disjoint_tris_intersect(ct.p0, ct.p1, ct.p2, b0, b1, b2)) {
+                                return true;
+                            }
+                        }
+                    }
                 }
             }
         }
@@ -978,7 +1041,10 @@ inline QemResult simplify_qem_certified(const ddg::SurfaceMesh& input,
         for (std::uint32_t ti : em.v_tris[c.u]) {
             if (!em.t_alive[ti]) continue;
             const mesh::Tri& t = em.tris[ti];
-            tri_boxes[ti] = detail::tri_aabb(em.verts[t[0]], em.verts[t[1]], em.verts[t[2]]);
+            const detail::Aabb3 nb =
+                detail::tri_aabb(em.verts[t[0]], em.verts[t[1]], em.verts[t[2]]);
+            tri_boxes[ti] = nb;
+            if (opts.prevent_self_intersection) grid_insert(ti, nb);
         }
         for (std::uint32_t nb : em.neighbors(c.u)) {
             push_edge(c.u, nb);

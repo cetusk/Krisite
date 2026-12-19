@@ -2,6 +2,21 @@
 
 All notable changes to **Krisite** are documented in this file.
 
+## [0.5.1] - 2026-12-19
+
+Feature & performance release adding **Zero-Dependency Exact Manifold Mesh Compression (`krisite::codec`)**, **Standard Mesh I/O (`krisite::io`)**, **Live Demo 4 (`9. Codec / I/O`)**, and **Studio-Wide Undo/Redo + Blender-Style Direct Manipulation UX**.
+
+### Added
+- **Exact Manifold Mesh Codec (`include/krisite/codec/rans.hpp`, `mesh_codec.hpp` — `KRMC` v1)**:
+  - Single-pass arbitrary-genus, multi-component Edgebreaker (`C/R/L/E/S/M` boundary-loop zip surgery + automatic lossless indexed fallback for open/non-manifold meshes): **`1.09–1.28` bits/tri** topology on high-res spheres/tori.
+  - Parallelogram prediction on exact `IPoint` ($b$-bit bit-lossless) and quantized `Vec3d` (`8–26` bit) with separate X/Y/Z ZigZag 32-bit byte-aligned rANS streams and IEEE CRC-32 integrity checks (**`33.4×–35.8×`** smaller than Binary STL, **`16.1×–17.3×`** smaller than `.glb`, **`0.33–0.80 ms`** WASM decode).
+- **Zero-Dependency Standard Mesh I/O (`include/krisite/io/mesh_io.hpp`)**:
+  - Wavefront **OBJ** (n-gon fan triangulation & negative indices), **STL** (Binary & ASCII with exact float-bit vertex welding), **PLY** (ASCII, `binary_little_endian`, and Stanford 3D Scanning Repository `binary_big_endian` + optional RGB vertex colors), and **glTF 2.0 Binary (`.glb`)** read/write + auto-detect loader.
+- **Live Demo Studio Upgrades (PR #108–#109)**:
+  - **Mode 9 (`9. Codec / I/O`)**: Live quantization bit scrubbing (`8–26 bit`), Edgebreaker Spiral traversal map, quantization error heatmap, real-time format size comparison bars, 1-click `.krmc`/`.glb`/`.stl`/`.ply`/`.obj` export, viewport drag-and-drop import, and cross-mode `→ CSG / → ARAP / → Sculpt / ✦ Seal Holes` pipeline.
+  - **Full Undo / Redo (`Ctrl+Z` / `Ctrl+Y` / `Ctrl+Shift+Z`)** across Exact CSG, Live ARAP, and NSI Clay Sculpt.
+  - **Blender-Style UX & Multi-Angle Optimizations (PR #108)**: Translucent Fresnel glass cutter, live inline SVG mouse HUD, 3D studio CAD floor grid, keyboard hotkeys (`1`–`9`, `Space`, `0`, `F`, `G/R/S`), release-time sculpt Layer 1 NSI repair + QEM tidy, WASM algorithmic caches, and `-Os -flto -fno-rtti -fno-exceptions -sMALLOC=emmalloc` keeping all 9 modes under **1 MB** (`993 KB`).
+
 ## [0.5.0] - 2026-12-18
 
 Major release transforming Krisite into a **Comprehensive Exact-Certified 3D Computational Geometry Engine** (Phases 9–12) with **37/37 Lean 4.37.0 formal proofs** and an interactive **WebAssembly + WebGL2 Live Demo Studio** on GitHub Pages (`https://cetusk.github.io/Krisite/demo/`).

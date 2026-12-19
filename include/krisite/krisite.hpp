@@ -1,4 +1,4 @@
-// Krisite — 公開アンブレラヘッダ（Phase 0-12 / v0.5.0）
+// Krisite — 公開アンブレラヘッダ（Phase 0-13 / v0.5.1）
 //
 // Krisite — exact, plane-based geometry for point clouds and meshes
 //
@@ -13,6 +13,8 @@
 #include "krisite/arith/intrinsics.hpp"
 #include "krisite/arith/ops.hpp"
 #include "krisite/cad/cad_modeling.hpp"
+#include "krisite/codec/mesh_codec.hpp"
+#include "krisite/codec/rans.hpp"
 #include "krisite/config.hpp"
 #include "krisite/csg/engine_router.hpp"
 #include "krisite/csg/localized_boolean.hpp"
@@ -36,6 +38,7 @@
 #include "krisite/gwn/mesh_gwn.hpp"
 #include "krisite/gwn/point_cloud_gwn.hpp"
 #include "krisite/gwn/solid_angle.hpp"
+#include "krisite/io/mesh_io.hpp"
 #include "krisite/linalg/sparse.hpp"
 #include "krisite/mesh/self_intersect.hpp"
 #include "krisite/mesh/topology.hpp"
