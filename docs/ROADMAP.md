@@ -119,14 +119,14 @@ Krisite は機能を総合計算幾何エンジンへ拡張しても、**MIT ラ
 ### `v0.6.0`：厳密メッシュ圧縮コーデック & 標準 I/O 統合（Phase 13）
 
 #### Phase 13：メッシュ圧縮（`krisite-codec`）・標準 I/O（`krisite-io`）・Live Demo 4
-- **無損失・制御量子化メッシュ圧縮（`krisite-codec` — `KRMC` v1 コンテナ）**:
+- **無損失・制御量子化メッシュ圧縮（`krisite-codec` — `KRS` (`.krs`) v1 コンテナ）**:
   - トポロジー圧縮: 任意種数・複数連結成分対応の単一パス Edgebreaker（`C/R/L/E/S/M` 境界ループ手術 + 非多様体/開境界メッシュ自動フォールバック、実測 `1.09–1.72` bit/tri）。
   - 幾何座標圧縮: Krisite の `IPoint`（$b$-bit 固定幅整数格子、ビット完全無損失）および量子化 `Vec3d`（8–26 bit）に対する Parallelogram 予測 ＋ ゼロ依存 32-bit rANS（実測 Binary STL 比 `10.5×–35.8×` 圧縮、IEEE CRC-32 完全性検証付き）。
   - *注記（点群圧縮の切り出し）*: LiDAR 等の点群専用圧縮技術（八分木/Morton・G-PCC 等）は別プロジェクトにて独立研究を進め、成果が固まり次第 Krisite へ統合する方針とします。
 - **ゼロ依存標準メッシュ I/O（`krisite-io`）**:
   - OBJ（多角形ファン三角形分割・負インデックス対応）/ STL（Binary & ASCII、厳密頂点ウェルド付き）/ PLY（Binary LE & ASCII、頂点 RGB カラー対応）/ glTF 2.0 Binary（`.glb`）の完全ゼロ依存読み書きアダプタ。
 - **Milestone Live Demo 4（GitHub Pages / WASM + WebGL2 — Mode 9: Codec / I/O）**:
-  - `krisite-codec` の **圧縮率・bit/tri・量子化誤差ヒートマップ・Edgebreaker 螺旋トラバーサル可視化・`.krmc/.glb/.stl/.ply/.obj` 実ファイル出力＆ドラッグ＆ドロップ読込** を GitHub Pages に統合。
+  - `krisite-codec` の **圧縮率・bit/tri・量子化誤差ヒートマップ・Edgebreaker 螺旋トラバーサル可視化・`.krs/.glb/.stl/.ply/.obj` 実ファイル出力＆ドラッグ＆ドロップ読込** を GitHub Pages に統合。
 - **エコシステム配布**:
   - Python wheel 配布・GitHub Pages 全 9 モードリアルタイム WASM デモ・全機能ベンチマークスイートの整備をもって **`v0.6.0`** を発行。
 
@@ -141,7 +141,7 @@ Krisite は機能を総合計算幾何エンジンへ拡張しても、**MIT ラ
 | **Demo 1（Phase 9 完了時）** | **Exact Core + Delaunay + DDG Playground** | 厳密 CSG（和・積・差・`EX=1`/`MF=1`）・3D 厳密凸包・3D 厳密 Delaunay（共球格子スライス）・曲率ヒートマップ・クリック点からのリアルタイム Heat Method 測地線 |
 | **Demo 2（Phase 10–11 完了時）** | **Repair / Reconstruction / TDA Inspector** | 点群からの GWN 面再構成・欠損/自己交差メッシュのワンクリック水密修復・非自己交差 QEM 簡略化・厳密 3D Alpha Complex ろ過＆Persistence Barcode |
 | **Demo 3（Phase 12 / `v0.5.0`）** | **Exact-Certified Deformation & CAD Studio** | ARAP / Biharmonic / 弾塑性 FEM 変形・非自己交差自動保証スカルプト（`MF=1` ライブ監視）・厳密オフセット/肉厚付け・Exact SDF 断面 |
-| **Demo 4（Phase 13 / `v0.6.0`）** | **Mesh Codec & Standard I/O Showcase** | Edgebreaker + `IPoint` Parallelogram + rANS 圧縮（実測最大 35.8× vs STL）・EB 螺旋可視化・`.glb/.stl/.ply/.obj/.krmc` 入出力 |
+| **Demo 4（Phase 13 / `v0.6.0`）** | **Mesh Codec & Standard I/O Showcase** | Edgebreaker + `IPoint` Parallelogram + rANS 圧縮（実測最大 35.8× vs STL）・EB 螺旋可視化・`.glb/.stl/.ply/.obj/.krs` 入出力 |
 
 ---
 

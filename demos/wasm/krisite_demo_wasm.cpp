@@ -1290,7 +1290,7 @@ std::size_t g_codec_stl_bytes = 0;
 std::size_t g_codec_obj_bytes = 0;
 std::size_t g_codec_ply_bytes = 0;
 std::size_t g_codec_glb_bytes = 0;
-std::vector<std::uint8_t> g_codec_krmc_bytes;
+std::vector<std::uint8_t> g_codec_krs_bytes;
 std::vector<std::uint8_t> g_export_buf;
 
 inline const ddg::SurfaceMesh& get_active_surface() noexcept {
@@ -3106,7 +3106,7 @@ KRI_EXPORT int kri_demo_ghost_wire_count() {
     return static_cast<int>(g_buf.ghost_wire.size() / 3);
 }
 // ===========================================================================
-// Mode 9 (Phase 13): Exact Mesh Codec (KRMC) & Standard I/O (OBJ/STL/PLY/GLB)
+// Mode 9 (Phase 13): Exact Mesh Codec (KRS) & Standard I/O (OBJ/STL/PLY/GLB)
 // ===========================================================================
 
 namespace studio {
@@ -3202,7 +3202,7 @@ KRI_EXPORT void kri_demo_run_codec(int preset, int quant_bits, int view_mode) {
     const codec::DecodeSurfaceResult dec = codec::decode_surface_mesh(enc.bytes);
     const double dec_ms = std::chrono::duration<double, std::milli>(Clock::now() - t_dec0).count();
 
-    studio::g_codec_krmc_bytes = enc.bytes;
+    studio::g_codec_krs_bytes = enc.bytes;
     studio::g_codec_decoded = dec.ok ? dec.mesh : orig;
     studio::g_active_kind = studio::ActiveSurfKind::Codec;
     const ddg::SurfaceMesh& vis = studio::g_codec_decoded;
@@ -3286,7 +3286,7 @@ KRI_EXPORT void kri_demo_run_codec(int preset, int quant_bits, int view_mode) {
                   "{\"mode\":\"codec\",\"preset\":%d,\"quant_bits\":%d,\"view_mode\":%d,"
                   "\"encode_ms\":%.2f,\"decode_ms\":%.2f,\"compute_ms\":%.2f,"
                   "\"vertices\":%zu,\"triangles\":%zu,\"used_eb\":%d,\"components\":%zu,"
-                  "\"krmc_bytes\":%zu,\"topo_bytes\":%zu,\"geom_bytes\":%zu,"
+                  "\"krs_bytes\":%zu,\"topo_bytes\":%zu,\"geom_bytes\":%zu,"
                   "\"stl_bytes\":%zu,\"obj_bytes\":%zu,\"ply_bytes\":%zu,\"glb_bytes\":%zu,"
                   "\"topo_bpt\":%.2f,\"total_bpt\":%.2f,\"bits_per_vert\":%.2f,"
                   "\"ratio_stl\":%.1f,\"ratio_glb\":%.1f,\"max_err\":%.6f,\"rms_err\":%.6f,"
@@ -3312,7 +3312,7 @@ KRI_EXPORT int kri_demo_codec_export(int fmt) {
     if (m.empty()) return 0;
 
     if (fmt == 0) {
-        studio::g_export_buf = studio::g_codec_krmc_bytes;
+        studio::g_export_buf = studio::g_codec_krs_bytes;
     } else if (fmt == 1) {
         studio::g_export_buf = io::write_glb(m);
     } else if (fmt == 2) {
@@ -3335,7 +3335,7 @@ KRI_EXPORT int kri_demo_codec_import(const std::uint8_t* ptr, int len, int fmt_h
     const std::size_t sz = static_cast<std::size_t>(len);
     ddg::SurfaceMesh loaded;
 
-    if (sz >= 12 && ptr[0] == 'K' && ptr[1] == 'R' && ptr[2] == 'M' && ptr[3] == 'C') {
+    if (sz >= 12 && ptr[0] == 'K' && ptr[1] == 'R' && ptr[2] == 'S' && ptr[3] == '\0') {
         const auto dec = codec::decode_surface_mesh(ptr, sz);
         if (!dec.ok) return 0;
         loaded = dec.mesh;

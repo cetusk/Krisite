@@ -2,6 +2,11 @@
 
 All notable changes to **Krisite** are documented in this file.
 
+## [Unreleased]
+
+### Changed
+- **Mesh Codec Format Renamed (`KRMC` → `KRS` / `.krs`)**: Standardized the Krisite compressed mesh file extension to 3 letters (`.krs`, magic `"KRS\0"`) to match `.obj`/`.stl`/`.ply`/`.glb`/`.drc` conventions.
+
 ## [0.5.1] - 2026-12-19
 
 Feature & performance release adding **Zero-Dependency Exact Manifold Mesh Compression (`krisite::codec`)**, **Standard Mesh I/O (`krisite::io`)**, **Live Demo 4 (`9. Codec / I/O`)**, and **Studio-Wide Undo/Redo + Blender-Style Direct Manipulation UX**.

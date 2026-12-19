@@ -1041,7 +1041,7 @@
         <!-- MODE 9: PHASE 13 EXACT MESH CODEC & STANDARD I/O -->
         <div id="ctrl-codec" class="mode-pane hidden" style="display:flex; flex-direction:column; gap:10px;">
           <div class="section">
-            <div class="sec-title"><span>Phase 13 Mesh Codec (KRMC)</span><span class="mono ok">rANS + EB</span></div>
+            <div class="sec-title"><span>Phase 13 Mesh Codec (KRS)</span><span class="mono ok">rANS + EB</span></div>
             <div class="btn-row three" id="codec-preset">
               <button class="btn active" data-v="0">Sphere 5K</button>
               <button class="btn" data-v="1">Torus 4K</button>
@@ -1070,7 +1070,7 @@
           <div class="section">
             <div class="sec-title"><span>Zero-Dep Mesh I/O</span><span class="mono ok">Export / Drop</span></div>
             <div class="btn-row three" id="codec-export">
-              <button class="btn primary" data-fmt="0">↓ .krmc</button>
+              <button class="btn primary" data-fmt="0">↓ .krs</button>
               <button class="btn" data-fmt="1">↓ .glb</button>
               <button class="btn" data-fmt="2">↓ .stl</button>
             </div>
@@ -1079,8 +1079,8 @@
               <button class="btn" data-fmt="4">↓ .obj</button>
             </div>
             <div class="drop-zone" id="codec-drop" style="margin-top:6px;">
-              Drop or click to import <b>.obj / .stl / .ply (incl. Stanford BE) / .glb / .krmc</b>
-              <input type="file" id="codec-file" accept=".obj,.stl,.ply,.glb,.krmc" style="display:none;" />
+              Drop or click to import <b>.obj / .stl / .ply (incl. Stanford BE) / .glb / .krs</b>
+              <input type="file" id="codec-file" accept=".obj,.stl,.ply,.glb,.krs" style="display:none;" />
             </div>
             <div style="display:flex; gap:4px; margin-top:6px;">
               <input type="text" id="codec-url" placeholder="Mesh URL (.ply/.obj/.stl/.glb, CORS)" style="flex:1; background:var(--track); color:var(--fg); border:1px solid var(--border); border-radius:6px; padding:4px 7px; font-size:11px; min-width:0;" />
@@ -1106,10 +1106,10 @@
         <div class="section">
           <div class="sec-title"><span>Active Mesh I/O</span><span class="mono info" id="global-io-status">Drop anywhere</span></div>
           <div class="btn-row four" id="global-export-row">
-            <button class="btn" id="btn-global-import" title="Import .ply/.obj/.stl/.glb/.krmc">↑ Import</button>
+            <button class="btn" id="btn-global-import" title="Import .ply/.obj/.stl/.glb/.krs">↑ Import</button>
             <button class="btn" data-gfmt="1" title="Export edited mesh as glTF 2.0 .glb">↓ .glb</button>
             <button class="btn" data-gfmt="2" title="Export edited mesh as Binary STL">↓ .stl</button>
-            <button class="btn" data-gfmt="0" title="Export edited mesh as KRMC compressed">↓ .krmc</button>
+            <button class="btn" data-gfmt="0" title="Export edited mesh as KRS compressed">↓ .krs</button>
           </div>
           <div class="btn-row three" style="margin-top:4px;" id="global-export-row2">
             <button class="btn" data-gfmt="3" title="Export edited mesh as Binary PLY">↓ .ply</button>
@@ -1849,19 +1849,19 @@
           <span class="pill ok mono">${s.used_eb ? 'Edgebreaker' : 'Indexed'} · ${s.quant_bits}b</span>
           <span class="pill info mono">${Number(s.ratio_stl).toFixed(1)}× vs STL</span>
           <span class="pill ${ok ? 'ok' : 'warn'} mono">MF=${s.manifold} (χ=${s.euler_chi})</span>`;
-        cells.push(['KRMC Size', `${(s.krmc_bytes/1024).toFixed(2)} KB (${s.krmc_bytes} B)`, 'ok']);
+        cells.push(['KRS Size', `${(s.krs_bytes/1024).toFixed(2)} KB (${s.krs_bytes} B)`, 'ok']);
         cells.push(['Compression', `${Number(s.ratio_stl).toFixed(1)}× STL · ${Number(s.ratio_glb).toFixed(1)}× GLB`, 'ok']);
         cells.push(['Bitrate', `${Number(s.topo_bpt).toFixed(2)} b/t topo · ${Number(s.bits_per_vert).toFixed(1)} b/v`, 'info']);
         cells.push(['Encode / Decode', `${Number(s.encode_ms).toFixed(2)} / ${Number(s.decode_ms).toFixed(2)} ms`, 'ok']);
         cells.push(['Max Quant Err', `${Number(s.max_err).toExponential(2)}`, 'info']);
         cells.push(['CLERS Ops', `C:${s.op_c} R:${s.op_r} L:${s.op_l} S:${s.op_s} M:${s.op_m}`, '']);
-        hint.textContent = 'Scrub Quantization Bits (8–26 bit), inspect EB Spiral traversal, export .glb/.stl/.krmc, or drop your own 3D mesh!';
+        hint.textContent = 'Scrub Quantization Bits (8–26 bit), inspect EB Spiral traversal, export .glb/.stl/.krs, or drop your own 3D mesh!';
         const rb = document.getElementById('codec-ratio-badge');
         if (rb) rb.textContent = `${Number(s.ratio_stl).toFixed(1)}× vs STL`;
         const barsEl = document.getElementById('codec-bars');
         if (barsEl) {
           const items = [
-            ['KRMC', s.krmc_bytes, '#22c55e'],
+            ['KRS',  s.krs_bytes,  '#22c55e'],
             ['PLY',  s.ply_bytes,  '#38bdf8'],
             ['GLB',  s.glb_bytes,  '#818cf8'],
             ['OBJ',  s.obj_bytes,  '#f59e0b'],
@@ -2827,7 +2827,7 @@
     bindButtonGroup('codec-view', v => { state.codec.view = v; runCurrentMode(); });
     bindSl('sl-qbits', 'val-qbits', v => `${v} bit`, v => { state.codec.qbits = v; runCurrentMode(); });
 
-    const exts = ['krmc', 'glb', 'stl', 'ply', 'obj'];
+    const exts = ['krs', 'glb', 'stl', 'ply', 'obj'];
     const mimes = ['application/octet-stream', 'model/gltf-binary', 'model/stl', 'application/octet-stream', 'text/plain'];
     document.querySelectorAll('#codec-export button, #codec-export2 button').forEach(btn => {
       btn.addEventListener('click', () => {
@@ -2852,7 +2852,7 @@
       if (!file) return;
       const buf = new Uint8Array(await file.arrayBuffer());
       const ext = (file.name.split('.').pop() || '').toLowerCase();
-      const hint = ext === 'krmc' ? 1 : (ext === 'glb' ? 2 : (ext === 'stl' ? 3 : (ext === 'ply' ? 4 : (ext === 'obj' ? 5 : 0))));
+      const hint = ext === 'krs' ? 1 : (ext === 'glb' ? 2 : (ext === 'stl' ? 3 : (ext === 'ply' ? 4 : (ext === 'obj' ? 5 : 0))));
       const ptr = M._malloc(buf.length);
       M.HEAPU8.set(buf, ptr);
       const ok = M._kri_demo_codec_import(ptr, buf.length, hint);
@@ -2941,7 +2941,7 @@
     });
     document.getElementById('btn-global-import').addEventListener('click', () => fileEl.click());
 
-    // Load mesh directly from CORS-enabled URL (.ply / .obj / .stl / .glb / .krmc)
+    // Load mesh directly from CORS-enabled URL (.ply / .obj / .stl / .glb / .krs)
     document.getElementById('btn-codec-url').addEventListener('click', async () => {
       const inp = document.getElementById('codec-url');
       const st = document.getElementById('global-io-status');
@@ -2954,7 +2954,7 @@
         const buf = new Uint8Array(await resp.arrayBuffer());
         const fname = u.split('/').pop().split('?')[0] || 'remote.ply';
         const ext = (fname.split('.').pop() || '').toLowerCase();
-        const hint = ext === 'krmc' ? 1 : (ext === 'glb' ? 2 : (ext === 'stl' ? 3 : (ext === 'ply' ? 4 : (ext === 'obj' ? 5 : 0))));
+        const hint = ext === 'krs' ? 1 : (ext === 'glb' ? 2 : (ext === 'stl' ? 3 : (ext === 'ply' ? 4 : (ext === 'obj' ? 5 : 0))));
         const ptr = M._malloc(buf.length);
         M.HEAPU8.set(buf, ptr);
         const ok = M._kri_demo_codec_import(ptr, buf.length, hint);
