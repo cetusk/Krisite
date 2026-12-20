@@ -997,6 +997,7 @@ inline SoupMesh localized_boolean_nary(const std::vector<mesh::TriMesh>& sources
     }
 
     for (std::size_t wi = 0; wi < plane_cdts.size(); ++wi) {
+        const auto& pw = plane_works[wi];
         const auto& pd = plane_cdts[wi];
         const std::size_t n_sub = pd.cdt.tris.size();
         if (n_sub == 0) continue;
@@ -1005,11 +1006,81 @@ inline SoupMesh localized_boolean_nary(const std::vector<mesh::TriMesh>& sources
         emit.reserve(n_sub);
         const geom::PlaneD neg_pl{arith::neg(pd.pl_sup.a), arith::neg(pd.pl_sup.b),
                                   arith::neg(pd.pl_sup.c), arith::neg(pd.pl_sup.d)};
+        const geom::Axis dom = detail::tri_dominant_axis(pd.pl_sup);
+        auto proj2 = [dom](double x, double y, double z) noexcept -> std::array<double, 2> {
+            if (dom == geom::Axis::X) return {y, z};
+            if (dom == geom::Axis::Y) return {z, x};
+            return {x, y};
+        };
+        auto find_orig_tri = [&](const std::array<std::uint32_t, 3>& tv,
+                                 std::int8_t dir) -> std::pair<int, std::uint32_t> {
+            if (pw.orig_tris.empty()) return {-1, static_cast<std::uint32_t>(-1)};
+            if (pw.orig_tris.size() == 1) {
+                return {static_cast<int>(pw.orig_tris[0].src), pw.orig_tris[0].tag};
+            }
+            // Match sub-triangle centroid against coplanar original triangles on this plane.
+            double cx = 0.0, cy = 0.0, cz = 0.0;
+            for (int k = 0; k < 3; ++k) {
+                const auto& hv = pd.cdt.verts[tv[k]];
+                if (hv.is_ipoint) {
+                    cx += static_cast<double>(hv.ip.x);
+                    cy += static_cast<double>(hv.ip.y);
+                    cz += static_cast<double>(hv.ip.z);
+                } else {
+                    const double iw = 1.0 / detail::approx(hv.h.w);
+                    cx += detail::approx(hv.h.x) * iw;
+                    cy += detail::approx(hv.h.y) * iw;
+                    cz += detail::approx(hv.h.z) * iw;
+                }
+            }
+            const auto cp = proj2(cx / 3.0, cy / 3.0, cz / 3.0);
+            int best_src = static_cast<int>(pw.orig_tris[0].src);
+            std::uint32_t best_tag = pw.orig_tris[0].tag;
+            double best_margin = -1e300;
+            bool best_orient_match = false;
+            for (const auto& ot : pw.orig_tris) {
+                const auto p0 =
+                    proj2(static_cast<double>(ot.v[0].x), static_cast<double>(ot.v[0].y),
+                          static_cast<double>(ot.v[0].z));
+                const auto p1 =
+                    proj2(static_cast<double>(ot.v[1].x), static_cast<double>(ot.v[1].y),
+                          static_cast<double>(ot.v[1].z));
+                const auto p2 =
+                    proj2(static_cast<double>(ot.v[2].x), static_cast<double>(ot.v[2].y),
+                          static_cast<double>(ot.v[2].z));
+                const double area2 =
+                    (p1[0] - p0[0]) * (p2[1] - p0[1]) - (p1[1] - p0[1]) * (p2[0] - p0[0]);
+                if (std::abs(area2) <= 1e-18) continue;
+                const double inv = 1.0 / area2;
+                const double u =
+                    ((p1[0] - cp[0]) * (p2[1] - cp[1]) - (p1[1] - cp[1]) * (p2[0] - cp[0])) * inv;
+                const double v =
+                    ((p2[0] - cp[0]) * (p0[1] - cp[1]) - (p2[1] - cp[1]) * (p0[0] - cp[0])) * inv;
+                const double w = 1.0 - u - v;
+                const double margin = std::min({u, v, w});
+                const bool orient_match = (dir > 0) ? !ot.flipped : ot.flipped;
+                const bool inside = (margin >= -1e-6);
+                const bool best_inside = (best_margin >= -1e-6);
+                if ((inside && !best_inside) ||
+                    (inside && best_inside && orient_match && !best_orient_match) ||
+                    (!inside && !best_inside && margin > best_margin)) {
+                    best_margin = margin;
+                    best_orient_match = orient_match;
+                    best_src = static_cast<int>(ot.src);
+                    best_tag = ot.tag;
+                }
+            }
+            return {best_src, best_tag};
+        };
+
         for (std::size_t t = 0; t < n_sub; ++t) {
             const std::int8_t dir = comp_emit[pd.tri_root[t]];
             if (dir == 0) continue;
             const auto& tv = pd.cdt.tris[t];
             EmittedTri et{};
+            const auto [orig_src, orig_tag] = find_orig_tri(tv, dir);
+            et.src = orig_src;
+            et.tag = orig_tag;
             if (dir > 0) {
                 for (int k = 0; k < 3; ++k) {
                     et.v[k] = pd.cdt.verts[tv[k]].h;
