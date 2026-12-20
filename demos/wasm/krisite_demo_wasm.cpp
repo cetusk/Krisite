@@ -3514,6 +3514,8 @@ bool g_spec_ready = false;
 
 remesh::TetMeshResult g_tet_cache;
 int g_tet_res_cache = -1;
+double g_tet_min_dih = 0.0;
+std::size_t g_tet_slivers = 0;
 
 inline std::array<float, 3> palette_color(std::size_t idx) noexcept {
     static constexpr float kPal[12][3] = {
@@ -3685,15 +3687,20 @@ KRI_EXPORT void kri_demo_run_geolab(int sub, double p1, double p2, int p3) {
                       "{\"mode\":\"geolab\",\"sub\":2,\"compute_ms\":%.2f,\"variant\":%d,"
                       "\"vertices\":%zu,\"triangles\":%zu,\"manifold\":%d}",
                       ms, variant, m.vertices.size(), m.triangles.size(), mf ? 1 : 0);
-    } else {
-        // 10d: Volumetric 3D Tetrahedral Mesh Slice of Non-Convex Torus
+    } else if (sub == 3) {
+        // 10d: Quality-Optimized Volumetric 3D TetMesh Slice of Non-Convex Torus (Phase 19)
         const int gres = std::clamp(p3, 5, 9);
         const double slice_x = std::clamp(p1, -1.2, 1.2);
         if (studio::g_tet_res_cache != gres || !studio::g_tet_cache.ok) {
             const ddg::SurfaceMesh tor = make_torus(0.95, 0.38, 22, 14);
             remesh::TetMeshOptions topt;
             topt.interior_grid_res = gres;
-            studio::g_tet_cache = remesh::tetrahedralize_closed_mesh(tor, topt);
+            remesh::TetOptimizeOptions qopt;
+            qopt.iterations = 5;
+            auto qr = remesh::tetrahedralize_quality(tor, topt, qopt);
+            studio::g_tet_cache = std::move(qr.mesh);
+            studio::g_tet_min_dih = qr.after.min_dihedral_deg;
+            studio::g_tet_slivers = qr.after.sliver_count;
             studio::g_tet_res_cache = gres;
         }
         ddg::SurfaceMesh vis;
@@ -3719,7 +3726,6 @@ KRI_EXPORT void kri_demo_run_geolab(int sub, double p1, double p2, int p3) {
             vis.vertices.push_back(sh(p1v));
             vis.vertices.push_back(sh(p2v));
             vis.vertices.push_back(sh(p3v));
-            // Outward CCW faces of positively oriented tet (0,1,2,3)
             vis.triangles.push_back({base + 0, base + 2, base + 1});
             vis.triangles.push_back({base + 0, base + 1, base + 3});
             vis.triangles.push_back({base + 1, base + 2, base + 3});
@@ -3732,9 +3738,70 @@ KRI_EXPORT void kri_demo_run_geolab(int sub, double p1, double p2, int p3) {
         const double ms = std::chrono::duration<double, std::milli>(Clock::now() - t0).count();
         std::snprintf(jb, sizeof(jb),
                       "{\"mode\":\"geolab\",\"sub\":3,\"compute_ms\":%.2f,\"total_tets\":%zu,"
-                      "\"shown_tets\":%zu,\"volume\":%.4f,\"triangles\":%zu}",
+                      "\"shown_tets\":%zu,\"volume\":%.4f,\"min_dih\":%.1f,\"slivers\":%zu,"
+                      "\"triangles\":%zu}",
                       ms, studio::g_tet_cache.tets.size(), shown_tets,
-                      studio::g_tet_cache.total_volume, vis.triangles.size());
+                      studio::g_tet_cache.total_volume, studio::g_tet_min_dih,
+                      studio::g_tet_slivers, vis.triangles.size());
+    } else {
+        // 10e: Polyhedral Edge Chamfer Bevel & Rolling-Ball Fillet (Phase 19)
+        const double radius = std::clamp(p1, 0.04, 0.44);
+        const int segs = std::clamp(p3, 1, 6);
+        const ddg::SurfaceMesh box = make_box(1.7, 1.7, 1.7);
+        cad::BevelOptions bopt;
+        bopt.radius = radius;
+        bopt.segments = segs;
+        bopt.sharp_angle_deg = 30.0;
+        bopt.round_corners = true;
+        const auto br = cad::bevel_polyhedron(box, bopt);
+        const auto& m = br.mesh;
+        bool mf = false;
+        double vol = 0.0;
+        if (!m.triangles.empty()) {
+            mf = mesh::check_topology(m.triangles).ok();
+            for (const auto& t : m.triangles) {
+                const auto& a = m.vertices[t[0]];
+                const auto& b = m.vertices[t[1]];
+                const auto& c = m.vertices[t[2]];
+                const geom::Vec3d cr{b.y * c.z - b.z * c.y, b.z * c.x - b.x * c.z,
+                                     b.x * c.y - b.y * c.x};
+                vol += (a.x * cr.x + a.y * cr.y + a.z * cr.z) / 6.0;
+            }
+        }
+        std::vector<std::array<float, 3>> trgb;
+        trgb.reserve(m.triangles.size());
+        for (const auto& t : m.triangles) {
+            const auto& a = m.vertices[t[0]];
+            const auto& b = m.vertices[t[1]];
+            const auto& c = m.vertices[t[2]];
+            const geom::Vec3d e1{b.x - a.x, b.y - a.y, b.z - a.z};
+            const geom::Vec3d e2{c.x - a.x, c.y - a.y, c.z - a.z};
+            geom::Vec3d n{e1.y * e2.z - e1.z * e2.y, e1.z * e2.x - e1.x * e2.z,
+                          e1.x * e2.y - e1.y * e2.x};
+            const double len = std::sqrt(n.x * n.x + n.y * n.y + n.z * n.z);
+            if (len > 1e-12) {
+                n.x /= len;
+                n.y /= len;
+                n.z /= len;
+            }
+            const double max_ax = std::max({std::abs(n.x), std::abs(n.y), std::abs(n.z)});
+            if (max_ax > 0.995) {
+                trgb.push_back({0.30f, 0.64f, 0.92f});  // Original planar face
+            } else if (max_ax > 0.66) {
+                trgb.push_back({0.95f, 0.66f, 0.24f});  // Edge chamfer / fillet strip
+            } else {
+                trgb.push_back({0.42f, 0.86f, 0.62f});  // Rounded spherical corner cap
+            }
+        }
+        emit_flat_surface(m, trgb, true);
+        const double ms = std::chrono::duration<double, std::milli>(Clock::now() - t0).count();
+        std::snprintf(jb, sizeof(jb),
+                      "{\"mode\":\"geolab\",\"sub\":4,\"compute_ms\":%.2f,"
+                      "\"radius\":%.3f,\"segments\":%d,\"vertices\":%zu,"
+                      "\"triangles\":%zu,\"volume\":%.4f,\"manifold\":%d,"
+                      "\"beveled_edges\":%zu}",
+                      ms, radius, segs, m.vertices.size(), m.triangles.size(), vol, mf ? 1 : 0,
+                      br.sharp_edges_beveled);
     }
     g_buf.stats_json = jb;
 }

@@ -1,4 +1,4 @@
-// Krisite — 公開アンブレラヘッダ（Phase 0-17 / v0.6.0）
+// Krisite — 公開アンブレラヘッダ（Phase 0-20 / v0.7.0）
 //
 // Krisite — exact, plane-based geometry for point clouds and meshes
 //
@@ -12,7 +12,9 @@
 #include "krisite/arith/fixed_int.hpp"
 #include "krisite/arith/intrinsics.hpp"
 #include "krisite/arith/ops.hpp"
+#include "krisite/attr/mesh_attributes.hpp"
 #include "krisite/cad/cad_modeling.hpp"
+#include "krisite/cad/fillet_bevel.hpp"
 #include "krisite/cad/nurbs_subdiv.hpp"
 #include "krisite/codec/mesh_codec.hpp"
 #include "krisite/codec/rans.hpp"
@@ -51,6 +53,7 @@
 #include "krisite/reconstruct/surface_reconstruct.hpp"
 #include "krisite/remesh/dual_contouring_tet.hpp"
 #include "krisite/remesh/remesh_simplify.hpp"
+#include "krisite/remesh/tet_quality.hpp"
 #include "krisite/repair/mesh_repair.hpp"
 #include "krisite/sdf/exact_sdf_acd.hpp"
 #include "krisite/spectral/spectral_geo.hpp"

@@ -14,7 +14,7 @@ import sys
 from pathlib import Path
 from typing import Iterable, List, Optional, Sequence, Tuple, Union
 
-__version__ = "0.6.0"
+__version__ = "0.7.0"
 
 OP_UNION = 0
 OP_INTERSECTION = 1
@@ -202,6 +202,13 @@ def _configure_signatures(lib: ctypes.CDLL) -> None:
         c_void_p, c_int, ctypes.POINTER(c_size_t), ctypes.POINTER(c_size_t), c_double_p
     ]
     lib.krisite_mesh_tetrahedralize.restype = c_int
+    lib.krisite_mesh_tetrahedralize_quality.argtypes = [
+        c_void_p, c_int, c_int, ctypes.POINTER(c_size_t), ctypes.POINTER(c_size_t),
+        c_double_p, c_double_p, c_double_p, ctypes.POINTER(c_size_t),
+    ]
+    lib.krisite_mesh_tetrahedralize_quality.restype = c_int
+    lib.krisite_mesh_bevel.argtypes = [c_void_p, c_double, c_int, c_double, c_int]
+    lib.krisite_mesh_bevel.restype = c_void_p
 
 
 _LIB: Optional[ctypes.CDLL] = None
@@ -488,10 +495,10 @@ class Mesh:
             "volume": float(8.0 * he[0] * he[1] * he[2]),
         }
 
-    def parameterize_uv(self, method: str = "arap") -> List[Tuple[float, float]]:
-        """UV parameterization for disk-topology mesh ('tutte', 'lscm', or 'arap')."""
-        m_map = {"tutte": 0, "lscm": 1, "arap": 2}
-        mid = m_map.get(method.lower(), 2)
+    def parameterize_uv(self, method: str = "slim") -> List[Tuple[float, float]]:
+        """UV parameterization for disk-topology mesh ('tutte', 'lscm', 'arap', or 'slim')."""
+        m_map = {"tutte": 0, "lscm": 1, "arap": 2, "slim": 3}
+        mid = m_map.get(method.lower(), 3)
         nv = self.vertex_count
         buf = (ctypes.c_double * (2 * nv))()
         if not _lib().krisite_mesh_parameterize_uv(self._handle, mid, buf, nv):
@@ -531,6 +538,53 @@ class Mesh:
         ):
             raise RuntimeError(_last_error())
         return {"vertices": int(nv.value), "tets": int(nt.value), "total_volume": float(vol.value)}
+
+    def tetrahedralize_quality(self, grid_res: int = 6, iterations: int = 8) -> dict:
+        """Quality-optimized 3D tetrahedralization (2-3/3-2 flips + ODT smoothing)."""
+        nv = ctypes.c_size_t(0)
+        nt = ctypes.c_size_t(0)
+        vol = ctypes.c_double(0.0)
+        min_dih = ctypes.c_double(0.0)
+        mean_rr = ctypes.c_double(0.0)
+        slivers = ctypes.c_size_t(0)
+        if not _lib().krisite_mesh_tetrahedralize_quality(
+            self._handle,
+            int(grid_res),
+            int(iterations),
+            ctypes.byref(nv),
+            ctypes.byref(nt),
+            ctypes.byref(vol),
+            ctypes.byref(min_dih),
+            ctypes.byref(mean_rr),
+            ctypes.byref(slivers),
+        ):
+            raise RuntimeError(_last_error())
+        return {
+            "vertices": int(nv.value),
+            "tets": int(nt.value),
+            "total_volume": float(vol.value),
+            "min_dihedral_deg": float(min_dih.value),
+            "mean_radius_ratio": float(mean_rr.value),
+            "sliver_count": int(slivers.value),
+        }
+
+    def bevel(
+        self,
+        radius: float = 0.15,
+        segments: int = 3,
+        sharp_angle_deg: float = 30.0,
+        round_corners: bool = True,
+    ) -> "Mesh":
+        """Polyhedral edge chamfer bevel (segments=1) or rolling-ball fillet (segments>=2)."""
+        return Mesh(
+            _lib().krisite_mesh_bevel(
+                self._handle,
+                float(radius),
+                int(segments),
+                float(sharp_angle_deg),
+                1 if round_corners else 0,
+            )
+        )
 
     def _bool(
         self,

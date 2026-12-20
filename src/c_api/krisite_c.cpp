@@ -1,4 +1,4 @@
-// Krisite — C ABI 実装（Phase 0-17 / v0.6.0）
+// Krisite — C ABI 実装（Phase 0-20 / v0.7.0）
 #include "krisite/krisite_c.h"
 
 #include <algorithm>
@@ -150,7 +150,7 @@ krisite::geom::PlaneD plane_from_world_point_normal(const krisite::geom::GridTra
 extern "C" {
 
 KRISITE_C_API const char* krisite_version(void) {
-    return "0.6.0";
+    return "0.7.0";
 }
 
 KRISITE_C_API int krisite_coord_bits(void) {
@@ -902,8 +902,13 @@ KRISITE_C_API int krisite_mesh_parameterize_uv(const krisite_mesh_t* mesh, int m
             r = krisite::param::parameterize_tutte_disk(surf, false);
         } else if (method == 1) {
             r = krisite::param::parameterize_lscm(surf);
-        } else {
+        } else if (method == 2) {
             r = krisite::param::parameterize_arap_uv(surf, 10);
+        } else {
+            const auto sr = krisite::param::parameterize_slim(surf);
+            r.uvs = sr.uvs;
+            r.distortion = sr.distortion;
+            r.ok = sr.ok;
         }
         if (!r.ok || r.uvs.size() != mesh->world_vertices.size()) {
             set_error(
@@ -1084,6 +1089,73 @@ KRISITE_C_API int krisite_mesh_tetrahedralize(const krisite_mesh_t* mesh, int gr
     } catch (...) {
         set_error("krisite_mesh_tetrahedralize: unknown exception");
         return 0;
+    }
+}
+
+KRISITE_C_API int krisite_mesh_tetrahedralize_quality(
+    const krisite_mesh_t* mesh, int grid_res, int opt_iterations, size_t* out_vert_count,
+    size_t* out_tet_count, double* out_total_volume, double* out_min_dihedral_deg,
+    double* out_mean_radius_ratio, size_t* out_sliver_count) {
+    clear_error();
+    try {
+        if (mesh == nullptr || mesh->triangles.empty() || out_vert_count == nullptr ||
+            out_tet_count == nullptr || out_total_volume == nullptr ||
+            out_min_dihedral_deg == nullptr || out_mean_radius_ratio == nullptr ||
+            out_sliver_count == nullptr) {
+            set_error("krisite_mesh_tetrahedralize_quality: invalid arguments");
+            return 0;
+        }
+        krisite::remesh::TetMeshOptions topt;
+        topt.interior_grid_res = (grid_res > 0) ? grid_res : 6;
+        krisite::remesh::TetOptimizeOptions qopt;
+        qopt.iterations = (opt_iterations > 0) ? opt_iterations : 8;
+        const auto r = krisite::remesh::tetrahedralize_quality(mesh->to_surface(), topt, qopt);
+        if (!r.ok) {
+            set_error("krisite_mesh_tetrahedralize_quality: failed");
+            return 0;
+        }
+        *out_vert_count = r.mesh.vertices.size();
+        *out_tet_count = r.mesh.tets.size();
+        *out_total_volume = r.after.total_volume;
+        *out_min_dihedral_deg = r.after.min_dihedral_deg;
+        *out_mean_radius_ratio = r.after.mean_radius_ratio;
+        *out_sliver_count = r.after.sliver_count;
+        return 1;
+    } catch (const std::exception& e) {
+        set_error(e.what());
+        return 0;
+    } catch (...) {
+        set_error("krisite_mesh_tetrahedralize_quality: unknown exception");
+        return 0;
+    }
+}
+
+KRISITE_C_API krisite_mesh_t* krisite_mesh_bevel(const krisite_mesh_t* mesh, double radius,
+                                                 int segments, double sharp_angle_deg,
+                                                 int round_corners) {
+    clear_error();
+    try {
+        if (mesh == nullptr || mesh->triangles.empty() || radius <= 0.0) {
+            set_error("krisite_mesh_bevel: invalid arguments");
+            return nullptr;
+        }
+        krisite::cad::BevelOptions opt;
+        opt.radius = radius;
+        opt.segments = (segments >= 1) ? segments : 1;
+        opt.sharp_angle_deg = (sharp_angle_deg > 0.0) ? sharp_angle_deg : 30.0;
+        opt.round_corners = (round_corners != 0);
+        auto r = krisite::cad::bevel_polyhedron(mesh->to_surface(), opt);
+        if (!r.ok || r.mesh.triangles.empty()) {
+            set_error("krisite_mesh_bevel: failed");
+            return nullptr;
+        }
+        return krisite_mesh::from_surface(std::move(r.mesh)).release();
+    } catch (const std::exception& e) {
+        set_error(e.what());
+        return nullptr;
+    } catch (...) {
+        set_error("krisite_mesh_bevel: unknown exception");
+        return nullptr;
     }
 }
 

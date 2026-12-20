@@ -151,7 +151,8 @@ KRISITE_C_API int krisite_gjk_epa(const krisite_mesh_t* a, const krisite_mesh_t*
 KRISITE_C_API krisite_mesh_t* krisite_minkowski_sum(const krisite_mesh_t* a,
                                                     const krisite_mesh_t* b);
 
-/* UV parameterization for disk-topology open mesh: method 0=Tutte, 1=LSCM, 2=ARAP-UV.
+/* UV parameterization for disk-topology open mesh:
+ * method 0=Tutte, 1=LSCM, 2=ARAP-UV, 3=SLIM (Symmetric Dirichlet, 0 flips).
  * Writes interleaved [u, v] into out_uv_2v[2 * max_vertices]. Returns 1 on success. */
 KRISITE_C_API int krisite_mesh_parameterize_uv(const krisite_mesh_t* mesh, int method,
                                                double* out_uv_2v, size_t max_vertices);
@@ -179,6 +180,17 @@ KRISITE_C_API int krisite_icp_rigid(const double* src_xyz, size_t src_count, con
 KRISITE_C_API int krisite_mesh_tetrahedralize(const krisite_mesh_t* mesh, int grid_res,
                                               size_t* out_vert_count, size_t* out_tet_count,
                                               double* out_total_volume);
+
+/* Quality-optimized 3D tetrahedralization (2-3/3-2 bistellar flips + ODT smoothing). */
+KRISITE_C_API int krisite_mesh_tetrahedralize_quality(
+    const krisite_mesh_t* mesh, int grid_res, int opt_iterations, size_t* out_vert_count,
+    size_t* out_tet_count, double* out_total_volume, double* out_min_dihedral_deg,
+    double* out_mean_radius_ratio, size_t* out_sliver_count);
+
+/* Polyhedral edge chamfer bevel (segments=1) or circular-arc rolling-ball fillet (segments>=2). */
+KRISITE_C_API krisite_mesh_t* krisite_mesh_bevel(const krisite_mesh_t* mesh, double radius,
+                                                 int segments, double sharp_angle_deg,
+                                                 int round_corners);
 
 #ifdef __cplusplus
 }
