@@ -18,7 +18,13 @@ runs:
   using: composite
   steps:
     - shell: bash
-      run: sudo apt-get update && sudo apt-get install -y ccache
+      run: |
+        # GitHub Actions の ubuntu-24.04 ランナー既定のサードパーティ apt リポジトリ
+        # (packages.microsoft.com) が一時的に 403 Forbidden を返して apt-get update が
+        # 落ちる事象への対策。ccache / libgmp-dev は Ubuntu 標準リポジトリから取得する。
+        sudo rm -f /etc/apt/sources.list.d/microsoft*.list /etc/apt/sources.list.d/microsoft*.sources
+        sudo apt-get update -o Acquire::Retries=3 || true
+        sudo apt-get install -y --no-install-recommends ccache
     - uses: actions/cache@v4
       with:
         path: ~/.cache/ccache
