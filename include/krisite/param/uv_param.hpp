@@ -519,6 +519,336 @@ inline UvParamResult parameterize_arap_uv(const ddg::SurfaceMesh& m, int iterati
     return res;
 }
 
+// ============================================================================
+// 4. SLIM / Symmetric Dirichlet Injective UV Parameterization (Phase 19 / v0.7.0)
+// ============================================================================
+
+struct SlimOptions {
+    int iterations = 25;
+    double energy_tol = 1e-7;
+    double step_shrink = 0.5;
+    int max_line_search = 24;
+};
+
+struct SlimResult {
+    std::vector<Uv2> uvs;
+    UvDistortionReport distortion;
+    double initial_sd_energy = 0.0;
+    double final_sd_energy = 0.0;
+    int iterations_run = 0;
+    bool ok = false;
+};
+
+namespace detail {
+
+/// Exact signed 2x2 SVD: J = U * diag(s1, s2) * V^T with det(U) = det(V) = +1, s1 >= |s2|.
+inline void svd_signed_2x2(double j00, double j01, double j10, double j11, double& u00, double& u01,
+                           double& u10, double& u11, double& s1, double& s2, double& v00,
+                           double& v01, double& v10, double& v11) noexcept {
+    // Polar decomposition J = R * S first, then symmetric 2x2 eigendecomposition of S
+    double r00 = 1.0, r01 = 0.0, r10 = 0.0, r11 = 1.0;
+    double dummy1 = 0.0, dummy2 = 0.0;
+    svd_and_so2_2x2(j00, j01, j10, j11, dummy1, dummy2, r00, r01, r10, r11);
+
+    // S = R^T * J (symmetric 2x2)
+    const double sym00 = r00 * j00 + r10 * j10;
+    const double sym01 = 0.5 * ((r00 * j01 + r10 * j11) + (r01 * j00 + r11 * j10));
+    const double sym11 = r01 * j01 + r11 * j11;
+
+    // Eigenvectors V of symmetric 2x2 S with det(V) = +1
+    const double theta = 0.5 * std::atan2(2.0 * sym01, sym00 - sym11);
+    const double cv = std::cos(theta);
+    const double sv = std::sin(theta);
+    v00 = cv;
+    v01 = -sv;
+    v10 = sv;
+    v11 = cv;
+
+    // Eigenvalues = V^T * S * V
+    double e1 = cv * cv * sym00 + 2.0 * cv * sv * sym01 + sv * sv * sym11;
+    double e2 = sv * sv * sym00 - 2.0 * cv * sv * sym01 + cv * cv * sym11;
+
+    // Ensure s1 >= |s2| while keeping det(V) = +1
+    if (std::abs(e2) > std::abs(e1)) {
+        std::swap(e1, e2);
+        // Rotate V by +90 deg: [v0, v1] -> [v1, -v0]
+        const double nv00 = v01, nv10 = v11;
+        const double nv01 = -v00, nv11 = -v10;
+        v00 = nv00;
+        v10 = nv10;
+        v01 = nv01;
+        v11 = nv11;
+    }
+    if (e1 < 0.0) {
+        e1 = -e1;
+        e2 = -e2;
+        v00 = -v00;
+        v01 = -v01;
+        v10 = -v10;
+        v11 = -v11;
+    }
+    s1 = e1;
+    s2 = e2;
+
+    // U = R * V (automatically SO(2) with det(U) = +1)
+    u00 = r00 * v00 + r01 * v10;
+    u01 = r00 * v01 + r01 * v11;
+    u10 = r10 * v00 + r11 * v10;
+    u11 = r10 * v01 + r11 * v11;
+}
+
+}  // namespace detail
+
+/// Locally Injective Symmetric Dirichlet UV Parameterization (Rabinovich et al. 2017 SLIM).
+/// Starts from a guaranteed flip-free Tutte convex disk, minimizes the area-weighted Symmetric
+/// Dirichlet isometric energy 0.5 * (s1^2 + s2^2 + s1^-2 + s2^-2) via reweighted SPD proxy solves
+/// and exact flip-barrier Armijo backtracking, strictly guaranteeing 0 flipped triangles.
+inline SlimResult parameterize_slim(const ddg::SurfaceMesh& m, const SlimOptions& opt = {}) {
+    SlimResult res;
+    const std::size_t nv = m.vertices.size();
+    const std::size_t nf = m.triangles.size();
+    if (nv < 3 || nf == 0) return res;
+
+    // 1. Guaranteed flip-free convex Tutte initialization
+    auto init = parameterize_tutte_disk(m);
+    if (!init.ok || init.distortion.flipped_triangles > 0) return res;
+    res.uvs = std::move(init.uvs);
+
+    // Rescale initial UVs so total UV area matches total 3D surface area (singular values ~ 1)
+    if (init.distortion.total_uv_area > 1e-18 && init.distortion.total_3d_area > 1e-18) {
+        const double sc = std::sqrt(init.distortion.total_3d_area / init.distortion.total_uv_area);
+        for (auto& uv : res.uvs) {
+            uv.u *= sc;
+            uv.v *= sc;
+        }
+    }
+
+    // 2. Precompute per-triangle local 2D frames and linear gradient basis vectors
+    //    grad_u = sum_k u_k * [gx_k, gy_k]^T  =>  J = [grad_u^T; grad_v^T]
+    struct TriGrad {
+        double gx[3]{};
+        double gy[3]{};
+        double area = 0.0;
+        bool valid = false;
+    };
+    std::vector<TriGrad> tg(nf);
+    double total_area = 0.0;
+    for (std::size_t f = 0; f < nf; ++f) {
+        const auto& t = m.triangles[f];
+        double lx[3], ly[3], area3 = 0.0;
+        if (!detail::local_tri_frame_2d(m.vertices[t[0]], m.vertices[t[1]], m.vertices[t[2]], lx,
+                                        ly, area3)) {
+            continue;
+        }
+        const double inv2a = 1.0 / (2.0 * area3);
+        for (int k = 0; k < 3; ++k) {
+            tg[f].gx[k] = (ly[(k + 1) % 3] - ly[(k + 2) % 3]) * inv2a;
+            tg[f].gy[k] = (lx[(k + 2) % 3] - lx[(k + 1) % 3]) * inv2a;
+        }
+        tg[f].area = area3;
+        tg[f].valid = true;
+        total_area += area3;
+    }
+    if (total_area <= 1e-18) return res;
+    const double inv_total_area = 1.0 / total_area;
+
+    auto eval_sd = [&](const std::vector<Uv2>& uvs, std::size_t& out_flips) -> double {
+        out_flips = 0;
+        double e_sum = 0.0;
+        for (std::size_t f = 0; f < nf; ++f) {
+            if (!tg[f].valid) continue;
+            const auto& t = m.triangles[f];
+            double j00 = 0.0, j01 = 0.0, j10 = 0.0, j11 = 0.0;
+            for (int k = 0; k < 3; ++k) {
+                const Uv2& q = uvs[t[static_cast<std::size_t>(k)]];
+                j00 += q.u * tg[f].gx[k];
+                j01 += q.u * tg[f].gy[k];
+                j10 += q.v * tg[f].gx[k];
+                j11 += q.v * tg[f].gy[k];
+            }
+            const double det = j00 * j11 - j01 * j10;
+            if (det <= 1e-15) {
+                ++out_flips;
+                return std::numeric_limits<double>::infinity();
+            }
+            const double frob2 = j00 * j00 + j01 * j01 + j10 * j10 + j11 * j11;
+            // 0.5 * (||J||_F^2 + ||J^-1||_F^2) = 0.5 * frob2 * (1 + 1/det^2)
+            e_sum += tg[f].area * 0.5 * frob2 * (1.0 + 1.0 / (det * det));
+        }
+        return e_sum * inv_total_area;
+    };
+
+    std::size_t flips = 0;
+    double cur_energy = eval_sd(res.uvs, flips);
+    res.initial_sd_energy = cur_energy;
+    if (flips > 0 || !std::isfinite(cur_energy)) return res;
+
+    // Pin one vertex to remove translation nullspace (free boundary rotation & scale!)
+    const std::uint32_t pin_v = 0u;
+    std::vector<linalg::Triplet> trips;
+    std::vector<double> rhs_u(nv), rhs_v(nv);
+    std::vector<Uv2> cand(nv);
+
+    for (int iter = 0; iter < std::max(1, opt.iterations); ++iter) {
+        trips.clear();
+        trips.reserve(nf * 9 + nv + 1);
+        std::fill(rhs_u.begin(), rhs_u.end(), 0.0);
+        std::fill(rhs_v.begin(), rhs_v.end(), 0.0);
+
+        for (std::size_t f = 0; f < nf; ++f) {
+            if (!tg[f].valid) continue;
+            const auto& t = m.triangles[f];
+            double j00 = 0.0, j01 = 0.0, j10 = 0.0, j11 = 0.0;
+            for (int k = 0; k < 3; ++k) {
+                const Uv2& q = res.uvs[t[static_cast<std::size_t>(k)]];
+                j00 += q.u * tg[f].gx[k];
+                j01 += q.u * tg[f].gy[k];
+                j10 += q.v * tg[f].gx[k];
+                j11 += q.v * tg[f].gy[k];
+            }
+            double u00, u01, u10, u11, s1, s2, v00, v01, v10, v11;
+            detail::svd_signed_2x2(j00, j01, j10, j11, u00, u01, u10, u11, s1, s2, v00, v01, v10,
+                                   v11);
+            s1 = std::max(s1, 1e-4);
+            s2 = std::max(s2, 1e-4);
+
+            // Closest SO(2) target rotation R = U * V^T
+            const double r00 = u00 * v00 + u01 * v01;
+            const double r01 = u00 * v10 + u01 * v11;
+            const double r10 = u10 * v00 + u11 * v01;
+            const double r11 = u10 * v10 + u11 * v11;
+
+            // Exact SLIM Symmetric-Dirichlet reweighting M = V * diag(l1, l2) * V^T > 0
+            // where l_i = (s_i^2 + 1)(s_i + 1) / s_i^3 (no singularity at s_i = 1!)
+            auto slim_w = [](double s) noexcept -> double {
+                const double s3 = s * s * s;
+                return std::min(((s * s + 1.0) * (s + 1.0)) / std::max(s3, 1e-12), 1e6);
+            };
+            const double l1 = slim_w(s1);
+            const double l2 = slim_w(s2);
+            const double m00 = tg[f].area * (l1 * v00 * v00 + l2 * v01 * v01);
+            const double m01 = tg[f].area * (l1 * v00 * v10 + l2 * v01 * v11);
+            const double m11 = tg[f].area * (l1 * v10 * v10 + l2 * v11 * v11);
+
+            // M * r_row for RHS (u uses row 0 [r00, r01], v uses row 1 [r10, r11])
+            const double mr_u0 = m00 * r00 + m01 * r01;
+            const double mr_u1 = m01 * r00 + m11 * r01;
+            const double mr_v0 = m00 * r10 + m01 * r11;
+            const double mr_v1 = m01 * r10 + m11 * r11;
+
+            for (int a = 0; a < 3; ++a) {
+                const std::uint32_t va = t[static_cast<std::size_t>(a)];
+                if (va == pin_v) continue;
+                const double gxa = tg[f].gx[a];
+                const double gya = tg[f].gy[a];
+                rhs_u[va] += gxa * mr_u0 + gya * mr_u1;
+                rhs_v[va] += gxa * mr_v0 + gya * mr_v1;
+                for (int b = 0; b < 3; ++b) {
+                    const std::uint32_t vb = t[static_cast<std::size_t>(b)];
+                    const double gxb = tg[f].gx[b];
+                    const double gyb = tg[f].gy[b];
+                    const double val =
+                        gxa * (m00 * gxb + m01 * gyb) + gya * (m01 * gxb + m11 * gyb);
+                    if (vb == pin_v) {
+                        rhs_u[va] -= val * res.uvs[pin_v].u;
+                        rhs_v[va] -= val * res.uvs[pin_v].v;
+                    } else {
+                        trips.push_back(
+                            {static_cast<std::int32_t>(va), static_cast<std::int32_t>(vb), val});
+                    }
+                }
+            }
+        }
+        trips.push_back({static_cast<std::int32_t>(pin_v), static_cast<std::int32_t>(pin_v), 1.0});
+        rhs_u[pin_v] = res.uvs[pin_v].u;
+        rhs_v[pin_v] = res.uvs[pin_v].v;
+        for (std::size_t i = 0; i < nv; ++i) {
+            trips.push_back({static_cast<std::int32_t>(i), static_cast<std::int32_t>(i), 1e-10});
+        }
+
+        const auto A = linalg::CsrMatrix::from_triplets(static_cast<std::int32_t>(nv),
+                                                        static_cast<std::int32_t>(nv), trips);
+        linalg::SimplicialLDLT solver;
+        solver.analyze(A);
+        solver.factorize(A);
+        if (!solver.is_factored()) break;
+
+        const auto su = solver.solve(rhs_u);
+        const auto sv = solver.solve(rhs_v);
+
+        // Exact analytical flip-barrier max step size alpha_max in (0, 1]
+        double alpha = 1.0;
+        for (std::size_t f = 0; f < nf; ++f) {
+            if (!tg[f].valid) continue;
+            const auto& t = m.triangles[f];
+            double j00 = 0.0, j01 = 0.0, j10 = 0.0, j11 = 0.0;
+            double d00 = 0.0, d01 = 0.0, d10 = 0.0, d11 = 0.0;
+            for (int k = 0; k < 3; ++k) {
+                const std::uint32_t vi = t[static_cast<std::size_t>(k)];
+                const double du = su[vi] - res.uvs[vi].u;
+                const double dv = sv[vi] - res.uvs[vi].v;
+                j00 += res.uvs[vi].u * tg[f].gx[k];
+                j01 += res.uvs[vi].u * tg[f].gy[k];
+                j10 += res.uvs[vi].v * tg[f].gx[k];
+                j11 += res.uvs[vi].v * tg[f].gy[k];
+                d00 += du * tg[f].gx[k];
+                d01 += du * tg[f].gy[k];
+                d10 += dv * tg[f].gx[k];
+                d11 += dv * tg[f].gy[k];
+            }
+            // det(J + alpha * D) = qa * alpha^2 + qb * alpha + qc = 0
+            const double qa = d00 * d11 - d01 * d10;
+            const double qb = j00 * d11 + d00 * j11 - j01 * d10 - d01 * j10;
+            const double qc = j00 * j11 - j01 * j10;
+            if (std::abs(qa) < 1e-18) {
+                if (qb < -1e-18) {
+                    const double root = -qc / qb;
+                    if (root > 0.0 && root < alpha) alpha = 0.8 * root;
+                }
+            } else {
+                const double disc = qb * qb - 4.0 * qa * qc;
+                if (disc >= 0.0) {
+                    const double sd = std::sqrt(disc);
+                    const double r1 = (-qb - sd) / (2.0 * qa);
+                    const double r2 = (-qb + sd) / (2.0 * qa);
+                    if (r1 > 0.0 && r1 < alpha) alpha = 0.8 * r1;
+                    if (r2 > 0.0 && r2 < alpha) alpha = 0.8 * r2;
+                }
+            }
+        }
+
+        // Backtracking line search ensuring strict energy decrease & 0 flips
+        bool accepted = false;
+        double next_energy = cur_energy;
+        for (int ls = 0; ls < opt.max_line_search; ++ls) {
+            for (std::size_t i = 0; i < nv; ++i) {
+                cand[i] = {res.uvs[i].u + alpha * (su[i] - res.uvs[i].u),
+                           res.uvs[i].v + alpha * (sv[i] - res.uvs[i].v)};
+            }
+            std::size_t cflips = 0;
+            const double ce = eval_sd(cand, cflips);
+            if (cflips == 0 && ce < cur_energy) {
+                next_energy = ce;
+                res.uvs.swap(cand);
+                accepted = true;
+                break;
+            }
+            alpha *= opt.step_shrink;
+            if (alpha < 1e-10) break;
+        }
+        res.iterations_run = iter + 1;
+        if (!accepted) break;
+        const double rel_drop = (cur_energy - next_energy) / std::max(cur_energy, 1.0);
+        cur_energy = next_energy;
+        if (rel_drop < opt.energy_tol) break;
+    }
+
+    res.final_sd_energy = cur_energy;
+    res.distortion = evaluate_uv_distortion(m, res.uvs);
+    res.ok = (res.distortion.flipped_triangles == 0);
+    return res;
+}
+
 }  // namespace krisite::param
 
 #endif  // KRISITE_PARAM_UV_PARAM_HPP
