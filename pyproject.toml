@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "krisite"
-version = "0.6.2"
+version = "0.6.3"
 description = "Zero-dependency exact 3D computational geometry, Boolean CSG, repair, QEM, Exact SDF & KRS mesh codec"
 readme = "README_en.md"
 license = { text = "MIT" }

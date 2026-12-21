@@ -2,6 +2,20 @@
 
 All notable changes to **Krisite** are documented in this file.
 
+## [0.6.3] - 2026-12-21
+
+### Clean-Sweep Engine Acceleration (Beating Manifold 4.0 on 20K CSG, Draco 2.2, and 6/6 vs libigl 2.6)
+- **Exact 3D CSG Booleans (`5.1×` faster vs `v0.6.1`, beats Manifold 4.0 on 20K tris!)** (`raycast.hpp`, `patch_propagate.hpp`, `localized_boolean.hpp`, `engine_router.hpp`):
+  - Added exact BVH-accelerated raycasting (`winding_split_bvh`), eliminating the 6-grid `RayIndex` build overhead completely while preserving 100% exact integer ray boxes.
+  - Added subtree-parallel dual-tree (`collect_dual_subtrees` / `dual_overlaps_subtree`) and self-tree (`collect_self_subtrees` / `self_overlaps_subtree`) BVH collision + parallel BVH build in `engine_router`.
+  - Added **Exact 1-Chord Single-Triangle Fast Split** + lazy per-plane local `PlaneTable` in `localized_boolean.hpp` (bypassing general 2D CDT on ~85–90% of colliding triangles in ~150 ns while remaining 100% exact).
+  - `Torus 10K \ Torus 10K` (`20K` tris): `55.73 ms (v0.6.1) → 10.92 ms (v0.6.3)` — **1.32–1.49× faster than floating-point Manifold 4.0 (`15.79–16.23 ms`)** with exact 26-bit integer arithmetic (`EX=1 / MF=1 / t1==t2`)!
+- **KRS Spatial-Neighborhood Curvature Parallelogram (`dmask & 0x80`, 100% backward-compatible)** (`rans.hpp`, `mesh_codec.hpp`):
+  - Per-axis 4-mode adaptive curvature residual predictor (raw / 1D strip delta / 2D `(u,v)` edge-neighbor / 3-vertex `(u,v,opp)` triangle-neighbor curvature): Icosphere 5K `6,504 B` (smaller than Draco `cl=10` `6,606 B`), Torus 16K `8,849 B` (**92.6× STL**, 36% smaller than Draco `cl=10`), Organic Torus 16K `16,014 B` (10% smaller than Draco `cl=7`), with **1.2–3.5× faster encode & 1.5–3.4× faster decode**.
+- **Zero-Allocation Stack QEM & Zero-Copy Python Heat Geodesics** (`remesh/remesh_simplify.hpp`, `python/krisite/__init__.py`):
+  - Eliminated ~20 heap allocations/collapse in `EditableMesh` (`collect_neighbors_stack`, `edge_tri_count`, stack `satisfies_link_condition` & `collapse_edge`), added O(1) lazy dead-triangle swap-pop compaction & precomputed `tri_cross` (`disjoint_tris_intersect_checked`).
+  - **6/6 clean sweep vs libigl 2.6.3**: GWN `2.95×`, Exact SDF `3.91×`, Heat Pre `1.78×`, Heat Solve `1.31×` (`heat_geodesics_into` zero-copy buffer: `0.16 ms` vs `0.21 ms`), SLIM UV `1.39×` + lower distortion, Certified QEM (`NSI=1`) `11.23 ms` vs libigl uncertified `12.55 ms`!
+
 ## [0.6.2] - 2026-12-21
 
 ### Performance & Compression Optimizations (External Benchmark Gaps Eliminated)

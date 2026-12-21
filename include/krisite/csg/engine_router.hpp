@@ -80,7 +80,7 @@ inline BoolEngine choose_engine_probe(const std::vector<mesh::TriMesh>& sources,
     // 各 source の三角形 AABB と全体 AABB を計算
     std::vector<std::vector<octree::Aabb>> aabbs(n_src);
     std::vector<detail::TriAabbBvh> bvhs(n_src);
-    for (std::size_t s = 0; s < n_src; ++s) {
+    auto build_src = [&](std::size_t s, unsigned) {
         const mesh::TriMesh& m = sources[s];
         const std::size_t nt = m.triangles.size();
         aabbs[s].resize(nt);
@@ -99,6 +99,14 @@ inline BoolEngine choose_engine_probe(const std::vector<mesh::TriMesh>& sources,
             aabbs[s][ti] = bx;
         }
         bvhs[s].build(aabbs[s]);
+    };
+    if (opt.threads != 1 && n_src >= 2 && total_tris >= 4096) {
+        par::ThreadPool bpool(static_cast<unsigned>(std::min<std::size_t>(
+            n_src,
+            (opt.threads == 0) ? std::max(1u, std::thread::hardware_concurrency()) : opt.threads)));
+        bpool.run(n_src, build_src, 1);
+    } else {
+        for (std::size_t s = 0; s < n_src; ++s) build_src(s, 0u);
     }
 
     // 等間隔に最大 512 三角形をサンプリングして異ソース AABB 重なり次数を評価

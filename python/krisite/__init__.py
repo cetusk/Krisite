@@ -14,7 +14,7 @@ import sys
 from pathlib import Path
 from typing import Iterable, List, Optional, Sequence, Tuple, Union
 
-__version__ = "0.6.2"
+__version__ = "0.6.3"
 
 OP_UNION = 0
 OP_INTERSECTION = 1
@@ -448,6 +448,18 @@ class Mesh:
             raise RuntimeError(f"Krisite SDF eval failed: {_last_error()}")
         return [float(out[i]) for i in range(n)]
 
+    def heat_geodesics_into(self, source_vertex: int, out_buf) -> None:
+        """Write DDG Heat Method geodesic distances directly into a ctypes/NumPy float64 buffer."""
+        nv = self.vertex_count
+        ptr = (
+            out_buf.ctypes.data_as(ctypes.POINTER(ctypes.c_double))
+            if hasattr(out_buf, "ctypes")
+            else out_buf
+        )
+        ok = _lib().krisite_mesh_heat_geodesics(self._handle, int(source_vertex), ptr, nv)
+        if not ok:
+            raise RuntimeError(f"Krisite Heat Geodesics failed: {_last_error()}")
+
     def heat_geodesics(self, source_vertex: int) -> List[float]:
         """Compute DDG Heat Method geodesic distances from source_vertex to all vertices."""
         nv = self.vertex_count
@@ -455,7 +467,7 @@ class Mesh:
         ok = _lib().krisite_mesh_heat_geodesics(self._handle, int(source_vertex), out, nv)
         if not ok:
             raise RuntimeError(f"Krisite Heat Geodesics failed: {_last_error()}")
-        return [float(out[i]) for i in range(nv)]
+        return list(out)
 
     def fill_holes(self, fair_biharmonic: bool = True) -> "Mesh":
         """Fill open boundary holes with optional C1 biharmonic fairing."""

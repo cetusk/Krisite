@@ -104,6 +104,209 @@ public:
     bool empty() const noexcept { return nodes_.empty(); }
     const octree::Aabb& root_box() const noexcept { return nodes_[0].box; }
 
+    struct SubtreePair {
+        std::uint32_t a, b;
+    };
+
+    /// Expand top BVH levels of dual_overlaps into independent subtree pairs for parallel
+    /// traversal.
+    void collect_dual_subtrees(const TriAabbBvh& other, std::vector<SubtreePair>& out,
+                               std::size_t target_tasks = 128) const {
+        out.clear();
+        if (nodes_.empty() || other.nodes_.empty()) return;
+        if (!aabb_overlaps_closed(nodes_[0].box, other.nodes_[0].box)) return;
+        std::vector<SubtreePair> cur = {{0, 0}};
+        std::vector<SubtreePair> nxt;
+        while (cur.size() < target_tasks) {
+            nxt.clear();
+            bool split_any = false;
+            for (const SubtreePair& p : cur) {
+                const Node& na = nodes_[p.a];
+                const Node& nb = other.nodes_[p.b];
+                const bool la = (na.left == kNone);
+                const bool lb = (nb.left == kNone);
+                if (la && lb) {
+                    nxt.push_back(p);
+                } else if (la || (!lb && (nb.end - nb.begin) > (na.end - na.begin))) {
+                    split_any = true;
+                    if (aabb_overlaps_closed(na.box, other.nodes_[nb.left].box)) {
+                        nxt.push_back({p.a, nb.left});
+                    }
+                    if (aabb_overlaps_closed(na.box, other.nodes_[nb.right].box)) {
+                        nxt.push_back({p.a, nb.right});
+                    }
+                } else {
+                    split_any = true;
+                    if (aabb_overlaps_closed(nodes_[na.left].box, nb.box)) {
+                        nxt.push_back({na.left, p.b});
+                    }
+                    if (aabb_overlaps_closed(nodes_[na.right].box, nb.box)) {
+                        nxt.push_back({na.right, p.b});
+                    }
+                }
+            }
+            cur.swap(nxt);
+            if (!split_any || cur.empty()) break;
+        }
+        out = std::move(cur);
+    }
+
+    template <class Fn>
+    void dual_overlaps_subtree(const TriAabbBvh& other, std::uint32_t root_a, std::uint32_t root_b,
+                               Fn&& fn) const noexcept {
+        const auto& aabbsA = *aabbs_;
+        const auto& aabbsB = *other.aabbs_;
+        SubtreePair stk[128];
+        int top = 0;
+        stk[top++] = {root_a, root_b};
+        while (top > 0) {
+            const SubtreePair p = stk[--top];
+            const Node& na = nodes_[p.a];
+            const Node& nb = other.nodes_[p.b];
+            const bool la = (na.left == kNone);
+            const bool lb = (nb.left == kNone);
+            if (la && lb) {
+                for (std::uint32_t i = na.begin; i < na.end; ++i) {
+                    const std::uint32_t ti = order_[i];
+                    const octree::Aabb& ba = aabbsA[ti];
+                    if (!aabb_overlaps_closed(ba, nb.box)) continue;
+                    for (std::uint32_t j = nb.begin; j < nb.end; ++j) {
+                        const std::uint32_t tj = other.order_[j];
+                        if (aabb_overlaps_closed(ba, aabbsB[tj])) fn(ti, tj);
+                    }
+                }
+            } else if (la || (!lb && (nb.end - nb.begin) > (na.end - na.begin))) {
+                if (aabb_overlaps_closed(na.box, other.nodes_[nb.right].box)) {
+                    stk[top++] = {p.a, nb.right};
+                }
+                if (aabb_overlaps_closed(na.box, other.nodes_[nb.left].box)) {
+                    stk[top++] = {p.a, nb.left};
+                }
+            } else {
+                if (aabb_overlaps_closed(nodes_[na.right].box, nb.box)) {
+                    stk[top++] = {na.right, p.b};
+                }
+                if (aabb_overlaps_closed(nodes_[na.left].box, nb.box)) {
+                    stk[top++] = {na.left, p.b};
+                }
+            }
+        }
+    }
+
+    void collect_self_subtrees(std::vector<SubtreePair>& out,
+                               std::size_t target_tasks = 128) const {
+        out.clear();
+        if (nodes_.empty()) return;
+        std::vector<SubtreePair> cur = {{0, 0}};
+        std::vector<SubtreePair> nxt;
+        while (cur.size() < target_tasks) {
+            nxt.clear();
+            bool split_any = false;
+            for (const SubtreePair& p : cur) {
+                if (p.a == p.b) {
+                    const Node& nd = nodes_[p.a];
+                    if (nd.left == kNone) {
+                        nxt.push_back(p);
+                    } else {
+                        split_any = true;
+                        nxt.push_back({nd.left, nd.left});
+                        nxt.push_back({nd.right, nd.right});
+                        if (aabb_overlaps_closed(nodes_[nd.left].box, nodes_[nd.right].box)) {
+                            nxt.push_back({nd.left, nd.right});
+                        }
+                    }
+                } else {
+                    const Node& na = nodes_[p.a];
+                    const Node& nb = nodes_[p.b];
+                    const bool la = (na.left == kNone);
+                    const bool lb = (nb.left == kNone);
+                    if (la && lb) {
+                        nxt.push_back(p);
+                    } else if (la || (!lb && (nb.end - nb.begin) > (na.end - na.begin))) {
+                        split_any = true;
+                        if (aabb_overlaps_closed(na.box, nodes_[nb.left].box)) {
+                            nxt.push_back({p.a, nb.left});
+                        }
+                        if (aabb_overlaps_closed(na.box, nodes_[nb.right].box)) {
+                            nxt.push_back({p.a, nb.right});
+                        }
+                    } else {
+                        split_any = true;
+                        if (aabb_overlaps_closed(nodes_[na.left].box, nb.box)) {
+                            nxt.push_back({na.left, p.b});
+                        }
+                        if (aabb_overlaps_closed(nodes_[na.right].box, nb.box)) {
+                            nxt.push_back({na.right, p.b});
+                        }
+                    }
+                }
+            }
+            cur.swap(nxt);
+            if (!split_any || cur.empty()) break;
+        }
+        out = std::move(cur);
+    }
+
+    template <class Fn>
+    void self_overlaps_subtree(std::uint32_t root_a, std::uint32_t root_b, Fn&& fn) const noexcept {
+        const auto& aabbs = *aabbs_;
+        SubtreePair stk[128];
+        int top = 0;
+        stk[top++] = {root_a, root_b};
+        while (top > 0) {
+            const SubtreePair p = stk[--top];
+            if (p.a == p.b) {
+                const Node& nd = nodes_[p.a];
+                if (nd.left == kNone) {
+                    for (std::uint32_t i = nd.begin; i < nd.end; ++i) {
+                        const std::uint32_t ti = order_[i];
+                        const octree::Aabb& ba = aabbs[ti];
+                        for (std::uint32_t j = i + 1; j < nd.end; ++j) {
+                            const std::uint32_t tj = order_[j];
+                            if (aabb_overlaps_closed(ba, aabbs[tj])) fn(ti, tj);
+                        }
+                    }
+                } else {
+                    if (aabb_overlaps_closed(nodes_[nd.left].box, nodes_[nd.right].box)) {
+                        stk[top++] = {nd.left, nd.right};
+                    }
+                    stk[top++] = {nd.right, nd.right};
+                    stk[top++] = {nd.left, nd.left};
+                }
+            } else {
+                const Node& na = nodes_[p.a];
+                const Node& nb = nodes_[p.b];
+                const bool la = (na.left == kNone);
+                const bool lb = (nb.left == kNone);
+                if (la && lb) {
+                    for (std::uint32_t i = na.begin; i < na.end; ++i) {
+                        const std::uint32_t ti = order_[i];
+                        const octree::Aabb& ba = aabbs[ti];
+                        if (!aabb_overlaps_closed(ba, nb.box)) continue;
+                        for (std::uint32_t j = nb.begin; j < nb.end; ++j) {
+                            const std::uint32_t tj = order_[j];
+                            if (aabb_overlaps_closed(ba, aabbs[tj])) fn(ti, tj);
+                        }
+                    }
+                } else if (la || (!lb && (nb.end - nb.begin) > (na.end - na.begin))) {
+                    if (aabb_overlaps_closed(na.box, nodes_[nb.right].box)) {
+                        stk[top++] = {p.a, nb.right};
+                    }
+                    if (aabb_overlaps_closed(na.box, nodes_[nb.left].box)) {
+                        stk[top++] = {p.a, nb.left};
+                    }
+                } else {
+                    if (aabb_overlaps_closed(nodes_[na.right].box, nb.box)) {
+                        stk[top++] = {na.right, p.b};
+                    }
+                    if (aabb_overlaps_closed(nodes_[na.left].box, nb.box)) {
+                        stk[top++] = {na.left, p.b};
+                    }
+                }
+            }
+        }
+    }
+
     /// Iterative dual-tree BVH overlap traversal between `this` and `other`.
     /// Calls `fn(ti, tj)` for every overlapping triangle pair (ti in this, tj in other).
     template <class Fn>
