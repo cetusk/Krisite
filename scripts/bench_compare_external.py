@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """Fair, reproducible same-machine head-to-head benchmark:
-Krisite v0.6.1 vs Manifold 4.0 vs Google Draco 2.2 vs libigl 2.6.
+Krisite v0.6.2 vs Manifold 4.0 vs Google Draco 2.2 vs libigl 2.6.
 """
 from __future__ import annotations
 
@@ -161,9 +161,9 @@ def main():
     print()
 
     # ------------------------------------------------------------------
-    # 1. Exact/Manifold 3D CSG: Krisite v0.6.1 vs Manifold 4.0.0
+    # 1. Exact/Manifold 3D CSG: Krisite v0.6.2 vs Manifold 4.0.0
     # ------------------------------------------------------------------
-    print("### 1. 3D CSG Booleans: Krisite v0.6.1 vs Manifold 4.0.0")
+    print("### 1. 3D CSG Booleans: Krisite v0.6.2 vs Manifold 4.0.0")
     csg_cases = [
         ("Box \\ Sphere (1.3K)", make_box(0, 0, 0, 1, 1, 1), make_icosphere(0.6, 0.6, 0.6, 0.75, 3), "diff"),
         ("Torus 4K ∩ Torus 4K (8.2K)", make_torus(1.0, 0.35, 64, 32), make_torus(1.0, 0.35, 64, 32, shift=(0.6, 0.0, 0.0), rot_x=True), "inter"),
@@ -185,14 +185,15 @@ def main():
             return r
 
         t_k1, rk1 = median_ms(lambda: run_kri(1), reps=3)
-        t_kn, rkn = median_ms(lambda: run_kri(0), reps=3)
+        nth = max(2, os.cpu_count() or 4)
+        t_kn, rkn = median_ms(lambda: run_kri(nth), reps=3)
         t_m, rm = median_ms(run_man, reps=3)
 
         vk = rk1.volume()
         vm = rm.volume()
         vrel = abs(vk - vm) / max(abs(vm), 1e-12)
         print(f"  {name}:")
-        print(f"    Krisite (t=1): {t_k1:6.2f} ms | Krisite (auto): {t_kn:6.2f} ms | F={rk1.triangle_count} MF={rk1.is_manifold()} vol={vk:.6f}")
+        print(f"    Krisite (t=1): {t_k1:6.2f} ms | Krisite (t={nth}): {t_kn:6.2f} ms | F={rk1.triangle_count} MF={rk1.is_manifold()} vol={vk:.6f}")
         print(f"    Manifold 4.0 : {t_m:6.2f} ms | F={rm.num_tri()} vol={vm:.6f} | vol_rel_diff={vrel:.2e}")
         ka.close(); kb.close(); rk1.close(); rkn.close()
 

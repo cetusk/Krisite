@@ -1,4 +1,4 @@
-// Krisite — C ABI 実装（Phase 0-20 / v0.6.1）
+// Krisite — C ABI 実装（Phase 0-20 / v0.6.2）
 #include "krisite/krisite_c.h"
 
 #include <algorithm>
@@ -150,7 +150,7 @@ krisite::geom::PlaneD plane_from_world_point_normal(const krisite::geom::GridTra
 extern "C" {
 
 KRISITE_C_API const char* krisite_version(void) {
-    return "0.6.1";
+    return "0.6.2";
 }
 
 KRISITE_C_API int krisite_coord_bits(void) {

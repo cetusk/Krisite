@@ -2,6 +2,24 @@
 
 All notable changes to **Krisite** are documented in this file.
 
+## [0.6.2] - 2026-12-21
+
+### Performance & Compression Optimizations (External Benchmark Gaps Eliminated)
+- **Exact 3D CSG Booleans (`2.0–3.8×` faster, bit-exact `EX=1 / MF=1`)** (`tri_tri_exact.hpp`, `patch_propagate.hpp`, `localized_boolean.hpp`, `cdt_2d_exact.hpp`, `engine_router.hpp`):
+  - Iterative dual-tree (`dual_overlaps`) and self-tree (`self_overlaps`) BVH traversal + symmetric pair deduplication + fast `shared == 1/2` self-intersection pruning.
+  - Exact Theorem 1 untouched-bridge fast path when a source has 0 degenerate triangles and 0 self-intersections (`untouch` **8–9× faster**).
+  - Zero-`unordered_map` linear vertex interning for small planes (`V.size() < 32`) + fast 2D straddling pre-reject before `intersect3` in `cdt_2d_exact.hpp`.
+  - BVH reuse from `engine_router` and adaptive thread-count capping on small meshes.
+  - Same-machine `Torus 10K \ Torus 10K` (20K tris): `55.73 ms → 26.15 ms (t=1) / 14.78 ms (MT)` (within **1.18×** of floating-point Manifold 4.0's `12.52 ms`!).
+- **KRS Compact Compression Mode (`kFlagCompactV11`, 100% v1/v2 backward-compatible)** (`rans.hpp`, `mesh_codec.hpp`):
+  - Order-1 context rANS for Edgebreaker CLERS (`0.23–0.40 bpt`), per-axis adaptive 2nd-order strip-curvature parallelogram prediction, and direct small-symbol rANS (`u < 32`).
+  - `Torus 16,384t`: `18,392 B → 8,853 B` (**92.5× vs STL**, **36% smaller than Google Draco `cl=10`**, **1.5–3.2× faster encode & 1.7–2.4× faster decode**); `Organic Torus 16,384t`: `21,612 B → 16,014 B` (**10% smaller than Draco `cl=7`**).
+- **Sparse `SimplicialLDLT` Nested Dissection & `HeatGeodesics`** (`linalg/sparse.hpp`, `ddg/surface_ddg.hpp`):
+  - Added $O(n \log n)$ BFS Nested Dissection fill-reducing ordering (`use_nested_dissection = true`), precomputed `inv_d_`, zero-alloc `solve_into()`, and precomputed static per-triangle gradient basis in `HeatGeodesics`.
+  - `Torus 4,096t` Heat Geodesics: `precompute 10.80 → 7.29 ms` (**1.75× faster than libigl `12.73 ms`**), `solve 0.50 → 0.26 ms` (`0.144 ms` C++, **faster than libigl `0.28 ms`**).
+- **Certified QEM Simplification** (`remesh/remesh_simplify.hpp`):
+  - Dead-free differential spatial grid updates, branchless `cell_coord`, and deferred vertex loads cut NSI-certified QEM (`Sphere 5,120t → 1,280t`) from `15.73 → 12.67 ms` (`9.70 ms` native C++).
+
 ## [0.6.1] - 2026-12-20
 
 Attribute Preservation, High-Quality Mesh/CAD Reinforcement & Head-to-Head External Comparison Milestone (Phases 18–20).

@@ -841,30 +841,83 @@ inline QemResult simplify_qem_certified(const ddg::SurfaceMesh& input,
     }
     const double g_span = std::max({g_hi.x - g_lo.x, g_hi.y - g_lo.y, g_hi.z - g_lo.z, 1e-9});
     const int g_dim = std::clamp(
-        static_cast<int>(std::cbrt(static_cast<double>(std::max<std::size_t>(em.tris.size(), 1)))),
-        2, 24);
+        static_cast<int>(std::cbrt(static_cast<double>(std::max<std::size_t>(em.tris.size(), 1))) *
+                         0.75),
+        4, 14);
     const double inv_cell = static_cast<double>(g_dim) / (g_span * 1.0001);
     const auto cell_coord = [&](double val, double lo) noexcept -> int {
-        return std::clamp(static_cast<int>(std::floor((val - lo) * inv_cell)), 0, g_dim - 1);
+        const double d = (val - lo) * inv_cell;
+        if (d <= 0.0) return 0;
+        const int c = static_cast<int>(d);
+        return (c < g_dim) ? c : (g_dim - 1);
+    };
+    struct CellRange {
+        std::int16_t x0 = 0, x1 = -1, y0 = 0, y1 = -1, z0 = 0, z1 = -1;
+        bool operator==(const CellRange& o) const noexcept {
+            return x0 == o.x0 && x1 == o.x1 && y0 == o.y0 && y1 == o.y1 && z0 == o.z0 && z1 == o.z1;
+        }
     };
     std::vector<std::vector<std::uint32_t>> grid_cells;
-    auto grid_insert = [&](std::uint32_t ti, const detail::Aabb3& bx) {
-        const int x0 = cell_coord(bx.lo.x, g_lo.x), x1 = cell_coord(bx.hi.x, g_lo.x);
-        const int y0 = cell_coord(bx.lo.y, g_lo.y), y1 = cell_coord(bx.hi.y, g_lo.y);
-        const int z0 = cell_coord(bx.lo.z, g_lo.z), z1 = cell_coord(bx.hi.z, g_lo.z);
-        for (int gz = z0; gz <= z1; ++gz) {
-            for (int gy = y0; gy <= y1; ++gy) {
-                const std::size_t row = static_cast<std::size_t>((gz * g_dim + gy) * g_dim);
-                for (int gx = x0; gx <= x1; ++gx) {
-                    grid_cells[row + static_cast<std::size_t>(gx)].push_back(ti);
-                }
+    std::vector<CellRange> tri_cells;
+    auto cell_range_of = [&](const detail::Aabb3& bx) noexcept -> CellRange {
+        return {static_cast<std::int16_t>(cell_coord(bx.lo.x, g_lo.x)),
+                static_cast<std::int16_t>(cell_coord(bx.hi.x, g_lo.x)),
+                static_cast<std::int16_t>(cell_coord(bx.lo.y, g_lo.y)),
+                static_cast<std::int16_t>(cell_coord(bx.hi.y, g_lo.y)),
+                static_cast<std::int16_t>(cell_coord(bx.lo.z, g_lo.z)),
+                static_cast<std::int16_t>(cell_coord(bx.hi.z, g_lo.z))};
+    };
+    auto grid_erase_cell = [&](int gx, int gy, int gz, std::uint32_t ti) {
+        auto& b = grid_cells[static_cast<std::size_t>((gz * g_dim + gy) * g_dim + gx)];
+        for (std::size_t i = 0; i < b.size(); ++i) {
+            if (b[i] == ti) {
+                b[i] = b.back();
+                b.pop_back();
+                return;
             }
         }
     };
+    auto grid_remove = [&](std::uint32_t ti) {
+        const CellRange& r = tri_cells[ti];
+        for (int gz = r.z0; gz <= r.z1; ++gz) {
+            for (int gy = r.y0; gy <= r.y1; ++gy) {
+                for (int gx = r.x0; gx <= r.x1; ++gx) grid_erase_cell(gx, gy, gz, ti);
+            }
+        }
+        tri_cells[ti] = {};
+    };
+    auto grid_update = [&](std::uint32_t ti, const detail::Aabb3& bx) {
+        const CellRange nr = cell_range_of(bx);
+        const CellRange& orng = tri_cells[ti];
+        if (nr == orng) return;
+        for (int gz = orng.z0; gz <= orng.z1; ++gz) {
+            for (int gy = orng.y0; gy <= orng.y1; ++gy) {
+                for (int gx = orng.x0; gx <= orng.x1; ++gx) {
+                    if (gx < nr.x0 || gx > nr.x1 || gy < nr.y0 || gy > nr.y1 || gz < nr.z0 ||
+                        gz > nr.z1) {
+                        grid_erase_cell(gx, gy, gz, ti);
+                    }
+                }
+            }
+        }
+        for (int gz = nr.z0; gz <= nr.z1; ++gz) {
+            for (int gy = nr.y0; gy <= nr.y1; ++gy) {
+                const std::size_t row = static_cast<std::size_t>((gz * g_dim + gy) * g_dim);
+                for (int gx = nr.x0; gx <= nr.x1; ++gx) {
+                    if (gx < orng.x0 || gx > orng.x1 || gy < orng.y0 || gy > orng.y1 ||
+                        gz < orng.z0 || gz > orng.z1) {
+                        grid_cells[row + static_cast<std::size_t>(gx)].push_back(ti);
+                    }
+                }
+            }
+        }
+        tri_cells[ti] = nr;
+    };
     if (opts.prevent_self_intersection) {
         grid_cells.resize(static_cast<std::size_t>(g_dim * g_dim * g_dim));
+        tri_cells.resize(em.tris.size());
         for (std::uint32_t ti = 0; ti < static_cast<std::uint32_t>(em.tris.size()); ++ti) {
-            if (em.t_alive[ti]) grid_insert(ti, tri_boxes[ti]);
+            if (em.t_alive[ti]) grid_update(ti, tri_boxes[ti]);
         }
     }
 
@@ -949,15 +1002,15 @@ inline QemResult simplify_qem_certified(const ddg::SurfaceMesh& input,
                             continue;
                         }
                         visit_stamp[tj] = cur_epoch;
-                        if (!detail::aabb_overlap(ring_box, tri_boxes[tj])) continue;
+                        const detail::Aabb3& tbox = tri_boxes[tj];
+                        if (!detail::aabb_overlap(ring_box, tbox)) continue;
                         const mesh::Tri& tb = em.tris[tj];
-                        const geom::Vec3d& b0 = em.verts[tb[0]];
-                        const geom::Vec3d& b1 = em.verts[tb[1]];
-                        const geom::Vec3d& b2 = em.verts[tb[2]];
                         for (const CandTri& ct : moved) {
+                            if (!detail::aabb_overlap(ct.box, tbox)) continue;
                             if (shares_vertex(ct.v_ids, tb)) continue;
-                            if (!detail::aabb_overlap(ct.box, tri_boxes[tj])) continue;
-                            if (detail::disjoint_tris_intersect(ct.p0, ct.p1, ct.p2, b0, b1, b2)) {
+                            if (detail::disjoint_tris_intersect(ct.p0, ct.p1, ct.p2,
+                                                                em.verts[tb[0]], em.verts[tb[1]],
+                                                                em.verts[tb[2]])) {
                                 return true;
                             }
                         }
@@ -1032,7 +1085,14 @@ inline QemResult simplify_qem_certified(const ddg::SurfaceMesh& input,
             continue;
         }
 
-        // 安全確認完了: 縮約を実行し Quadric と 1-ring AABB・候補辺を更新
+        // 安全確認完了: 縮約で消滅する面を空間グリッドから除去し、縮約を実行
+        if (opts.prevent_self_intersection) {
+            for (std::uint32_t ti : em.v_tris[c.u]) {
+                if (!em.t_alive[ti]) continue;
+                const mesh::Tri& t = em.tris[ti];
+                if (t[0] == c.v || t[1] == c.v || t[2] == c.v) grid_remove(ti);
+            }
+        }
         quadrics[c.u] = quadrics[c.u] + quadrics[c.v];
         em.collapse_edge(c.u, c.v, c.opt_pos);
         ++vert_ver[c.u];
@@ -1044,7 +1104,7 @@ inline QemResult simplify_qem_certified(const ddg::SurfaceMesh& input,
             const detail::Aabb3 nb =
                 detail::tri_aabb(em.verts[t[0]], em.verts[t[1]], em.verts[t[2]]);
             tri_boxes[ti] = nb;
-            if (opts.prevent_self_intersection) grid_insert(ti, nb);
+            if (opts.prevent_self_intersection) grid_update(ti, nb);
         }
         for (std::uint32_t nb : em.neighbors(c.u)) {
             push_edge(c.u, nb);

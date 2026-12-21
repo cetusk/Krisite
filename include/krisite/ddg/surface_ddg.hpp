@@ -612,6 +612,29 @@ public:
             return false;
         }
 
+        // 各三角形の静的勾配・発散基底ベクトル h_k = 0.5 * (n_hat × e_opp) を事前キャッシュ
+        const std::size_t nv = m.vertices.size();
+        tri_grads_.clear();
+        tri_grads_.reserve(m.triangles.size());
+        for (const mesh::Tri& t : m.triangles) {
+            if (t[0] >= nv || t[1] >= nv || t[2] >= nv) continue;
+            const geom::Vec3d& p0 = m.vertices[t[0]];
+            const geom::Vec3d& p1 = m.vertices[t[1]];
+            const geom::Vec3d& p2 = m.vertices[t[2]];
+            const geom::Vec3d e01 = v_sub(p1, p0);
+            const geom::Vec3d e12 = v_sub(p2, p1);
+            const geom::Vec3d e20 = v_sub(p0, p2);
+            const geom::Vec3d n_raw = v_cross(e01, v_sub(p2, p0));
+            const double two_area = v_norm(n_raw);
+            if (!std::isfinite(two_area) || two_area <= 1e-30) continue;
+            const geom::Vec3d n_half = v_scale(n_raw, 0.5 / two_area);
+            const geom::Vec3d h0 = v_cross(n_half, e12);
+            const geom::Vec3d h1 = v_cross(n_half, e20);
+            const geom::Vec3d h2 = v_cross(n_half, e01);
+            tri_grads_.push_back(
+                {t[0], t[1], t[2], h0.x, h0.y, h0.z, h1.x, h1.y, h1.z, h2.x, h2.y, h2.z});
+        }
+
         ready_ = true;
         return true;
     }
@@ -622,56 +645,45 @@ public:
         std::vector<double> dist(nv, 0.0);
         if (!ready_ || source_vertices.empty()) return dist;
 
-        // Step 1: 短時間熱拡散 (M + t L) u = u_0
-        std::vector<double> rhs_heat(nv, 0.0);
+        // Step 1: 短時間熱拡散 (M + t L) u = u_0（バッファ再利用）
+        std::vector<double> rhs(nv, 0.0);
         bool any_valid = false;
         for (std::int32_t s : source_vertices) {
             if (s >= 0 && static_cast<std::size_t>(s) < nv) {
-                rhs_heat[static_cast<std::size_t>(s)] = 1.0;
+                rhs[static_cast<std::size_t>(s)] = 1.0;
                 any_valid = true;
             }
         }
         if (!any_valid) return dist;
 
-        const std::vector<double> u = heat_solver_.solve(rhs_heat);
+        std::vector<double> u(nv, 0.0);
+        std::vector<double> z_buf(nv, 0.0);
+        heat_solver_.solve_into(rhs.data(), u.data(), z_buf);
 
-        // Step 2 & 3: 各三角形で正規化勾配 X = -grad(u)/|grad(u)| を求め、
-        //             変分右辺 b_i = Σ_T A_T (X_T . grad(psi_i)) = 1/2 Σ_T X_T . (n_T x e_jk)
-        //             を集計
-        std::vector<double> rhs_poisson(nv, 0.0);
-        for (const mesh::Tri& t : mesh_.triangles) {
-            if (t[0] >= nv || t[1] >= nv || t[2] >= nv) continue;
-            const geom::Vec3d& p0 = mesh_.vertices[t[0]];
-            const geom::Vec3d& p1 = mesh_.vertices[t[1]];
-            const geom::Vec3d& p2 = mesh_.vertices[t[2]];
-
-            const geom::Vec3d e01 = v_sub(p1, p0);
-            const geom::Vec3d e12 = v_sub(p2, p1);
-            const geom::Vec3d e20 = v_sub(p0, p2);
-            const geom::Vec3d n_raw = v_cross(e01, v_sub(p2, p0));
-            const double two_area = v_norm(n_raw);
-            if (!std::isfinite(two_area) || two_area <= 1e-30) continue;
-            const geom::Vec3d n_hat = v_scale(n_raw, 1.0 / two_area);
-
-            const geom::Vec3d nx_e12 = v_cross(n_hat, e12);
-            const geom::Vec3d nx_e20 = v_cross(n_hat, e20);
-            const geom::Vec3d nx_e01 = v_cross(n_hat, e01);
-
-            const geom::Vec3d grad_u =
-                v_scale(v_add(v_add(v_scale(nx_e12, u[t[0]]), v_scale(nx_e20, u[t[1]])),
-                              v_scale(nx_e01, u[t[2]])),
-                        1.0 / two_area);
-            const double gnorm = v_norm(grad_u);
-            if (!std::isfinite(gnorm) || gnorm <= 1e-30) continue;
-
-            const geom::Vec3d x_vec = v_scale(grad_u, -1.0 / gnorm);
-            rhs_poisson[t[0]] += 0.5 * v_dot(x_vec, nx_e12);
-            rhs_poisson[t[1]] += 0.5 * v_dot(x_vec, nx_e20);
-            rhs_poisson[t[2]] += 0.5 * v_dot(x_vec, nx_e01);
+        // Step 2 & 3: 事前計算済み h_k を用いて正規化勾配と変分発散を一括集計
+        std::fill(rhs.begin(), rhs.end(), 0.0);
+        double* rhs_p = rhs.data();
+        const double* u_p = u.data();
+        for (const TriGrad& tg : tri_grads_) {
+            const double u0 = u_p[tg.v0];
+            const double u1 = u_p[tg.v1];
+            const double u2 = u_p[tg.v2];
+            const double gx = tg.h0x * u0 + tg.h1x * u1 + tg.h2x * u2;
+            const double gy = tg.h0y * u0 + tg.h1y * u1 + tg.h2y * u2;
+            const double gz = tg.h0z * u0 + tg.h1z * u1 + tg.h2z * u2;
+            const double g2 = gx * gx + gy * gy + gz * gz;
+            if (!(g2 > 1e-60) || !std::isfinite(g2)) continue;
+            const double inv_n = -1.0 / std::sqrt(g2);
+            const double xx = gx * inv_n;
+            const double xy = gy * inv_n;
+            const double xz = gz * inv_n;
+            rhs_p[tg.v0] += xx * tg.h0x + xy * tg.h0y + xz * tg.h0z;
+            rhs_p[tg.v1] += xx * tg.h1x + xy * tg.h1y + xz * tg.h1z;
+            rhs_p[tg.v2] += xx * tg.h2x + xy * tg.h2y + xz * tg.h2z;
         }
 
-        // Step 4: Poisson 方程式 L phi = rhs_poisson を解き、始点での値を 0 にシフト
-        dist = poisson_solver_.solve(rhs_poisson);
+        // Step 4: Poisson 方程式 L phi = rhs を解き、始点での値を 0 にシフト
+        poisson_solver_.solve_into(rhs.data(), dist.data(), z_buf);
         double min_src = std::numeric_limits<double>::infinity();
         for (std::int32_t s : source_vertices) {
             if (s >= 0 && static_cast<std::size_t>(s) < nv) {
@@ -690,10 +702,18 @@ public:
     bool ready() const noexcept { return ready_; }
 
 private:
+    struct TriGrad {
+        std::uint32_t v0, v1, v2;
+        double h0x, h0y, h0z;
+        double h1x, h1y, h1z;
+        double h2x, h2y, h2z;
+    };
+
     SurfaceMesh mesh_;
     linalg::CsrMatrix lap_;
     linalg::SimplicialLDLT heat_solver_;
     linalg::SimplicialLDLT poisson_solver_;
+    std::vector<TriGrad> tri_grads_;
     bool ready_ = false;
 };
 

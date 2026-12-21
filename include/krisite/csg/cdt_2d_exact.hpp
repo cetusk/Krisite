@@ -220,7 +220,9 @@ inline CdtResult build_cdt_2d_on_plane(const geom::PlaneD& pl_sup, const PlaneTa
     };
 
     std::vector<HPointVert>& V = out.verts;
+    V.reserve(orig_tris.size() * 3 + raw_segs.size() + 8);
     std::unordered_map<std::int64_t, std::vector<std::uint32_t>> vgrid;
+    bool use_vgrid = false;
     auto cell_key = [](std::int64_t qx, std::int64_t qy, std::int64_t qz) noexcept {
         std::uint64_t h = static_cast<std::uint64_t>(qx) * 0x9E3779B97F4A7C15ULL;
         h ^= static_cast<std::uint64_t>(qy) * 0xBF58476D1CE4E5B9ULL;
@@ -230,6 +232,37 @@ inline CdtResult build_cdt_2d_on_plane(const geom::PlaneD& pl_sup, const PlaneTa
     auto intern_v = [&](const geom::HPointD& h_in, bool is_ip = false, geom::IPoint ip = {},
                         bool is_lpi = false, const geom::LpiPoint& lp_in = {}) -> std::uint32_t {
         HPointVert hv = make_hpoint_vert(h_in, dom, is_ip, ip, is_lpi, lp_in);
+        auto upgrade_existing = [&](std::uint32_t id) noexcept -> std::uint32_t {
+            if (static_cast<std::uint8_t>(hv.tier) < static_cast<std::uint8_t>(V[id].tier)) {
+                V[id].tier = hv.tier;
+                V[id].lpi = hv.lpi;
+                if (is_ip) {
+                    V[id].is_ipoint = true;
+                    V[id].ip = ip;
+                }
+            }
+            return id;
+        };
+        if (!use_vgrid) {
+            const double eps = 1e-4 * (1.0 + std::max(std::fabs(hv.u), std::fabs(hv.v)));
+            for (std::uint32_t id = 0; id < static_cast<std::uint32_t>(V.size()); ++id) {
+                if (std::fabs(V[id].u - hv.u) > eps || std::fabs(V[id].v - hv.v) > eps) continue;
+                if (hv_eq(V[id], hv)) return upgrade_existing(id);
+            }
+            const auto id = static_cast<std::uint32_t>(V.size());
+            V.push_back(hv);
+            if (V.size() >= 32) {
+                use_vgrid = true;
+                vgrid.reserve(64);
+                for (std::uint32_t k = 0; k < static_cast<std::uint32_t>(V.size()); ++k) {
+                    const std::int64_t kx = static_cast<std::int64_t>(std::floor(V[k].x * 64.0));
+                    const std::int64_t ky = static_cast<std::int64_t>(std::floor(V[k].y * 64.0));
+                    const std::int64_t kz = static_cast<std::int64_t>(std::floor(V[k].z * 64.0));
+                    vgrid[cell_key(kx, ky, kz)].push_back(k);
+                }
+            }
+            return id;
+        }
         const std::int64_t qx = static_cast<std::int64_t>(std::floor(hv.x * 64.0));
         const std::int64_t qy = static_cast<std::int64_t>(std::floor(hv.y * 64.0));
         const std::int64_t qz = static_cast<std::int64_t>(std::floor(hv.z * 64.0));
@@ -239,18 +272,7 @@ inline CdtResult build_cdt_2d_on_plane(const geom::PlaneD& pl_sup, const PlaneTa
                     const auto it = vgrid.find(cell_key(qx + dx, qy + dy, qz + dz));
                     if (it == vgrid.end()) continue;
                     for (std::uint32_t id : it->second) {
-                        if (hv_eq(V[id], hv)) {
-                            if (static_cast<std::uint8_t>(hv.tier) <
-                                static_cast<std::uint8_t>(V[id].tier)) {
-                                V[id].tier = hv.tier;
-                                V[id].lpi = hv.lpi;
-                                if (is_ip) {
-                                    V[id].is_ipoint = true;
-                                    V[id].ip = ip;
-                                }
-                            }
-                            return id;
-                        }
+                        if (hv_eq(V[id], hv)) return upgrade_existing(id);
                     }
                 }
             }
@@ -320,17 +342,36 @@ inline CdtResult build_cdt_2d_on_plane(const geom::PlaneD& pl_sup, const PlaneTa
             bool parallel_or_collinear = (segs[i].cut_plane == segs[j].cut_plane);
             if (!parallel_or_collinear && segs[i].cut_plane != kNoPlane &&
                 segs[j].cut_plane != kNoPlane) {
-                const geom::PlaneD& pa = table.at(segs[i].cut_plane);
-                const geom::PlaneD& pb = table.at(segs[j].cut_plane);
-                if (!planes_meet_at_point(pl_sup, pa, pb)) {
+                const std::uint32_t ia = segs[i].a, ib = segs[i].b;
+                const std::uint32_t ja = segs[j].a, jb = segs[j].b;
+                // Exact 2D straddling filter (float-filtered orient2d_hv ~2ns vs intersect3 ~194ns)
+                const int o1 = o2d_ccw(V[ia], V[ib], V[ja]);
+                const int o2 = o2d_ccw(V[ia], V[ib], V[jb]);
+                if (o1 * o2 > 0) continue;
+                const int o3 = o2d_ccw(V[ja], V[jb], V[ia]);
+                const int o4 = o2d_ccw(V[ja], V[jb], V[ib]);
+                if (o3 * o4 > 0) continue;
+                if (o1 == 0 && o2 == 0) {
                     parallel_or_collinear = true;
+                } else if (ia == ja || ia == jb || ib == ja || ib == jb) {
+                    // Non-collinear segments sharing a vertex meet solely at that shared vertex.
+                    continue;
+                } else if (o1 == 0) {
+                    segs[i].pts.push_back(ja);
+                } else if (o2 == 0) {
+                    segs[i].pts.push_back(jb);
+                } else if (o3 == 0) {
+                    segs[j].pts.push_back(ia);
+                } else if (o4 == 0) {
+                    segs[j].pts.push_back(ib);
                 } else {
-                    geom::HPointD x = geom::intersect3(pl_sup, pa, pb);
-                    x = normalize_hpoint_pos_w(x);
-                    if (hpoint_on_closed_seg_1d(x, V[segs[i].a].h, V[segs[i].b].h,
-                                                segs[i].cmp_ax) &&
-                        hpoint_on_closed_seg_1d(x, V[segs[j].a].h, V[segs[j].b].h,
-                                                segs[j].cmp_ax)) {
+                    const geom::PlaneD& pa = table.at(segs[i].cut_plane);
+                    const geom::PlaneD& pb = table.at(segs[j].cut_plane);
+                    if (!planes_meet_at_point(pl_sup, pa, pb)) {
+                        parallel_or_collinear = true;
+                    } else {
+                        geom::HPointD x = geom::intersect3(pl_sup, pa, pb);
+                        x = normalize_hpoint_pos_w(x);
                         const std::uint32_t vx = intern_v(x);
                         segs[i].pts.push_back(vx);
                         segs[j].pts.push_back(vx);
