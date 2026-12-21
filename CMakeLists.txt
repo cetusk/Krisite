@@ -114,6 +114,9 @@ if(KRISITE_BUILD_C_API)
         CXX_STANDARD_REQUIRED ON
         CXX_VISIBILITY_PRESET hidden
         VISIBILITY_INLINES_HIDDEN ON)
+    if(MSVC)
+        target_compile_options(krisite_c PRIVATE /bigobj)
+    endif()
 endif()
 
 # ---- GMP（テスト専用。ライブラリ本体には絶対にリンクしない）------------------

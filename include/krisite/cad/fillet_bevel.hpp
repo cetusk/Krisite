@@ -1204,8 +1204,8 @@ inline BevelResult bevel_mesh_general_impl(const ddg::SurfaceMesh& m, const Beve
             const bool same_order = (e.u == v);  // e.face_L == f_left, e.face_R == f_right
             const std::uint32_t v0 = same_order ? vid_fL : vid_fR;
             const std::uint32_t v1 = same_order ? vid_fR : vid_fL;
-            const geom::Vec3d& q0 = out.vertices[v0];
-            const geom::Vec3d& q1 = out.vertices[v1];
+            const geom::Vec3d q0 = out.vertices[v0];
+            const geom::Vec3d q1 = out.vertices[v1];
 
             auto& dst_arc = (e.u == v) ? e.arc_u : e.arc_v;
             dst_arc.resize(static_cast<std::size_t>(segs) + 1);
@@ -1370,9 +1370,9 @@ inline BevelResult bevel_mesh_general_impl(const ddg::SurfaceMesh& m, const Beve
             const auto& S0 = sides[0];
             const auto& S1 = sides[1];
             const auto& S2 = sides[2];
-            const geom::Vec3d& P0 = out.vertices[S0[0]];
-            const geom::Vec3d& P1 = out.vertices[S1[0]];
-            const geom::Vec3d& P2 = out.vertices[S2[0]];
+            const geom::Vec3d P0 = out.vertices[S0[0]];
+            const geom::Vec3d P1 = out.vertices[S1[0]];
+            const geom::Vec3d P2 = out.vertices[S2[0]];
 
             // Optional exact rolling-ball sphere center for uniform convex 3-face corners
             bool have_sphere = false;
