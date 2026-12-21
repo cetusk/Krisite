@@ -22,7 +22,7 @@ static krisite_mesh_t* make_box(double x0, double y0, double z0, double x1, doub
 }
 
 int main() {
-    if (std::strcmp(krisite_version(), "0.6.4") != 0) return 1;
+    if (std::strcmp(krisite_version(), "0.6.5") != 0) return 1;
     if (krisite_coord_bits() != KRISITE_COORD_BITS) return 2;
 
     krisite_mesh_t* a = make_box(0.0, 0.0, 0.0, 2.0, 2.0, 2.0);
@@ -203,6 +203,39 @@ int main() {
             krisite_mesh_euler_characteristic(lbr_var) != 2 ||
             krisite_mesh_signed_volume(lbr_var) <= 0.0)
             return 35;
+
+        // v0.6.5: Dedicated Point-Cloud Codec (KRPC / .krpc)
+        {
+            uint8_t* krpc_bytes = nullptr;
+            size_t krpc_sz = 0;
+            const uint8_t cols[36] = {
+                255, 0,   0,   0,   255, 0,   0,   0,   255, 128, 128, 0,
+                0,   128, 128, 128, 0,   128, 64,  64,  64,  200, 100, 50,
+                50,  200, 100, 100, 50,  200, 255, 255, 0,   0,   255, 255,
+            };
+            const float ints[12] = {0.1f, 0.2f, 0.3f, 0.4f, 0.5f, 0.6f,
+                                    0.7f, 0.8f, 0.9f, 1.0f, 0.5f, 0.25f};
+            if (!krisite_point_cloud_encode_krpc(lv, 12, cols, nullptr, ints, 14, 8, 10, 8, 1,
+                                                 &krpc_bytes, &krpc_sz) ||
+                krpc_bytes == nullptr || krpc_sz < 16)
+                return 36;
+            size_t pc_n = 0;
+            int pc_qb = 0, pc_hc = 0, pc_hn = 0, pc_hi = 0;
+            if (!krisite_point_cloud_decode_krpc_info(krpc_bytes, krpc_sz, &pc_n, &pc_qb, &pc_hc,
+                                                      &pc_hn, &pc_hi) ||
+                pc_n != 12 || pc_qb != 14 || !pc_hc || pc_hn || !pc_hi)
+                return 37;
+            double dec_p[36];
+            uint8_t dec_c[36];
+            float dec_i[12];
+            if (!krisite_point_cloud_decode_krpc(krpc_bytes, krpc_sz, dec_p, dec_c, nullptr, dec_i,
+                                                 12))
+                return 38;
+            for (int k = 0; k < 36; ++k) {
+                if (dec_c[k] != cols[k]) return 39;
+            }
+            krisite_free_bytes(krpc_bytes);
+        }
 
         krisite_mesh_destroy(lbr_var);
         krisite_mesh_destroy(lbr_ccv);

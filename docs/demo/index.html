@@ -3,7 +3,7 @@
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>Krisite v0.6.4 — Live WebAssembly 3D Exact Geometry Studio (Phase 1–20)</title>
+  <title>Krisite v0.6.5 — Live WebAssembly 3D Exact Geometry Studio (Phase 1–20)</title>
   <link rel="preload" href="./krisite_demo.wasm" as="fetch" crossorigin />
   <style>
     :root {
@@ -531,7 +531,7 @@
 
       <div class="hud-top">
         <div class="hud-brand">
-          <h1>Krisite <span class="pill info mono" style="padding:2px 7px;">v0.6.4 Studio · WASM</span></h1>
+          <h1>Krisite <span class="pill info mono" style="padding:2px 7px;">v0.6.5 Studio · WASM</span></h1>
           <div class="sub">Zero-Dep MIT C++20 Exact 3D Geometry · Phase 1–13 Live Playground</div>
         </div>
         <div id="hud-badges" class="hud-badges"></div>
@@ -1048,9 +1048,10 @@
               <button class="btn" data-v="1">Torus 4K</button>
               <button class="btn" data-v="2">Genus-2</button>
             </div>
-            <div class="btn-row" id="codec-preset2" style="margin-top:4px;">
+            <div class="btn-row three" id="codec-preset2" style="margin-top:4px;">
               <button class="btn" data-v="3">CSG Box \ Sph</button>
-              <button class="btn" data-v="4" id="btn-codec-custom">Custom File</button>
+              <button class="btn" data-v="5">Cloud (.krpc)</button>
+              <button class="btn" data-v="4" id="btn-codec-custom">Custom</button>
             </div>
             <div class="btn-row three seg" id="codec-view" style="margin-top:6px;">
               <button class="btn active" data-v="0">Decoded Solid</button>
@@ -1935,6 +1936,33 @@
           cells.push(['Sign Oracle', 'BVH + MeshGwn Exact', 'ok']);
           cells.push(['Zero Contour', 'White band (d=0)', '']);
           hint.textContent = 'Blue = Inside (d<0) · White = Exact Zero Surface · Coral = Outside (d>0) + concentric isolines';
+        }
+      } else if (s.mode === 'codec' && s.is_point_cloud) {
+        const kind = s.view_mode === 1 ? 'LiDAR 16K (XYZ+Int)' : 'Organic 16K (XYZ+RGB+N)';
+        bHtml = `
+          <span class="pill ok mono">KRPC Octree+IDCM · ${s.quant_bits}b</span>
+          <span class="pill info mono">${Number(s.ratio_ply).toFixed(1)}× vs PLY</span>
+          <span class="pill ok mono">${Number(s.bpp_geom).toFixed(1)} bpp geom</span>`;
+        cells.push(['KRPC Size', `${(s.krpc_bytes/1024).toFixed(2)} KB (${s.krpc_bytes} B)`, 'ok']);
+        cells.push(['Bitrate', `${Number(s.bpp_geom).toFixed(2)} geom · ${Number(s.bpp_total).toFixed(2)} tot bpp`, 'info']);
+        cells.push(['Points', `${s.points.toLocaleString()} (${kind})`, 'ok']);
+        cells.push(['Encode / Decode', `${Number(s.encode_ms).toFixed(2)} / ${Number(s.decode_ms).toFixed(2)} ms`, 'ok']);
+        hint.textContent = 'KRPC Point-Cloud Codec (Planar Octree + IDCM + YCoCg-R + Octahedral Normals): switch view tabs for Organic vs LiDAR scan.';
+        const rb = document.getElementById('codec-ratio-badge');
+        if (rb) rb.textContent = `${Number(s.ratio_ply).toFixed(1)}× vs PLY`;
+        const barsEl = document.getElementById('codec-bars');
+        if (barsEl) {
+          const items = [
+            ['KRPC', s.krpc_bytes, '#22c55e'],
+            ['XYZ32', s.raw_xyz_bytes, '#38bdf8'],
+            ['PLY', s.raw_ply_bytes, '#64748b'],
+          ];
+          const mx = Math.max(1, ...items.map(x => x[1]));
+          barsEl.innerHTML = items.map(([lbl, b, col]) => {
+            const pct = Math.max(2, Math.round((b / mx) * 100));
+            const kb = b >= 1024 ? `${(b/1024).toFixed(1)} KB` : `${b} B`;
+            return `<div class="cbar-row"><span class="mono" style="color:${col};font-weight:700">${lbl}</span><div class="cbar-track"><div class="cbar-fill" style="width:${pct}%;background:${col}"></div></div><span class="mono" style="text-align:right;color:var(--muted)">${kb}</span></div>`;
+          }).join('');
         }
       } else if (s.mode === 'codec') {
         const ok = s.manifold === 1;

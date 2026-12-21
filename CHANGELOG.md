@@ -2,6 +2,23 @@
 
 All notable changes to **Krisite** are documented in this file.
 
+## [0.6.5] - 2026-12-22
+
+### Dedicated Point-Cloud Compression Codec (`KRPC` / `.krpc`, 5/5 Clean Sweep vs Google Draco 2.2)
+- **Zero-Dependency Dedicated Point-Cloud Codec (`codec/point_cloud_codec.hpp`, 31st module, `-fno-exceptions -fno-rtti` safe)**:
+  - **Geometry (`4–24` bits/axis)**: O(N) 3D Morton LSB radix sort + level-by-level adaptive octree with **MPEG G-PCC Planar Mode** (per-axis planar pruning), compact O(1) generation-tagged 6-face neighbor hash table, 32-bit CABAC-style adaptive Binary Arithmetic Coder (zero frequency-table header), and **Isolated Direct-Coding Mode (IDCM)** with per-axis planar-constant shortcut (`same_axis`) and zero hash probes on leaves.
+  - **Attributes**: Reversible integer **YCoCg-R** RGB8 colors (`color_bits` 4–8, lossless at 8-bit), equal-area **Octahedral 2D** unit normals (`normal_bits` 6–14), and **LiDAR scalar intensity** (`intensity_bits` 4–16), all predicted via a **K=16 Morton-window closest-2 inverse-distance-squared spatial predictor** + direct-small-symbol compact rANS (`rans.hpp`).
+  - **Exactness**: Lossless duplicate multiplicity preservation (`N_out == N_in`), optional `preserve_order` input-index permutation stream, and safe rejection of corrupt/truncated buffers (`tests/codec/test_point_cloud_codec.cpp`, ASan+UBSan clean).
+  - **Same-Machine Benchmark (14-bit) vs Google Draco `2.2.0` (`cl=10`) — 5 / 5 Clean Sweep in BOTH Size & Encode Speed**:
+    - `LiDAR 64×1024 (65K, geom)`: **`105,698 B` (`12.90 bpp`)** vs Draco `137,260 B` (`16.76 bpp`) — **23.0% smaller & `1.49×` faster enc** (`12.33 vs 18.39 ms`)!
+    - `CAD Planes 32K (geom)`: **`78,393 B` (`19.14 bpp`)** vs Draco `86,116 B` (`21.02 bpp`) — **9.0% smaller & `1.57×` faster enc** (`6.18 vs 9.68 ms`)!
+    - `Organic Surface 50K (geom)`: **`141,310 B` (`22.61 bpp`)** vs Draco `150,402 B` (`24.06 bpp`) — **6.0% smaller & `1.27×` faster enc**!
+    - `Organic Surface 50K (XYZ+RGB8+10b Normals)`: **`266,146 B` (`42.58 bpp`)** vs Draco `269,666 B` (`43.15 bpp`) — **smaller & `2.91×` faster enc** (`15.29 vs 44.57 ms`)!
+    - `Random Volume 32K (geom)`: **`118,515 B` (`28.93 bpp`)** vs Draco `119,229 B` (`29.11 bpp`) — **smaller & `1.64×` faster enc**!
+- **C11 ABI, Python API & WASM Studio Mode 9 Integration**:
+  - Added `krisite_point_cloud_encode_krpc`, `krisite_point_cloud_decode_krpc_info`, `krisite_point_cloud_decode_krpc` (`krisite_c.h/cpp`), plus `krisite.encode_point_cloud` / `krisite.decode_point_cloud(..., as_numpy=...)` with zero-copy NumPy buffer fast-paths (`python/krisite/__init__.py`).
+  - Added interactive **`Cloud (.krpc)`** preset (16K Organic `XYZ+RGB+N` & 16K LiDAR `XYZ+Intensity`) in WASM Studio Mode 9 (`docs/demo/index.html`, `demos/wasm/krisite_demo_wasm.cpp`).
+
 ## [0.6.4] - 2026-12-22
 
 ### Non-Convex & Variable-Radius CAD Fillet, `assume_nsi` Fast CSG & Universal Python Wheels
