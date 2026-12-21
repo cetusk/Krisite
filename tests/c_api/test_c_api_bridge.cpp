@@ -22,7 +22,7 @@ static krisite_mesh_t* make_box(double x0, double y0, double z0, double x1, doub
 }
 
 int main() {
-    if (std::strcmp(krisite_version(), "0.6.0") != 0) return 1;
+    if (std::strcmp(krisite_version(), "0.6.1") != 0) return 1;
     if (krisite_coord_bits() != KRISITE_COORD_BITS) return 2;
 
     krisite_mesh_t* a = make_box(0.0, 0.0, 0.0, 2.0, 2.0, 2.0);
@@ -151,6 +151,22 @@ int main() {
         if (!krisite_mesh_tetrahedralize(sub, 4, &tv, &tt, &tvol) || tt < 10 || tvol <= 0.0)
             return 28;
 
+        // Phase 19: Bevel/Fillet, SLIM UV & Quality TetMesh
+        krisite_mesh_t* bev = krisite_mesh_bevel(a, 0.2, 3, 30.0, 1);
+        if (!bev || !krisite_mesh_is_manifold(bev) || krisite_mesh_triangle_count(bev) < 60 ||
+            krisite_mesh_signed_volume(bev) >= krisite_mesh_signed_volume(a))
+            return 29;
+
+        double slim_uv[16];
+        if (!krisite_mesh_parameterize_uv(open_box, 3, slim_uv, 8)) return 30;
+
+        size_t qv = 0, qt = 0, qsl = 0;
+        double qvol = 0.0, qdih = 0.0, qrr = 0.0;
+        if (!krisite_mesh_tetrahedralize_quality(sub, 4, 4, &qv, &qt, &qvol, &qdih, &qrr, &qsl) ||
+            qt < 10 || qvol <= 0.0 || qrr <= 0.0)
+            return 31;
+
+        krisite_mesh_destroy(bev);
         krisite_mesh_destroy(skel);
         krisite_mesh_destroy(sub);
         krisite_mesh_destroy(msum);

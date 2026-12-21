@@ -123,7 +123,7 @@ ddg::SurfaceMesh make_torus(double R, double r, int nu, int nv) {
 }  // namespace
 
 int main() {
-    std::printf("# Krisite v0.6.0 Full-Suite Benchmark (b=%d, single-thread median of 3)\n\n",
+    std::printf("# Krisite v0.6.1 Full-Suite Benchmark (b=%d, single-thread median of 3)\n\n",
                 KRISITE_COORD_BITS);
     std::printf("| Phase / Engine | Workload | Median (ms) | Verification / Metric |\n");
     std::printf("| :--- | :--- | ---: | :--- |\n");
@@ -413,6 +413,92 @@ int main() {
             "| 16. Dual Contour & TetMesh | 16^3 QEF / Torus 3D Tet | %.2f / %.2f | DC_F=%zu "
             "Tets=%zu |\n",
             dc_ms, tet_ms, dcm.triangles.size(), tm.tets.size());
+    }
+
+    // 17. Attributed CSG (UV+Nrm+Mat+Color) & KRS v2 Compression
+    {
+        attr::AttributedMesh abox;
+        abox.surface = make_box(2.0, 2.0, 2.0);
+        abox.set_uniform_material(1);
+        abox.compute_crease_normals(45.0);
+        abox.corner_uvs.assign(abox.num_triangles(), {{{0, 0}, {1, 0}, {1, 1}}});
+        attr::AttributedMesh asph;
+        asph.surface = sph3;
+        asph.set_uniform_material(2);
+        asph.compute_crease_normals(60.0);
+        asph.corner_uvs.assign(asph.num_triangles(), {{{0, 0}, {1, 0}, {0.5f, 1}}});
+        for (auto& v : asph.surface.vertices) {
+            v.x += 0.6;
+            v.y += 0.6;
+            v.z += 0.6;
+        }
+        attr::AttributedMesh adiff;
+        const double acsg_ms = median_ms(
+            3, [&] { adiff = attr::boolean_attributed(abox, asph, csg::BoolOp::Difference); });
+        attr::AttributedEncodeResult k2;
+        const double k2_ms = median_ms(3, [&] { k2 = attr::encode_attributed_krs(asph); });
+        const std::size_t glb_b = attr::write_glb_attributed(asph).size();
+        std::printf(
+            "| 17. Attr CSG & KRS v2 | Box\\Sph / 1,280t Attr KRS | %.2f / %.2f | F=%zu "
+            "KRS2=%zu B (%.1fx GLB) |\n",
+            acsg_ms, k2_ms, adiff.num_triangles(), k2.bytes.size(),
+            static_cast<double>(glb_b) / static_cast<double>(k2.bytes.size()));
+    }
+
+    // 18. SLIM Injective Symmetric-Dirichlet UV
+    {
+        ddg::SurfaceMesh hemi;
+        hemi.vertices.push_back({0.0, 0.0, 1.0});
+        constexpr double kPi = 3.14159265358979323846;
+        const int nr = 8, nt = 24;
+        for (int ir = 1; ir <= nr; ++ir) {
+            const double phi = (static_cast<double>(ir) / nr) * (0.48 * kPi);
+            for (int it = 0; it < nt; ++it) {
+                const double th = (2.0 * kPi * it) / nt;
+                hemi.vertices.push_back(
+                    {std::sin(phi) * std::cos(th), std::sin(phi) * std::sin(th), std::cos(phi)});
+            }
+        }
+        for (int it = 0; it < nt; ++it) {
+            hemi.triangles.push_back({0, static_cast<std::uint32_t>(1 + it),
+                                      static_cast<std::uint32_t>(1 + (it + 1) % nt)});
+        }
+        for (int ir = 1; ir < nr; ++ir) {
+            const std::uint32_t r0 = static_cast<std::uint32_t>(1 + (ir - 1) * nt);
+            const std::uint32_t r1 = static_cast<std::uint32_t>(1 + ir * nt);
+            for (int it = 0; it < nt; ++it) {
+                const std::uint32_t i0 = r0 + static_cast<std::uint32_t>(it);
+                const std::uint32_t i1 = r0 + static_cast<std::uint32_t>((it + 1) % nt);
+                const std::uint32_t j0 = r1 + static_cast<std::uint32_t>(it);
+                const std::uint32_t j1 = r1 + static_cast<std::uint32_t>((it + 1) % nt);
+                hemi.triangles.push_back({i0, j0, j1});
+                hemi.triangles.push_back({i0, j1, i1});
+            }
+        }
+        param::SlimResult sr;
+        const double ms = median_ms(3, [&] { sr = param::parameterize_slim(hemi); });
+        std::printf(
+            "| 18. SLIM Injective UV | Hemisphere 360t (SD opt) | %.2f | E_SD=%.3f flips=%zu |\n",
+            ms, sr.final_sd_energy, sr.distortion.flipped_triangles);
+    }
+
+    // 19. TetMesh Quality Opt + Multi-Segment Fillet
+    {
+        const ddg::SurfaceMesh tor16 = make_torus(1.0, 0.38, 16, 10);
+        remesh::TetMeshOptions topt;
+        topt.interior_grid_res = 7;
+        remesh::TetOptimizeResult qr;
+        const double q_ms = median_ms(3, [&] { qr = remesh::tetrahedralize_quality(tor16, topt); });
+        const ddg::SurfaceMesh cube = make_box(2.0, 2.0, 2.0);
+        cad::BevelOptions bopt;
+        bopt.radius = 0.2;
+        bopt.segments = 4;
+        cad::BevelResult br;
+        const double f_ms = median_ms(3, [&] { br = cad::bevel_polyhedron(cube, bopt); });
+        std::printf(
+            "| 19. TetQual & Fillet | Torus Opt / 4-seg Cube Fillet | %.2f / %.2f | "
+            "dih=%.1fdeg sliv=%zu Fil_F=%zu |\n",
+            q_ms, f_ms, qr.after.min_dihedral_deg, qr.after.sliver_count, br.mesh.triangles.size());
     }
 
     return 0;

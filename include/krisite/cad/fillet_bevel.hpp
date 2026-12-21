@@ -1,5 +1,5 @@
 // Krisite — Phase 19C: Polyhedral Edge Chamfer Bevel & Multi-Segment Rolling-Ball Fillet
-// (v0.7.0)
+// (v0.6.1)
 //
 // Produces guaranteed watertight, closed 2-manifold (`MF=1`) beveled & filleted solids
 // from polyhedra (convex half-space rolling-ball tangent-plane formulation, plus general

@@ -1,5 +1,5 @@
 // Krisite — End-to-End Mesh Attributes, Attributed CSG/QEM, KRS v2 Codec & OBJ/GLB I/O
-// (Phase 18 / v0.7.0)
+// (Phase 18 / v0.6.1)
 //
 // Preserves per-face material IDs and per-corner (wedge) UV coordinates, normals (creases),
 // RGBA vertex/corner colors, and arbitrary named float channels across:
@@ -1958,7 +1958,7 @@ inline std::vector<std::uint8_t> write_glb_attributed(const AttributedMesh& m) {
     }
 
     std::string json =
-        "{\"asset\":{\"version\":\"2.0\",\"generator\":\"Krisite v0.7.0\"},"
+        "{\"asset\":{\"version\":\"2.0\",\"generator\":\"Krisite v0.6.1\"},"
         "\"scene\":0,\"scenes\":[{\"nodes\":[0]}],\"nodes\":[{\"mesh\":0}],"
         "\"meshes\":[{\"primitives\":[{\"attributes\":{" +
         attr_json + "},\"indices\":" + std::to_string(idx_acc) +

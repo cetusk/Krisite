@@ -520,7 +520,7 @@ inline UvParamResult parameterize_arap_uv(const ddg::SurfaceMesh& m, int iterati
 }
 
 // ============================================================================
-// 4. SLIM / Symmetric Dirichlet Injective UV Parameterization (Phase 19 / v0.7.0)
+// 4. SLIM / Symmetric Dirichlet Injective UV Parameterization (Phase 19 / v0.6.1)
 // ============================================================================
 
 struct SlimOptions {

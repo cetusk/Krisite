@@ -2,6 +2,29 @@
 
 All notable changes to **Krisite** are documented in this file.
 
+## [0.6.1] - 2026-12-20
+
+Attribute Preservation, High-Quality Mesh/CAD Reinforcement & Head-to-Head External Comparison Milestone (Phases 18–20).
+
+### Added
+- **Phase 18 — End-to-End Mesh Attributes (`include/krisite/attr/mesh_attributes.hpp`, PR #116)**:
+  - `AttributedMesh` storing per-face `material_ids` and per-corner (wedge) UVs, crease normals (`compute_crease_normals`), RGBA colors, and named float scalar channels.
+  - `boolean_attributed` & `clip_attributed`: exact CSG Booleans and plane clipping with exact `tri_src`/`tri_tag` barycentric corner transfer, seam preservation, automatic cavity normal orientation flip, and cap planar UVs/materials (`uv_err = 2.29e-08`, `min_ndot = 0.981`, `MF=1`).
+  - `simplify_attributed_qem`: Certified NSI QEM with material- & facing-aware BVH barycentric projection preventing UV seam bleed.
+  - **KRS v2 Attributed Compression (`encode_attributed_krs` / `decode_attributed_krs`)**: 100% backward-compatible with KRS v1; Edgebreaker-ordered vertex-base + sparse seam-override + geometry-predicted octahedron normals + rANS + CRC-32 (**6.9× smaller than attributed `.glb`** with all 5 attribute channels).
+  - Standard Attributed OBJ (`v`/`vt`/`vn`/`usemtl`) & glTF 2.0 `.glb` (`POSITION`/`NORMAL`/`TEXCOORD_0`/`COLOR_0`, seam-split vertices).
+- **Phase 19 — High-Quality Mesh Generation & CAD Reinforcement (`param/uv_param.hpp`, `remesh/tet_quality.hpp`, `cad/fillet_bevel.hpp`, PR #117)**:
+  - `parameterize_slim`: Locally Injective Symmetric Dirichlet UV optimization (Rabinovich et al. 2017) with exact flip-barrier Armijo backtracking (`0` flipped triangles guaranteed; hemisphere `E_SD: 2.6819 -> 2.0662`).
+  - `optimize_tet_mesh` & `tetrahedralize_quality`: Boundary-preserving 2–3 / 3–2 bistellar flips + ODT & min-dihedral interior smoothing (`min_dihedral: 1.19° -> 19.28°`, `slivers: 64 -> 0`, `mean_rr: 0.493 -> 0.703`, exact volume preserved).
+  - `bevel_polyhedron`: Polyhedral edge chamfer (`segments=1`) and circular-arc rolling-ball fillet (`segments>=2`) with corner rounding (`MF=1`).
+- **Phase 20 — Ecosystem Integration & External Head-to-Head Benchmarks (`docs/COMPARISON.md`, `scripts/bench_compare_external.py`)**:
+  - Exposed SLIM UV (`method=3`), `krisite_mesh_bevel`, and `krisite_mesh_tetrahedralize_quality` in C11 ABI & Python bindings; expanded `bench/full_suite_bench.cpp` to **19 engines**; upgraded Live Demo Studio `10. Geo Lab` with interactive **Fillet/Bevel**.
+  - Added reproducible same-machine head-to-head comparison against **Manifold 4.0.0**, **Google Draco 2.2.0**, and **libigl 2.6.3**.
+
+### Fixed
+- `include/krisite/csg/localized_boolean.hpp`: Populated exact `(et.src, et.tag)` on colliding 2D-CDT sub-triangles so `SoupMesh::tri_src` / `tri_tag` are accurate on both untouched and colliding faces.
+- `include/krisite/io/mesh_io.hpp`: Enlarged `write_stl_ascii` formatting buffer (`256 -> 384`) to eliminate GCC 13 `-Wformat-truncation` warning.
+
 ## [0.6.0] - 2026-12-20
 
 Universal Computational Geometry Milestone (Phases 14–17): 3D Voronoi/Power/CVT, Welzl/OBB/GJK-EPA/Minkowski, 2D geometry suite, UV parameterization, Laplace–Beltrami spectral geometry & HKS, geodesic shortest paths, MCF skeleton, PCA-initialized rigid ICP, NURBS curves/surfaces, Loop & Catmull–Clark subdivision, QEF Dual Contouring, volumetric 3D tetrahedralization, full C11/Python exposure, and **10-Mode Live Demo Studio (`10. Geo Lab`)**.

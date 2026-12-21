@@ -23,7 +23,7 @@ def make_box(x0, y0, z0, x1, y1, z1):
 
 class TestKrisitePython(unittest.TestCase):
     def test_version_and_boolean_queries(self):
-        self.assertEqual(krisite.version(), "0.6.0")
+        self.assertEqual(krisite.version(), "0.6.1")
         self.assertEqual(krisite.coord_bits(), 26)
         with make_box(0, 0, 0, 2, 2, 2) as a, make_box(1, 0.5, 0.5, 3, 1.5, 1.5) as b:
             # Fast localized auto path (merge_coplanar=False)
@@ -169,6 +169,19 @@ class TestKrisitePython(unittest.TestCase):
         with krisite.Mesh.from_lists(verts, open_tris) as open_box:
             uvs = open_box.parameterize_uv("tutte")
             self.assertEqual(len(uvs), 8)
+            slim_uvs = open_box.parameterize_uv("slim")
+            self.assertEqual(len(slim_uvs), 8)
+
+        # Phase 19: Bevel/Fillet & Quality TetMesh
+        with make_box(0, 0, 0, 2, 2, 2) as cube:
+            with cube.bevel(radius=0.2, segments=3) as filleted:
+                self.assertTrue(filleted.is_manifold())
+                self.assertGreater(filleted.triangle_count, 60)
+                self.assertLess(filleted.volume(), cube.volume())
+            with cube.subdivide_loop(1) as sub:
+                qt = sub.tetrahedralize_quality(grid_res=4, iterations=4)
+                self.assertGreater(qt["tets"], 10)
+                self.assertGreater(qt["mean_radius_ratio"], 0.0)
 
 
 if __name__ == "__main__":
