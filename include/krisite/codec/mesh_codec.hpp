@@ -342,12 +342,17 @@ inline bool encode_integer_mesh_edgebreaker(const std::vector<Int3>& qpts,
     rx.reserve(nv);
     ry.reserve(nv);
     rz.reserve(nv);
+    std::vector<std::array<std::uint32_t, 3>> c_parents;
+    c_parents.reserve(nv);
 
     std::vector<Int3> enc_pts;
     enc_pts.reserve(nv);
     std::uint32_t next_vid = 0;
 
-    auto emit_abs_or_delta_vertex = [&](std::uint32_t orig_v, const Int3& pred) -> std::uint32_t {
+    auto emit_abs_or_delta_vertex = [&](std::uint32_t orig_v, const Int3& pred,
+                                        std::uint32_t pu = BoundaryState::kNone,
+                                        std::uint32_t pv = BoundaryState::kNone,
+                                        std::uint32_t po = BoundaryState::kNone) -> std::uint32_t {
         const std::uint32_t ev = next_vid++;
         orig_to_enc[orig_v] = ev;
         const Int3& p = qpts[orig_v];
@@ -355,6 +360,7 @@ inline bool encode_integer_mesh_edgebreaker(const std::vector<Int3>& qpts,
         rx.push_back(p.x - pred.x);
         ry.push_back(p.y - pred.y);
         rz.push_back(p.z - pred.z);
+        c_parents.push_back({pu, pv, po});
         return ev;
     };
 
@@ -415,7 +421,7 @@ inline bool encode_integer_mesh_edgebreaker(const std::vector<Int3>& qpts,
                     enc_pts[eu].y + enc_pts[ev].y - enc_pts[eopp].y,
                     enc_pts[eu].z + enc_pts[ev].z - enc_pts[eopp].z,
                 };
-                const std::uint32_t ew = emit_abs_or_delta_vertex(orig_w, pred);
+                const std::uint32_t ew = emit_abs_or_delta_vertex(orig_w, pred, eu, ev, eopp);
                 const std::uint32_t el = bs.add_edge(eu, ew, ev, h_right);
                 const std::uint32_t er = bs.add_edge(ew, ev, eu, h_left);
                 he_to_bedge[h_right] = el;
@@ -577,30 +583,68 @@ inline bool encode_integer_mesh_edgebreaker(const std::vector<Int3>& qpts,
 
     const std::size_t geom_start = out.buf.size();
     if (compact) {
-        // Per-axis automatic 2nd-order strip curvature residual selector (guaranteed <= 1st-order)
-        auto choose_and_encode = [&](std::vector<std::int64_t>& r, std::uint8_t& bit_out) {
-            std::uint64_t cost0 = 0, cost1 = 0;
-            for (std::size_t i = 4; i < r.size(); ++i) {
-                const std::uint64_t u0 = zigzag_encode(r[i]);
-                const std::uint64_t u1 = zigzag_encode(r[i] - r[i - 1]);
-                cost0 += (u0 == 0) ? 1u : static_cast<std::uint64_t>(std::bit_width(u0)) + 1u;
-                cost1 += (u1 == 0) ? 1u : static_cast<std::uint64_t>(std::bit_width(u1)) + 1u;
+        auto choose_and_transform = [&](std::vector<std::int64_t>& r, std::uint8_t& mode_out) {
+            const std::size_t n = r.size();
+            if (n <= 8) {
+                mode_out = 0u;
+                return;
             }
-            if (r.size() > 8 && cost1 + 32u < cost0) {
-                bit_out = 1u;
-                for (std::size_t i = r.size(); i-- > 4;) r[i] -= r[i - 1];
-            } else {
-                bit_out = 0u;
+            std::uint64_t cost[4] = {0, 0, 0, 0};
+            auto bcost = [](std::int64_t v) noexcept -> std::uint64_t {
+                const std::uint64_t u = zigzag_encode(v);
+                return (u == 0) ? 1u : static_cast<std::uint64_t>(std::bit_width(u)) + 1u;
+            };
+            for (std::size_t i = 4; i < n; ++i) {
+                const std::int64_t ri = r[i];
+                cost[0] += bcost(ri);
+                cost[1] += bcost(ri - r[i - 1]);
+                const auto [pu, pv, po] = c_parents[i];
+                if (pu != BoundaryState::kNone && pv != BoundaryState::kNone &&
+                    po != BoundaryState::kNone) {
+                    const std::int64_t sp2 = (r[pu] + r[pv]) >> 1;
+                    const std::int64_t sp3 = (r[pu] + r[pv] + r[po]) / 3;
+                    cost[2] += bcost(ri - sp2);
+                    cost[3] += bcost(ri - sp3);
+                } else {
+                    const std::uint64_t c0 = bcost(ri);
+                    cost[2] += c0;
+                    cost[3] += c0;
+                }
+            }
+            std::uint8_t best = 0;
+            for (std::uint8_t m = 1; m < 4; ++m) {
+                if (cost[m] + 16u < cost[best]) best = m;
+            }
+            mode_out = best;
+            if (best == 1u) {
+                for (std::size_t i = n; i-- > 4;) r[i] -= r[i - 1];
+            } else if (best == 2u) {
+                for (std::size_t i = n; i-- > 4;) {
+                    const auto [pu, pv, po] = c_parents[i];
+                    if (pu != BoundaryState::kNone && pv != BoundaryState::kNone &&
+                        po != BoundaryState::kNone) {
+                        r[i] -= (r[pu] + r[pv]) >> 1;
+                    }
+                }
+            } else if (best == 3u) {
+                for (std::size_t i = n; i-- > 4;) {
+                    const auto [pu, pv, po] = c_parents[i];
+                    if (pu != BoundaryState::kNone && pv != BoundaryState::kNone &&
+                        po != BoundaryState::kNone) {
+                        r[i] -= (r[pu] + r[pv] + r[po]) / 3;
+                    }
+                }
             }
         };
-        std::uint8_t bx = 0, by = 0, bz = 0;
-        choose_and_encode(rx, bx);
-        choose_and_encode(ry, by);
-        choose_and_encode(rz, bz);
-        out.u8(static_cast<std::uint8_t>(bx | (by << 1u) | (bz << 2u)));
-        encode_signed_residuals_compact(rx, out);
-        encode_signed_residuals_compact(ry, out);
-        encode_signed_residuals_compact(rz, out);
+        std::uint8_t mx = 0, my = 0, mz = 0;
+        choose_and_transform(rx, mx);
+        choose_and_transform(ry, my);
+        choose_and_transform(rz, mz);
+        const std::uint8_t dmask = static_cast<std::uint8_t>(0x80u | mx | (my << 2u) | (mz << 4u));
+        out.u8(dmask);
+        encode_signed_residuals_compact(rx, out, 32u);
+        encode_signed_residuals_compact(ry, out, 32u);
+        encode_signed_residuals_compact(rz, out, 32u);
     } else {
         encode_signed_residuals(rx, out);
         encode_signed_residuals(ry, out);
@@ -633,18 +677,29 @@ inline bool decode_integer_mesh_edgebreaker(ByteReader& in, std::size_t expected
     stats.topology_bytes = in.pos - topo_start;
 
     const std::size_t geom_start = in.pos;
+    std::uint8_t mode_x = 0, mode_y = 0, mode_z = 0;
     if (compact) {
         const std::uint8_t dmask = in.u8();
         if (!in.ok) return false;
-        if (!decode_signed_residuals_compact(in, rx)) return false;
-        if (!decode_signed_residuals_compact(in, ry)) return false;
-        if (!decode_signed_residuals_compact(in, rz)) return false;
+        const std::uint32_t direct_n = 32u;
+        if (!decode_signed_residuals_compact(in, rx, direct_n)) return false;
+        if (!decode_signed_residuals_compact(in, ry, direct_n)) return false;
+        if (!decode_signed_residuals_compact(in, rz, direct_n)) return false;
+        if ((dmask & 0x80u) == 0) {
+            mode_x = (dmask & 1u) ? 1u : 0u;
+            mode_y = (dmask & 2u) ? 1u : 0u;
+            mode_z = (dmask & 4u) ? 1u : 0u;
+        } else {
+            mode_x = dmask & 3u;
+            mode_y = (dmask >> 2u) & 3u;
+            mode_z = (dmask >> 4u) & 3u;
+        }
         auto undelta = [](std::vector<std::int64_t>& r) {
             for (std::size_t i = 4; i < r.size(); ++i) r[i] += r[i - 1];
         };
-        if ((dmask & 1u) != 0) undelta(rx);
-        if ((dmask & 2u) != 0) undelta(ry);
-        if ((dmask & 4u) != 0) undelta(rz);
+        if (mode_x == 1u) undelta(rx);
+        if (mode_y == 1u) undelta(ry);
+        if (mode_z == 1u) undelta(rz);
     } else {
         if (!decode_signed_residuals(in, rx)) return false;
         if (!decode_signed_residuals(in, ry)) return false;
@@ -664,8 +719,26 @@ inline bool decode_integer_mesh_edgebreaker(ByteReader& in, std::size_t expected
     std::size_t op_cur = 0;
     std::size_t ex_cur = 0;
 
-    auto read_vertex = [&](const Int3& pred, std::uint32_t& out_id) -> bool {
+    auto read_vertex = [&](const Int3& pred, std::uint32_t& out_id,
+                           std::uint32_t pu = BoundaryState::kNone,
+                           std::uint32_t pv = BoundaryState::kNone,
+                           std::uint32_t po = BoundaryState::kNone) -> bool {
         if (v_cur >= rx.size()) return false;
+        if (v_cur >= 4u && pu != BoundaryState::kNone && pv != BoundaryState::kNone &&
+            po != BoundaryState::kNone) {
+            if (mode_x == 2u)
+                rx[v_cur] += (rx[pu] + rx[pv]) >> 1;
+            else if (mode_x == 3u)
+                rx[v_cur] += (rx[pu] + rx[pv] + rx[po]) / 3;
+            if (mode_y == 2u)
+                ry[v_cur] += (ry[pu] + ry[pv]) >> 1;
+            else if (mode_y == 3u)
+                ry[v_cur] += (ry[pu] + ry[pv] + ry[po]) / 3;
+            if (mode_z == 2u)
+                rz[v_cur] += (rz[pu] + rz[pv]) >> 1;
+            else if (mode_z == 3u)
+                rz[v_cur] += (rz[pu] + rz[pv] + rz[po]) / 3;
+        }
         const Int3 p{pred.x + rx[v_cur], pred.y + ry[v_cur], pred.z + rz[v_cur]};
         out_id = static_cast<std::uint32_t>(out_pts.size());
         out_pts.push_back(p);
@@ -709,7 +782,7 @@ inline bool decode_integer_mesh_edgebreaker(ByteReader& in, std::size_t expected
                     out_pts[eu].z + out_pts[ev].z - out_pts[eopp].z,
                 };
                 std::uint32_t ew = 0;
-                if (!read_vertex(pred, ew)) return false;
+                if (!read_vertex(pred, ew, eu, ev, eopp)) return false;
                 out_tris.push_back({ev, eu, ew});
                 const std::uint32_t el = bs.add_edge(eu, ew, ev);
                 const std::uint32_t er = bs.add_edge(ew, ev, eu);

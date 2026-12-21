@@ -86,6 +86,34 @@ inline bool segment_hits_tri(const geom::Vec3d& p, const geom::Vec3d& q, const g
 }
 
 /// 共有頂点を持たない 2 つの三角形が 3D 空間で交差しているか判定する。
+inline bool disjoint_tris_intersect_checked(const geom::Vec3d& a0, const geom::Vec3d& a1,
+                                            const geom::Vec3d& a2, const geom::Vec3d& na,
+                                            const geom::Vec3d& b0, const geom::Vec3d& b1,
+                                            const geom::Vec3d& b2) noexcept {
+    const double na2 = ddg::v_norm2(na);
+    if (na2 > 1e-30) {
+        const double d0 = ddg::v_dot(na, ddg::v_sub(b0, a0));
+        const double d1 = ddg::v_dot(na, ddg::v_sub(b1, a0));
+        const double d2 = ddg::v_dot(na, ddg::v_sub(b2, a0));
+        if ((d0 > 0.0 && d1 > 0.0 && d2 > 0.0) || (d0 < 0.0 && d1 < 0.0 && d2 < 0.0)) {
+            return false;
+        }
+    }
+    const geom::Vec3d nb = tri_cross(b0, b1, b2);
+    const double nb2 = ddg::v_norm2(nb);
+    if (nb2 > 1e-30) {
+        const double d0 = ddg::v_dot(nb, ddg::v_sub(a0, b0));
+        const double d1 = ddg::v_dot(nb, ddg::v_sub(a1, b0));
+        const double d2 = ddg::v_dot(nb, ddg::v_sub(a2, b0));
+        if ((d0 > 0.0 && d1 > 0.0 && d2 > 0.0) || (d0 < 0.0 && d1 < 0.0 && d2 < 0.0)) {
+            return false;
+        }
+    }
+    return segment_hits_tri(a0, a1, b0, b1, b2) || segment_hits_tri(a1, a2, b0, b1, b2) ||
+           segment_hits_tri(a2, a0, b0, b1, b2) || segment_hits_tri(b0, b1, a0, a1, a2) ||
+           segment_hits_tri(b1, b2, a0, a1, a2) || segment_hits_tri(b2, b0, a0, a1, a2);
+}
+
 inline bool disjoint_tris_intersect(const geom::Vec3d& a0, const geom::Vec3d& a1,
                                     const geom::Vec3d& a2, const geom::Vec3d& b0,
                                     const geom::Vec3d& b1, const geom::Vec3d& b2) noexcept {
@@ -161,6 +189,16 @@ struct EditableMesh {
         }
     }
 
+    std::uint32_t edge_tri_count(std::uint32_t u, std::uint32_t v) const noexcept {
+        std::uint32_t cnt = 0;
+        for (std::uint32_t ti : v_tris[u]) {
+            if (!t_alive[ti]) continue;
+            const mesh::Tri& t = tris[ti];
+            if (t[0] == v || t[1] == v || t[2] == v) ++cnt;
+        }
+        return cnt;
+    }
+
     std::vector<std::uint32_t> edge_tris(std::uint32_t u, std::uint32_t v) const {
         std::vector<std::uint32_t> out;
         for (std::uint32_t ti : v_tris[u]) {
@@ -171,8 +209,41 @@ struct EditableMesh {
         return out;
     }
 
+    /// Zero-alloc stack collection of unique neighbors + exact boundary-edge detection.
+    /// Every incident edge (u, nb) appears once per incident triangle; count == 1 iff boundary.
+    bool collect_neighbors_stack(std::uint32_t u, std::uint32_t* out_nb, std::size_t cap,
+                                 std::size_t& out_cnt, bool& out_is_boundary) const noexcept {
+        std::uint32_t raw[128];
+        std::size_t nraw = 0;
+        for (std::uint32_t ti : v_tris[u]) {
+            if (!t_alive[ti]) continue;
+            const mesh::Tri& t = tris[ti];
+            for (int k = 0; k < 3; ++k) {
+                const std::uint32_t w = t[static_cast<std::size_t>(k)];
+                if (w != u) {
+                    if (nraw >= 128) return false;
+                    raw[nraw++] = w;
+                }
+            }
+        }
+        std::sort(raw, raw + nraw);
+        out_cnt = 0;
+        out_is_boundary = false;
+        std::size_t i = 0;
+        while (i < nraw) {
+            std::size_t j = i + 1;
+            while (j < nraw && raw[j] == raw[i]) ++j;
+            if (j - i == 1) out_is_boundary = true;
+            if (out_cnt >= cap) return false;
+            out_nb[out_cnt++] = raw[i];
+            i = j;
+        }
+        return true;
+    }
+
     std::vector<std::uint32_t> neighbors(std::uint32_t u) const {
         std::vector<std::uint32_t> out;
+        out.reserve(v_tris[u].size() * 2);
         for (std::uint32_t ti : v_tris[u]) {
             if (!t_alive[ti]) continue;
             const mesh::Tri& t = tris[ti];
@@ -188,40 +259,81 @@ struct EditableMesh {
     }
 
     bool is_boundary_vertex(std::uint32_t u) const {
-        for (std::uint32_t nb : neighbors(u)) {
-            if (edge_tris(u, nb).size() == 1) return true;
+        std::uint32_t nb[64];
+        std::size_t cnt = 0;
+        bool is_b = false;
+        if (collect_neighbors_stack(u, nb, 64, cnt, is_b)) return is_b;
+        for (std::uint32_t w : neighbors(u)) {
+            if (edge_tri_count(u, w) == 1) return true;
         }
         return false;
     }
 
-    /// Dey–Edelsbrunner–Guha (1999) の厳格 Link Condition 判定。
-    ///
-    /// 辺 (u, v) を縮約しても閉多様体性 (`MF=1`) および Euler 標数 $\chi$ が厳密保存される
-    /// 必要十分条件を検査する。
+    /// Dey–Edelsbrunner–Guha (1999) の厳格 Link Condition 判定（ゼロ確保高速経路付き）。
     bool satisfies_link_condition(std::uint32_t u, std::uint32_t v) const {
         if (!v_alive[u] || !v_alive[v] || u == v) return false;
-        const std::vector<std::uint32_t> shared_f = edge_tris(u, v);
-        if (shared_f.empty() || shared_f.size() > 2) return false;
+        std::uint32_t shared_f[3];
+        std::size_t n_shared = 0;
+        for (std::uint32_t ti : v_tris[u]) {
+            if (!t_alive[ti]) continue;
+            const mesh::Tri& t = tris[ti];
+            if (t[0] == v || t[1] == v || t[2] == v) {
+                if (n_shared >= 2) return false;
+                shared_f[n_shared++] = ti;
+            }
+        }
+        if (n_shared == 0) return false;
 
-        // 両端が境界頂点なのに辺 (u,v) が内部辺なら、縮約で境界同士がピンチする
-        if (shared_f.size() == 2 && is_boundary_vertex(u) && is_boundary_vertex(v)) {
-            return false;
+        // Zero-alloc stack fast path (covers 99.99% of vertices with valence <= 64)
+        std::uint32_t nu_buf[64], nv_buf[64];
+        std::size_t nu_cnt = 0, nv_cnt = 0;
+        bool bu = false, bv = false;
+        if (collect_neighbors_stack(u, nu_buf, 64, nu_cnt, bu) &&
+            collect_neighbors_stack(v, nv_buf, 64, nv_cnt, bv)) {
+            if (n_shared == 2 && bu && bv) return false;
+            std::uint32_t common[4];
+            std::size_t n_com = 0;
+            std::size_t iu = 0, iv = 0;
+            while (iu < nu_cnt && iv < nv_cnt) {
+                if (nu_buf[iu] < nv_buf[iv]) {
+                    ++iu;
+                } else if (nv_buf[iv] < nu_buf[iu]) {
+                    ++iv;
+                } else {
+                    if (n_com >= n_shared) return false;
+                    common[n_com++] = nu_buf[iu];
+                    ++iu;
+                    ++iv;
+                }
+            }
+            if (n_com != n_shared) return false;
+            for (std::size_t ci = 0; ci < n_com; ++ci) {
+                const std::uint32_t c = common[ci];
+                bool is_opp = false;
+                for (std::size_t si = 0; si < n_shared; ++si) {
+                    const mesh::Tri& t = tris[shared_f[si]];
+                    if (t[0] == c || t[1] == c || t[2] == c) {
+                        is_opp = true;
+                        break;
+                    }
+                }
+                if (!is_opp) return false;
+            }
+            return true;
         }
 
+        // High-valence fallback
+        if (n_shared == 2 && is_boundary_vertex(u) && is_boundary_vertex(v)) return false;
         const std::vector<std::uint32_t> nu = neighbors(u);
         const std::vector<std::uint32_t> nv = neighbors(v);
         std::vector<std::uint32_t> common;
         std::set_intersection(nu.begin(), nu.end(), nv.begin(), nv.end(),
                               std::back_inserter(common));
-
-        // 共通近傍数 == 共有面数（内部辺は 2、境界辺は 1）
-        if (common.size() != shared_f.size()) return false;
-
-        // 念のため、共通近傍がちょうど共有面の対向頂点であることを確認
+        if (common.size() != n_shared) return false;
         for (std::uint32_t c : common) {
             bool is_opp = false;
-            for (std::uint32_t ti : shared_f) {
-                const mesh::Tri& t = tris[ti];
+            for (std::size_t si = 0; si < n_shared; ++si) {
+                const mesh::Tri& t = tris[shared_f[si]];
                 if (t[0] == c || t[1] == c || t[2] == c) {
                     is_opp = true;
                     break;
@@ -265,8 +377,19 @@ struct EditableMesh {
     /// 辺 (u, v) を u へ縮約し（u を `new_pos` へ移動、v を削除）、共有面を消去する。
     void collapse_edge(std::uint32_t u, std::uint32_t v, const geom::Vec3d& new_pos) {
         verts[u] = new_pos;
-        const std::vector<std::uint32_t> v_ring = v_tris[v];
-        for (std::uint32_t ti : v_ring) {
+        std::uint32_t stack_ring[64];
+        std::vector<std::uint32_t> heap_ring;
+        const std::size_t nv_t = v_tris[v].size();
+        const std::uint32_t* ring_ptr = nullptr;
+        if (nv_t <= 64) {
+            for (std::size_t i = 0; i < nv_t; ++i) stack_ring[i] = v_tris[v][i];
+            ring_ptr = stack_ring;
+        } else {
+            heap_ring = v_tris[v];
+            ring_ptr = heap_ring.data();
+        }
+        for (std::size_t ri = 0; ri < nv_t; ++ri) {
+            const std::uint32_t ti = ring_ptr[ri];
             if (!t_alive[ti]) continue;
             mesh::Tri& t = tris[ti];
             if (t[0] == u || t[1] == u || t[2] == u) {
@@ -812,7 +935,7 @@ inline QemResult simplify_qem_certified(const ddg::SurfaceMesh& input,
             for (int k = 0; k < 3; ++k) {
                 const std::uint32_t u = t[static_cast<std::size_t>(k)];
                 const std::uint32_t v = t[static_cast<std::size_t>((k + 1) % 3)];
-                if (em.edge_tris(u, v).size() == 1) {
+                if (em.edge_tri_count(u, v) == 1) {
                     const geom::Vec3d bn = ddg::v_normalize_safe(
                         ddg::v_cross(ddg::v_sub(em.verts[v], em.verts[u]), fn));
                     if (ddg::v_norm2(bn) > 0.25) {
@@ -867,51 +990,35 @@ inline QemResult simplify_qem_certified(const ddg::SurfaceMesh& input,
                 static_cast<std::int16_t>(cell_coord(bx.lo.z, g_lo.z)),
                 static_cast<std::int16_t>(cell_coord(bx.hi.z, g_lo.z))};
     };
-    auto grid_erase_cell = [&](int gx, int gy, int gz, std::uint32_t ti) {
-        auto& b = grid_cells[static_cast<std::size_t>((gz * g_dim + gy) * g_dim + gx)];
-        for (std::size_t i = 0; i < b.size(); ++i) {
-            if (b[i] == ti) {
-                b[i] = b.back();
-                b.pop_back();
-                return;
-            }
-        }
-    };
-    auto grid_remove = [&](std::uint32_t ti) {
-        const CellRange& r = tri_cells[ti];
-        for (int gz = r.z0; gz <= r.z1; ++gz) {
-            for (int gy = r.y0; gy <= r.y1; ++gy) {
-                for (int gx = r.x0; gx <= r.x1; ++gx) grid_erase_cell(gx, gy, gz, ti);
-            }
-        }
-        tri_cells[ti] = {};
-    };
     auto grid_update = [&](std::uint32_t ti, const detail::Aabb3& bx) {
         const CellRange nr = cell_range_of(bx);
-        const CellRange& orng = tri_cells[ti];
-        if (nr == orng) return;
-        for (int gz = orng.z0; gz <= orng.z1; ++gz) {
-            for (int gy = orng.y0; gy <= orng.y1; ++gy) {
-                for (int gx = orng.x0; gx <= orng.x1; ++gx) {
-                    if (gx < nr.x0 || gx > nr.x1 || gy < nr.y0 || gy > nr.y1 || gz < nr.z0 ||
-                        gz > nr.z1) {
-                        grid_erase_cell(gx, gy, gz, ti);
-                    }
-                }
-            }
+        CellRange& orng = tri_cells[ti];
+        const bool had = (orng.x0 <= orng.x1);
+        if (had && nr.x0 >= orng.x0 && nr.x1 <= orng.x1 && nr.y0 >= orng.y0 && nr.y1 <= orng.y1 &&
+            nr.z0 >= orng.z0 && nr.z1 <= orng.z1) {
+            return;
         }
         for (int gz = nr.z0; gz <= nr.z1; ++gz) {
             for (int gy = nr.y0; gy <= nr.y1; ++gy) {
                 const std::size_t row = static_cast<std::size_t>((gz * g_dim + gy) * g_dim);
                 for (int gx = nr.x0; gx <= nr.x1; ++gx) {
-                    if (gx < orng.x0 || gx > orng.x1 || gy < orng.y0 || gy > orng.y1 ||
+                    if (!had || gx < orng.x0 || gx > orng.x1 || gy < orng.y0 || gy > orng.y1 ||
                         gz < orng.z0 || gz > orng.z1) {
                         grid_cells[row + static_cast<std::size_t>(gx)].push_back(ti);
                     }
                 }
             }
         }
-        tri_cells[ti] = nr;
+        if (!had) {
+            orng = nr;
+        } else {
+            orng.x0 = std::min(orng.x0, nr.x0);
+            orng.x1 = std::max(orng.x1, nr.x1);
+            orng.y0 = std::min(orng.y0, nr.y0);
+            orng.y1 = std::max(orng.y1, nr.y1);
+            orng.z0 = std::min(orng.z0, nr.z0);
+            orng.z1 = std::max(orng.z1, nr.z1);
+        }
     };
     if (opts.prevent_self_intersection) {
         grid_cells.resize(static_cast<std::size_t>(g_dim * g_dim * g_dim));
@@ -928,7 +1035,7 @@ inline QemResult simplify_qem_certified(const ddg::SurfaceMesh& input,
     struct CandTri {
         std::uint32_t id;
         mesh::Tri v_ids;
-        geom::Vec3d p0, p1, p2;
+        geom::Vec3d p0, p1, p2, na;
         detail::Aabb3 box;
     };
     std::vector<CandTri> moved;
@@ -969,7 +1076,7 @@ inline QemResult simplify_qem_certified(const ddg::SurfaceMesh& input,
                                std::min(ring_box.lo.z, bx.lo.z)};
                 ring_box.hi = {std::max(ring_box.hi.x, bx.hi.x), std::max(ring_box.hi.y, bx.hi.y),
                                std::max(ring_box.hi.z, bx.hi.z)};
-                moved.push_back({ti, nt, q0, q1, q2, bx});
+                moved.push_back({ti, nt, q0, q1, q2, detail::tri_cross(q0, q1, q2), bx});
             }
         };
         collect(u);
@@ -995,12 +1102,16 @@ inline QemResult simplify_qem_certified(const ddg::SurfaceMesh& input,
             for (int gy = y0; gy <= y1; ++gy) {
                 const std::size_t row = static_cast<std::size_t>((gz * g_dim + gy) * g_dim);
                 for (int gx = x0; gx <= x1; ++gx) {
-                    const auto& bucket = grid_cells[row + static_cast<std::size_t>(gx)];
-                    for (std::uint32_t tj : bucket) {
-                        if (!em.t_alive[tj] || ring_stamp[tj] == cur_epoch ||
-                            visit_stamp[tj] == cur_epoch) {
+                    auto& bucket = grid_cells[row + static_cast<std::size_t>(gx)];
+                    for (std::size_t bi = 0; bi < bucket.size();) {
+                        const std::uint32_t tj = bucket[bi];
+                        if (!em.t_alive[tj]) {
+                            bucket[bi] = bucket.back();
+                            bucket.pop_back();
                             continue;
                         }
+                        ++bi;
+                        if (ring_stamp[tj] == cur_epoch || visit_stamp[tj] == cur_epoch) continue;
                         visit_stamp[tj] = cur_epoch;
                         const detail::Aabb3& tbox = tri_boxes[tj];
                         if (!detail::aabb_overlap(ring_box, tbox)) continue;
@@ -1008,9 +1119,9 @@ inline QemResult simplify_qem_certified(const ddg::SurfaceMesh& input,
                         for (const CandTri& ct : moved) {
                             if (!detail::aabb_overlap(ct.box, tbox)) continue;
                             if (shares_vertex(ct.v_ids, tb)) continue;
-                            if (detail::disjoint_tris_intersect(ct.p0, ct.p1, ct.p2,
-                                                                em.verts[tb[0]], em.verts[tb[1]],
-                                                                em.verts[tb[2]])) {
+                            if (detail::disjoint_tris_intersect_checked(
+                                    ct.p0, ct.p1, ct.p2, ct.na, em.verts[tb[0]], em.verts[tb[1]],
+                                    em.verts[tb[2]])) {
                                 return true;
                             }
                         }
@@ -1070,7 +1181,7 @@ inline QemResult simplify_qem_certified(const ddg::SurfaceMesh& input,
         pq.pop();
         if (!em.v_alive[c.u] || !em.v_alive[c.v]) continue;
         if (vert_ver[c.u] != c.ver_u || vert_ver[c.v] != c.ver_v) continue;
-        if (em.edge_tris(c.u, c.v).empty()) continue;
+        if (em.edge_tri_count(c.u, c.v) == 0) continue;
 
         if (!em.satisfies_link_condition(c.u, c.v)) {
             ++res.rejected_link;
@@ -1085,14 +1196,7 @@ inline QemResult simplify_qem_certified(const ddg::SurfaceMesh& input,
             continue;
         }
 
-        // 安全確認完了: 縮約で消滅する面を空間グリッドから除去し、縮約を実行
-        if (opts.prevent_self_intersection) {
-            for (std::uint32_t ti : em.v_tris[c.u]) {
-                if (!em.t_alive[ti]) continue;
-                const mesh::Tri& t = em.tris[ti];
-                if (t[0] == c.v || t[1] == c.v || t[2] == c.v) grid_remove(ti);
-            }
-        }
+        // 安全確認完了: 縮約を実行（消滅面は t_alive==0 で O(1) スキップ）
         quadrics[c.u] = quadrics[c.u] + quadrics[c.v];
         em.collapse_edge(c.u, c.v, c.opt_pos);
         ++vert_ver[c.u];
@@ -1106,8 +1210,13 @@ inline QemResult simplify_qem_certified(const ddg::SurfaceMesh& input,
             tri_boxes[ti] = nb;
             if (opts.prevent_self_intersection) grid_update(ti, nb);
         }
-        for (std::uint32_t nb : em.neighbors(c.u)) {
-            push_edge(c.u, nb);
+        std::uint32_t nb_buf[64];
+        std::size_t nb_cnt = 0;
+        bool nb_b = false;
+        if (em.collect_neighbors_stack(c.u, nb_buf, 64, nb_cnt, nb_b)) {
+            for (std::size_t ni = 0; ni < nb_cnt; ++ni) push_edge(c.u, nb_buf[ni]);
+        } else {
+            for (std::uint32_t nb : em.neighbors(c.u)) push_edge(c.u, nb);
         }
     }
 

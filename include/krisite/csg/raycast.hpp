@@ -208,9 +208,10 @@ struct RaySupport {
 ///
 /// `sup`（`RaySupport`）で支持平面と 2 次元索引を渡せます（`SPEC-phase5.md` の CP1.5）。
 /// **渡さなくても答えは同じ**です。速さだけが変わります。
-template <class Point>
-inline void winding_split(const mesh::TriMesh& m, const Point& p, const geom::PlaneD& ref,
-                          int* w_other, int* c_front, int* c_back, const RaySupport& sup = {}) {
+template <class Point, class BvhQueryFn>
+inline void winding_split_bvh_impl(const mesh::TriMesh& m, const Point& p, const geom::PlaneD& ref,
+                                   BvhQueryFn&& bvh_query, int* w_other, int* c_front, int* c_back,
+                                   const RaySupport& sup) {
     *w_other = 0;
     *c_front = 0;
     *c_back = 0;
@@ -447,7 +448,24 @@ inline void winding_split(const mesh::TriMesh& m, const Point& p, const geom::Pl
     };
 
     std::size_t visited = 0;
-    if (idx == nullptr) {
+    if constexpr (!std::is_same_v<std::decay_t<BvhQueryFn>, std::nullptr_t>) {
+        if (have_fc) {
+            std::int64_t qlo[3], qhi[3];
+            qlo[ui] = p_fl[ui];
+            qhi[ui] = p_ce[ui];
+            qlo[vi] = p_fl[vi];
+            qhi[vi] = p_ce[vi];
+            qlo[ai] = p_fl[ai];
+            qhi[ai] = kCoordMax;
+            bvh_query(qlo, qhi, [&](std::uint32_t j) {
+                ++visited;
+                visit(static_cast<std::size_t>(j));
+            });
+        } else {
+            for (std::size_t j = 0; j < m.triangles.size(); ++j) visit(j);
+            visited = m.triangles.size();
+        }
+    } else if (idx == nullptr) {
         for (std::size_t j = 0; j < m.triangles.size(); ++j) visit(j);
         visited = m.triangles.size();
     } else {
@@ -502,6 +520,20 @@ inline void winding_split(const mesh::TriMesh& m, const Point& p, const geom::Pl
     } else if (xn > 0) {
         *c_back = sheet;
     }
+}
+
+template <class Point>
+inline void winding_split(const mesh::TriMesh& m, const Point& p, const geom::PlaneD& ref,
+                          int* w_other, int* c_front, int* c_back, const RaySupport& sup = {}) {
+    winding_split_bvh_impl(m, p, ref, nullptr, w_other, c_front, c_back, sup);
+}
+
+template <class Point, class BvhQueryFn>
+inline void winding_split_bvh(const mesh::TriMesh& m, const Point& p, const geom::PlaneD& ref,
+                              BvhQueryFn&& bvh_query, int* w_other, int* c_front, int* c_back,
+                              const RaySupport& sup = {}) {
+    winding_split_bvh_impl(m, p, ref, std::forward<BvhQueryFn>(bvh_query), w_other, c_front, c_back,
+                           sup);
 }
 
 /// 点が閉じた立体 `m` の内部にあるか。

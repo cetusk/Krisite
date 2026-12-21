@@ -661,9 +661,10 @@ inline bool rans_decode_order1(ByteReader& in, std::vector<std::uint8_t>& syms) 
 
 /// Compact signed residual codec (v1.1): zigzag u < 32 coded directly in rANS (exact small-value
 /// Shannon entropy), u >= 32 coded as (32 + bit_width - 6) + raw tail bits.
-inline void encode_signed_residuals_compact(const std::vector<std::int64_t>& vals,
-                                            ByteWriter& out) {
-    constexpr std::uint32_t kDirect = 32u;
+inline void encode_signed_residuals_compact(const std::vector<std::int64_t>& vals, ByteWriter& out,
+                                            std::uint32_t direct_n = 32u) {
+    const std::uint32_t kDirect = direct_n;
+    const unsigned base_bw = static_cast<unsigned>(std::bit_width(kDirect));
     std::vector<std::uint8_t> syms;
     syms.reserve(vals.size());
     BitWriter tails;
@@ -674,7 +675,7 @@ inline void encode_signed_residuals_compact(const std::vector<std::int64_t>& val
             syms.push_back(static_cast<std::uint8_t>(u));
         } else {
             const unsigned bw = static_cast<unsigned>(std::bit_width(u));  // 6..64
-            syms.push_back(static_cast<std::uint8_t>(kDirect + (bw - 6u)));
+            syms.push_back(static_cast<std::uint8_t>(kDirect + (bw - base_bw)));
             const unsigned tail_bits = bw - 1u;
             const std::uint64_t tail = u - (std::uint64_t(1) << tail_bits);
             tails.write(tail, tail_bits);
@@ -682,13 +683,15 @@ inline void encode_signed_residuals_compact(const std::vector<std::int64_t>& val
     }
     tails.flush();
 
-    rans_encode_symbols(syms, kDirect + 59u, out);
+    rans_encode_symbols(syms, static_cast<std::uint16_t>(kDirect + (65u - base_bw)), out);
     out.varint(tails.bytes.size());
     out.bytes(tails.bytes.data(), tails.bytes.size());
 }
 
-inline bool decode_signed_residuals_compact(ByteReader& in, std::vector<std::int64_t>& vals) {
-    constexpr std::uint32_t kDirect = 32u;
+inline bool decode_signed_residuals_compact(ByteReader& in, std::vector<std::int64_t>& vals,
+                                            std::uint32_t direct_n = 32u) {
+    const std::uint32_t kDirect = direct_n;
+    const unsigned base_bw = static_cast<unsigned>(std::bit_width(kDirect));
     std::vector<std::uint8_t> syms;
     if (!rans_decode_symbols(in, syms)) return false;
 
@@ -704,8 +707,8 @@ inline bool decode_signed_residuals_compact(ByteReader& in, std::vector<std::int
         std::uint64_t u = 0;
         if (s < kDirect) {
             u = s;
-        } else if (s < kDirect + 59u) {
-            const unsigned bw = static_cast<unsigned>(s - kDirect) + 6u;
+        } else if (s < kDirect + (65u - base_bw)) {
+            const unsigned bw = static_cast<unsigned>(s - kDirect) + base_bw;
             const unsigned tail_bits = bw - 1u;
             const std::uint64_t tail = tails.read(tail_bits);
             if (!tails.ok) return false;

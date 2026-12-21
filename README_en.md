@@ -14,7 +14,7 @@
 **Krisite** is a zero-dependency, MIT-licensed **C++20 header-only 3D computational geometry engine**.
 Side-of-plane, orientation, and intersection predicates run entirely in **fixed-width exact integer arithmetic** — no floating-point tolerances, no epsilon failures.
 
-Current release: **`v0.6.2`** (**Phases 0–20 complete · 30 modules · 37/37 Lean 4.37.0 formal proofs verified · all CI passing**).
+Current release: **`v0.6.3`** (**Phases 0–20 complete · 30 modules · 37/37 Lean 4.37.0 formal proofs verified · all CI passing**).
 
 > **Live Browser Studio (Zero-Install WASM + WebGL2 · 10 Modes)**: https://cetusk.github.io/Krisite/demo/
 > Try exact 3D CSG carving/stamping, 3D Convex Hull/Delaunay, Heat Geodesics, GWN reconstruction/hole filling/QEM, 3D Alpha persistence barcodes, ARAP/FEM/NSI-auto-repair sculpting, CAD/Exact SDF, **KRS (`.krs`) compression + OBJ/STL/PLY/GLB import/export**, and **`10. Geo Lab` (3D Voronoi/CVT, Spectral/HKS, Dual Contouring/Loop, 3D TetMesh Slice)** directly in your browser.
@@ -114,7 +114,7 @@ ctest --test-dir build --output-on-failure
 
 ---
 
-## Benchmarks (`v0.6.2`)
+## Benchmarks (`v0.6.3`)
 
 `bench/full_suite_bench.cpp` (GCC 13 `-O3`, `b=26`, single-thread median of 3):
 
@@ -156,7 +156,8 @@ ctest --test-dir build --output-on-failure
 | `v0.5.2` | 3-letter KRS (`.krs`) format, expanded Phase 9–13 C11 ABI, Python package/CLI & full-suite benchmark | Complete |
 | `v0.6.0` | Phases 14–17 Universal Geometry (3D Voronoi/CVT, OBB/GJK-EPA, 2D Suite, UV, Spectral/HKS, ICP, NURBS, Subdiv, Dual Contouring, 3D TetMesh & 10-Mode Studio) | Complete |
 | `v0.6.1` | Phases 18–20 Reinforcement (End-to-End Attributes & KRS v2, SLIM Injective UV, Quality 3D TetMesh, Polyhedral Fillet/Bevel & External Benchmarks) | Done |
-| **`v0.6.2`** | **Head-to-Head Performance & Compression Optimization (Exact CSG 2.0–3.8×, KRS up to 92.5× STL / 37% smaller than Draco, Nested Dissection LDL^T beating libigl on both Heat pre+solve, Certified QEM spatial grid)** | **Current** |
+| `v0.6.2` | Head-to-Head Performance & Compression Optimization (Exact CSG 2.0–3.8×, KRS 92.5× STL, Nested Dissection LDL^T, QEM spatial grid) | Done |
+| **`v0.6.3`** | **Clean-Sweep Acceleration (Exact 20K CSG `10.92 ms` beating float Manifold 4.0, BVH raycast, 1-Chord fast split, KRS spatial curvature, 6/6 sweep vs libigl 2.6)** | **Current** |
 | `v0.8.0` | PyPI wheel distribution, standalone point-cloud compression integration & STEP/B-Rep interop | Planned |
 
 ---

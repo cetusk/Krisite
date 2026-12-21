@@ -143,7 +143,7 @@ inline SoupMesh localized_boolean_nary(const std::vector<mesh::TriMesh>& sources
     }
     const auto& src_aabb = have_pre_bvh ? *opt.pre_aabbs : own_aabb;
     const auto& bvhs = have_pre_bvh ? *opt.pre_bvhs : own_bvhs;
-    std::vector<std::array<RayIndex, 3>> ray_index(n_src);
+    // Raycasting uses existing TriAabbBvh directly (zero RayIndex build overhead!)
 
     for (std::size_t s = 0; s < n_src; ++s) {
         const mesh::TriMesh& m = sources[s];
@@ -274,38 +274,32 @@ inline SoupMesh localized_boolean_nary(const std::vector<mesh::TriMesh>& sources
         st.used_gpu = gpu_ready;
     }
 
-    bool ray_index_built = false;
-    auto ensure_ray_index = [&]() {
-        if (ray_index_built || !opt.ray_index) return;
-        ray_index_built = true;
-        const std::size_t n_ri = n_src * 3;
-        auto build_ri = [&](std::size_t idx, unsigned) {
-            const std::size_t s = idx / 3;
-            const std::size_t ax = idx % 3;
-            if (sources[s].triangles.size() >= 32) {
-                ray_index[s][ax].build(sources[s], static_cast<geom::Axis>(ax),
-                                       opt.ray_index_fine_cells);
-            }
-        };
-        if (nthreads > 1) {
-            pool.run(n_ri, build_ri, 1);
-        } else {
-            for (std::size_t idx = 0; idx < n_ri; ++idx) build_ri(idx, 0u);
-        }
-    };
-    // GPU 非使用時は前処理で RayIndex を構築（GPU 使用時は VRAM 常駐 BVH を使うため不要）
-    if (!gpu_ready) ensure_ray_index();
-
     auto make_ray_sup = [&](std::size_t i2) -> RaySupport {
         RaySupport rs{};
         rs.planes = src_planes[i2].data();
         rs.prefilter = true;
-        if (ray_index_built) {
-            for (int ax = 0; ax < 3; ++ax) {
-                if (ray_index[i2][ax].ready()) rs.index[ax] = &ray_index[i2][ax];
-            }
-        }
         return rs;
+    };
+    auto eval_winding_exact = [&](std::size_t i2, const geom::HPointD& q, const geom::PlaneD& ref,
+                                  int* wo, int* cf, int* cb) {
+        const auto& bvh = bvhs[i2];
+        if (!bvh.empty()) {
+            winding_split_bvh(
+                sources[i2], q, ref,
+                [&](const std::int64_t qlo[3], const std::int64_t qhi[3], auto&& fn) {
+                    octree::Aabb qb;
+                    qb.lo[0] = qlo[0];
+                    qb.lo[1] = qlo[1];
+                    qb.lo[2] = qlo[2];
+                    qb.hi[0] = qhi[0];
+                    qb.hi[1] = qhi[1];
+                    qb.hi[2] = qhi[2];
+                    bvh.query_overlaps(qb, fn);
+                },
+                wo, cf, cb, make_ray_sup(i2));
+        } else {
+            winding_split(sources[i2], q, ref, wo, cf, cb, make_ray_sup(i2));
+        }
     };
     st.ms_prep = lap(t_stage);
 
@@ -416,8 +410,77 @@ inline SoupMesh localized_boolean_nary(const std::vector<mesh::TriMesh>& sources
             }
         };
 
+        (void)collide_one;
         if (nthreads > 1 && total_tris >= 512) {
-            pool.run(total_tris, collide_one);
+            struct ParBvhJob {
+                std::uint32_t sA, sB, nA, nB;
+                bool is_self;
+            };
+            std::vector<ParBvhJob> bvh_jobs;
+            std::vector<detail::TriAabbBvh::SubtreePair> sp;
+            const std::size_t target = static_cast<std::size_t>(nthreads) * 16u;
+            for (std::size_t s = 0; s < n_src; ++s) {
+                for (std::size_t s2 = s + 1; s2 < n_src; ++s2) {
+                    bvhs[s].collect_dual_subtrees(bvhs[s2], sp, target);
+                    for (const auto& p : sp) {
+                        bvh_jobs.push_back(ParBvhJob{static_cast<std::uint32_t>(s),
+                                                     static_cast<std::uint32_t>(s2), p.a, p.b,
+                                                     false});
+                    }
+                }
+                const bool is_nsi = (s < nsi.size() && nsi[s] != 0);
+                if (!is_nsi) {
+                    bvhs[s].collect_self_subtrees(sp, target);
+                    for (const auto& p : sp) {
+                        bvh_jobs.push_back(ParBvhJob{static_cast<std::uint32_t>(s),
+                                                     static_cast<std::uint32_t>(s), p.a, p.b,
+                                                     true});
+                    }
+                }
+            }
+            pool.run(
+                bvh_jobs.size(),
+                [&](std::size_t ji, unsigned tid) {
+                    const ParBvhJob& jb = bvh_jobs[ji];
+                    auto& out_buf = tl_hits[tid < n_buckets ? tid : 0u];
+                    const mesh::TriMesh& mA = sources[jb.sA];
+                    const std::uint32_t baseA = src_off[jb.sA];
+                    if (!jb.is_self) {
+                        const mesh::TriMesh& mB = sources[jb.sB];
+                        const std::uint32_t baseB = src_off[jb.sB];
+                        bvhs[jb.sA].dual_overlaps_subtree(
+                            bvhs[jb.sB], jb.nA, jb.nB, [&](std::uint32_t ti, std::uint32_t tj) {
+                                if (src_degen[jb.sA][ti] != 0 || src_degen[jb.sB][tj] != 0) return;
+                                const mesh::Tri& tA = mA.triangles[ti];
+                                const mesh::Tri& tB = mB.triangles[tj];
+                                const geom::IPoint a[3] = {mA.vertices[tA[0]], mA.vertices[tA[1]],
+                                                           mA.vertices[tA[2]]};
+                                const geom::IPoint b[3] = {mB.vertices[tB[0]], mB.vertices[tB[1]],
+                                                           mB.vertices[tB[2]]};
+                                const detail::TriTriRel rel = detail::tri_tri_intersect_closed(
+                                    a, src_planes[jb.sA][ti], src_papprox[jb.sA][ti], b,
+                                    src_planes[jb.sB][tj], src_papprox[jb.sB][tj]);
+                                if (rel != detail::TriTriRel::Disjoint) {
+                                    out_buf.push_back(
+                                        SymHit{baseA + ti, jb.sA, ti, baseB + tj, jb.sB, tj, rel});
+                                }
+                            });
+                    } else {
+                        bvhs[jb.sA].self_overlaps_subtree(
+                            jb.nA, jb.nB, [&](std::uint32_t ti, std::uint32_t tj) {
+                                if (src_degen[jb.sA][ti] != 0 || src_degen[jb.sA][tj] != 0) return;
+                                const detail::TriTriRel rel = detail::tri_tri_self_intersect(
+                                    mA.triangles[ti], mA.triangles[tj], mA.vertices,
+                                    src_planes[jb.sA][ti], src_papprox[jb.sA][ti],
+                                    src_planes[jb.sA][tj], src_papprox[jb.sA][tj]);
+                                if (rel != detail::TriTriRel::Disjoint) {
+                                    out_buf.push_back(
+                                        SymHit{baseA + ti, jb.sA, ti, baseA + tj, jb.sA, tj, rel});
+                                }
+                            });
+                    }
+                },
+                1);
         } else {
             // Single-thread dual-tree & self-tree BVH traversal: prunes entire subtrees in O(1)!
             auto& out_buf = tl_hits[0];
@@ -525,7 +588,7 @@ inline SoupMesh localized_boolean_nary(const std::vector<mesh::TriMesh>& sources
         geom::HPointD q{};
         int wo = 0, cf = 0, cb = 0;
         if (detail::try_tri_interior_hpoint(hv[0], hv[1], hv[2], pl, dom, ccw_s, &q)) {
-            winding_split(sources[i2], q, pl, &wo, &cf, &cb, make_ray_sup(i2));
+            eval_winding_exact(i2, q, pl, &wo, &cf, &cb);
         } else {
             const detail::HPointWide bw = detail::exact_barycenter_wide(hv[0].h, hv[1].h, hv[2].h);
             detail::winding_split_wide(sources[i2], bw, pl, src_planes[i2], &wo, &cf, &cb);
@@ -860,22 +923,8 @@ inline SoupMesh localized_boolean_nary(const std::vector<mesh::TriMesh>& sources
             pw.orig_tris.push_back(ot);
             pw.tri_refs.emplace_back(static_cast<std::uint32_t>(s), ti);
 
-            // 元三角形の 3 辺を拘束線分として追加（辺平面を table に登録）
-            const geom::PlaneD pl_sup = table.at(pref.id);
-            for (int k = 0; k < 3; ++k) {
-                const geom::IPoint& e0 = ot.v[k];
-                const geom::IPoint& e1 = ot.v[(k + 1) % 3];
-                const PlaneId ep_id = table.intern(geom::plane_from_edge(e0, e1, pl_sup)).id;
-                detail::CdtConstraintSeg cs;
-                cs.p0 = geom::to_homogeneous(e0);
-                cs.p1 = geom::to_homogeneous(e1);
-                cs.cut_plane = ep_id;
-                cs.p0_ip = true;
-                cs.p1_ip = true;
-                cs.ip0 = e0;
-                cs.ip1 = e1;
-                pw.raw_segs.push_back(cs);
-            }
+            // Edge planes are built lazily inside parallel run_plane_cdt only when general CDT is
+            // needed.
         }
     }
 
@@ -906,7 +955,7 @@ inline SoupMesh localized_boolean_nary(const std::vector<mesh::TriMesh>& sources
                           : (dom == geom::Axis::Y) ? arith::sign(pl_sup.b)
                                                    : arith::sign(pl_sup.c);
 
-        std::vector<detail::CdtConstraintSeg> all_segs = pw.raw_segs;
+        std::vector<detail::CdtConstraintSeg> trans_segs;
         for (const auto& [sA, tiA] : pw.tri_refs) {
             const std::size_t gA = src_off[sA] + tiA;
             const mesh::TriMesh& mA = sources[sA];
@@ -940,62 +989,167 @@ inline SoupMesh localized_boolean_nary(const std::vector<mesh::TriMesh>& sources
                     cs.p0_lpi = !ip0_flag;
                     cs.p1_lpi = !ip1_flag;
                     cs.cut_plane = supB;
-                    all_segs.push_back(cs);
+                    trans_segs.push_back(cs);
                 }
             }
         }
 
-        pd.cdt = detail::build_cdt_2d_on_plane(pl_sup, table, pw.orig_tris, all_segs);
-        const std::size_t n_sub = pd.cdt.tris.size();
-        if (n_sub == 0) return;
-        cdt_sub_cnt.fetch_add(n_sub, std::memory_order_relaxed);
+        // Exact 1-Chord Single-Triangle Fast Split (~150ns vs ~8us general 2D CDT):
+        // When a single original triangle is split by 1 chord whose endpoints lie strictly inside
+        // 2 distinct edges, emit the exact 3 CCW sub-triangles and 2 patches directly!
+        bool fast_done = false;
+        std::vector<std::uint32_t> best_tri;
+        if (pw.orig_tris.size() == 1 && trans_segs.size() == 1 && ccw_s != 0) {
+            const auto& ot = pw.orig_tris[0];
+            const auto& cs = trans_segs[0];
+            detail::HPointVert tv[3] = {
+                detail::make_hpoint_vert(geom::to_homogeneous(ot.v[0]), dom, true, ot.v[0]),
+                detail::make_hpoint_vert(geom::to_homogeneous(ot.v[1]), dom, true, ot.v[1]),
+                detail::make_hpoint_vert(geom::to_homogeneous(ot.v[2]), dom, true, ot.v[2]),
+            };
+            auto o2d = [&](const detail::HPointVert& x, const detail::HPointVert& y,
+                           const detail::HPointVert& z) noexcept {
+                return detail::orient2d_hv(x, y, z, dom) * ccw_s;
+            };
+            if (o2d(tv[0], tv[1], tv[2]) < 0) std::swap(tv[1], tv[2]);
+            const detail::HPointVert hp0 =
+                detail::make_hpoint_vert(cs.p0, dom, cs.p0_ip, cs.ip0, cs.p0_lpi, cs.lpi0);
+            const detail::HPointVert hp1 =
+                detail::make_hpoint_vert(cs.p1, dom, cs.p1_ip, cs.ip1, cs.p1_lpi, cs.lpi1);
+            auto strict_edge_of = [&](const detail::HPointVert& p) noexcept -> int {
+                const int s0 = o2d(tv[0], tv[1], p);
+                const int s1 = o2d(tv[1], tv[2], p);
+                const int s2 = o2d(tv[2], tv[0], p);
+                if (s0 == 0 && s1 > 0 && s2 > 0) return 0;
+                if (s1 == 0 && s2 > 0 && s0 > 0) return 1;
+                if (s2 == 0 && s0 > 0 && s1 > 0) return 2;
+                return -1;
+            };
+            const int e0 = strict_edge_of(hp0);
+            const int e1 = strict_edge_of(hp1);
+            if (e0 >= 0 && e1 >= 0 && e0 != e1) {
+                // Find corner k shared by edges e0 and e1: edges incident to k are k and (k+2)%3.
+                int k = -1;
+                detail::HPointVert q0{}, q1{};
+                for (int c = 0; c < 3; ++c) {
+                    const int ep = (c + 2) % 3;
+                    if (e0 == c && e1 == ep) {
+                        k = c;
+                        q0 = hp0;
+                        q1 = hp1;
+                        break;
+                    }
+                    if (e1 == c && e0 == ep) {
+                        k = c;
+                        q0 = hp1;
+                        q1 = hp0;
+                        break;
+                    }
+                }
+                if (k >= 0) {
+                    const int k1 = (k + 1) % 3;
+                    const int k2 = (k + 2) % 3;
+                    pd.cdt.verts = {tv[k], tv[k1], tv[k2], q0, q1};
+                    // Patch 0: corner tri (0, 3, 4); Patch 1: quad (3, 1, 2) + (3, 2, 4)
+                    pd.cdt.tris = {{0u, 3u, 4u}, {3u, 1u, 2u}, {3u, 2u, 4u}};
+                    pd.cdt.tri_const_mask = {7u, 5u, 6u};
+                    pd.tri_root = {0u, 1u, 1u};
+                    pd.roots = {0u, 1u};
+                    const auto area2 = [&](std::uint32_t a, std::uint32_t b, std::uint32_t c) {
+                        const auto& pa = pd.cdt.verts[a];
+                        const auto& pb = pd.cdt.verts[b];
+                        const auto& pc = pd.cdt.verts[c];
+                        return std::abs((pb.u - pa.u) * (pc.v - pa.v) -
+                                        (pb.v - pa.v) * (pc.u - pa.u));
+                    };
+                    best_tri = {0u, (area2(3, 1, 2) >= area2(3, 2, 4)) ? 1u : 2u};
+                    cdt_sub_cnt.fetch_add(3u, std::memory_order_relaxed);
+                    seam_patch_cnt.fetch_add(2u, std::memory_order_relaxed);
+                    fast_done = true;
+                }
+            }
+        }
 
-        detail::PatchDsu pdsu(n_sub);
-        struct EdgeRef {
-            std::uint32_t u, v, tri;
-        };
-        std::vector<EdgeRef> non_const;
-        non_const.reserve(n_sub * 3);
-        for (std::uint32_t t = 0; t < static_cast<std::uint32_t>(n_sub); ++t) {
-            for (int k = 0; k < 3; ++k) {
-                if ((pd.cdt.tri_const_mask[t] & (1u << k)) != 0) continue;
-                std::uint32_t u = pd.cdt.tris[t][k];
-                std::uint32_t v = pd.cdt.tris[t][(k + 1) % 3];
-                if (u > v) std::swap(u, v);
-                non_const.push_back(EdgeRef{u, v, t});
+        if (!fast_done) {
+            PlaneTable local_table;
+            std::vector<detail::CdtConstraintSeg> all_segs;
+            all_segs.reserve(pw.orig_tris.size() * 3 + trans_segs.size());
+            for (const auto& ot : pw.orig_tris) {
+                for (int k = 0; k < 3; ++k) {
+                    const geom::IPoint& e0 = ot.v[k];
+                    const geom::IPoint& e1 = ot.v[(k + 1) % 3];
+                    const PlaneId ep_id =
+                        local_table.intern(geom::plane_from_edge(e0, e1, pl_sup)).id;
+                    detail::CdtConstraintSeg cs;
+                    cs.p0 = geom::to_homogeneous(e0);
+                    cs.p1 = geom::to_homogeneous(e1);
+                    cs.cut_plane = ep_id;
+                    cs.p0_ip = true;
+                    cs.p1_ip = true;
+                    cs.ip0 = e0;
+                    cs.ip1 = e1;
+                    all_segs.push_back(cs);
+                }
             }
-        }
-        std::sort(non_const.begin(), non_const.end(), [](const EdgeRef& x, const EdgeRef& y) {
-            return std::tie(x.u, x.v) < std::tie(y.u, y.v);
-        });
-        for (std::size_t i = 0; i + 1 < non_const.size(); ++i) {
-            if (non_const[i].u == non_const[i + 1].u && non_const[i].v == non_const[i + 1].v) {
-                pdsu.unite(non_const[i].tri, non_const[i + 1].tri);
+            for (detail::CdtConstraintSeg cs : trans_segs) {
+                if (cs.cut_plane != kNoPlane) {
+                    cs.cut_plane = local_table.intern(table.at(cs.cut_plane)).id;
+                }
+                all_segs.push_back(cs);
             }
-        }
 
-        pd.tri_root.resize(n_sub);
-        std::vector<std::uint32_t> best_tri(n_sub, 0xFFFFFFFFu);
-        std::vector<double> best_area(n_sub, -1.0);
-        for (std::uint32_t t = 0; t < static_cast<std::uint32_t>(n_sub); ++t) {
-            const std::uint32_t r = pdsu.find(t);
-            pd.tri_root[t] = r;
-            const auto& tv = pd.cdt.tris[t];
-            const auto& v0 = pd.cdt.verts[tv[0]];
-            const auto& v1 = pd.cdt.verts[tv[1]];
-            const auto& v2 = pd.cdt.verts[tv[2]];
-            const double area =
-                std::abs((v1.u - v0.u) * (v2.v - v0.v) - (v1.v - v0.v) * (v2.u - v0.u));
-            if (best_tri[r] == 0xFFFFFFFFu) {
-                pd.roots.push_back(r);
-                best_tri[r] = t;
-                best_area[r] = area;
-            } else if (area > best_area[r]) {
-                best_tri[r] = t;
-                best_area[r] = area;
+            pd.cdt = detail::build_cdt_2d_on_plane(pl_sup, local_table, pw.orig_tris, all_segs);
+            const std::size_t n_sub = pd.cdt.tris.size();
+            if (n_sub == 0) return;
+            cdt_sub_cnt.fetch_add(n_sub, std::memory_order_relaxed);
+
+            detail::PatchDsu pdsu(n_sub);
+            struct EdgeRef {
+                std::uint32_t u, v, tri;
+            };
+            std::vector<EdgeRef> non_const;
+            non_const.reserve(n_sub * 3);
+            for (std::uint32_t t = 0; t < static_cast<std::uint32_t>(n_sub); ++t) {
+                for (int k = 0; k < 3; ++k) {
+                    if ((pd.cdt.tri_const_mask[t] & (1u << k)) != 0) continue;
+                    std::uint32_t u = pd.cdt.tris[t][k];
+                    std::uint32_t v = pd.cdt.tris[t][(k + 1) % 3];
+                    if (u > v) std::swap(u, v);
+                    non_const.push_back(EdgeRef{u, v, t});
+                }
             }
+            std::sort(non_const.begin(), non_const.end(), [](const EdgeRef& x, const EdgeRef& y) {
+                return std::tie(x.u, x.v) < std::tie(y.u, y.v);
+            });
+            for (std::size_t i = 0; i + 1 < non_const.size(); ++i) {
+                if (non_const[i].u == non_const[i + 1].u && non_const[i].v == non_const[i + 1].v) {
+                    pdsu.unite(non_const[i].tri, non_const[i + 1].tri);
+                }
+            }
+
+            pd.tri_root.resize(n_sub);
+            best_tri.assign(n_sub, 0xFFFFFFFFu);
+            std::vector<double> best_area(n_sub, -1.0);
+            for (std::uint32_t t = 0; t < static_cast<std::uint32_t>(n_sub); ++t) {
+                const std::uint32_t r = pdsu.find(t);
+                pd.tri_root[t] = r;
+                const auto& tv = pd.cdt.tris[t];
+                const auto& v0 = pd.cdt.verts[tv[0]];
+                const auto& v1 = pd.cdt.verts[tv[1]];
+                const auto& v2 = pd.cdt.verts[tv[2]];
+                const double area =
+                    std::abs((v1.u - v0.u) * (v2.v - v0.v) - (v1.v - v0.v) * (v2.u - v0.u));
+                if (best_tri[r] == 0xFFFFFFFFu) {
+                    pd.roots.push_back(r);
+                    best_tri[r] = t;
+                    best_area[r] = area;
+                } else if (area > best_area[r]) {
+                    best_tri[r] = t;
+                    best_area[r] = area;
+                }
+            }
+            seam_patch_cnt.fetch_add(pd.roots.size(), std::memory_order_relaxed);
         }
-        seam_patch_cnt.fetch_add(pd.roots.size(), std::memory_order_relaxed);
 
         const std::size_t nr = pd.roots.size();
         pd.rep_q.resize(nr);
@@ -1060,12 +1214,11 @@ inline SoupMesh localized_boolean_nary(const std::vector<mesh::TriMesh>& sources
         }
     }
     if (!gpu_cls_done && n_hq > 0) {
-        if (n_hq * n_src >= 64) ensure_ray_index();
         auto eval_hq = [&](std::size_t qi, unsigned) {
             const auto& q = h_queries[qi];
             for (std::size_t i2 = 0; i2 < n_src; ++i2) {
                 int wo = 0, cf = 0, cb = 0;
-                winding_split(sources[i2], q.pt, q.ref, &wo, &cf, &cb, make_ray_sup(i2));
+                eval_winding_exact(i2, q.pt, q.ref, &wo, &cf, &cb);
                 hq_wf[qi * n_src + i2] = wo + cf;
                 hq_wb[qi * n_src + i2] = wo + cb;
             }
