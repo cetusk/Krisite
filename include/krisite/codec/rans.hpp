@@ -553,6 +553,171 @@ inline bool decode_unsigned_ints(ByteReader& in, std::vector<std::uint64_t>& val
     return true;
 }
 
+/// Order-1 context rANS encoding (one tiny RansModel per previous symbol `ctx in [0, num_ctx)`).
+/// Captures strong Markov transitions (e.g. Edgebreaker C <-> R alternation) at near-zero overhead.
+inline void rans_encode_order1(const std::vector<std::uint8_t>& syms, std::uint16_t alphabet_size,
+                               ByteWriter& out) {
+    out.varint(syms.size());
+    if (syms.empty()) return;
+
+    const std::size_t K = static_cast<std::size_t>(alphabet_size);
+    std::vector<std::vector<std::uint32_t>> counts(K, std::vector<std::uint32_t>(K, 0));
+    std::uint8_t prev = 0;
+    for (std::uint8_t s : syms) {
+        if (s < alphabet_size) ++counts[prev][s];
+        prev = (s < alphabet_size) ? s : 0;
+    }
+
+    std::vector<RansModel> models(K);
+    std::vector<std::uint8_t> active(K, 0);
+    std::uint32_t mask = 0;
+    for (std::size_t c = 0; c < K; ++c) {
+        std::uint64_t tot = 0;
+        for (std::uint32_t v : counts[c]) tot += v;
+        if (tot > 0) {
+            models[c].build_from_counts(counts[c].data(), alphabet_size);
+            active[c] = 1;
+            mask |= (1u << c);
+        }
+    }
+    out.varint(alphabet_size);
+    out.varint(mask);
+    for (std::size_t c = 0; c < K; ++c) {
+        if (active[c]) models[c].write_header(out);
+    }
+
+    std::uint32_t state = RansModel::kRansL;
+    std::vector<std::uint8_t> rev_bytes;
+    rev_bytes.reserve(syms.size() / 4u + 16u);
+
+    for (std::size_t i = syms.size(); i > 0; --i) {
+        const std::uint8_t s = syms[i - 1u];
+        const std::uint8_t ctx = (i >= 2u) ? syms[i - 2u] : 0u;
+        const RansModel& m = models[ctx];
+        const std::uint32_t f = m.freq[s];
+        const std::uint32_t start = m.cum[s];
+        const std::uint32_t max_state = ((RansModel::kRansL >> RansModel::kScaleBits) << 8u) * f;
+        while (state >= max_state) {
+            rev_bytes.push_back(static_cast<std::uint8_t>(state & 0xFFu));
+            state >>= 8u;
+        }
+        state = ((state / f) << RansModel::kScaleBits) + (state % f) + start;
+    }
+
+    out.varint(rev_bytes.size() + 4u);
+    out.u32(state);
+    for (std::size_t i = rev_bytes.size(); i > 0; --i) {
+        out.u8(rev_bytes[i - 1u]);
+    }
+}
+
+/// Decode a sequence of Order-1 context rANS symbols from `in`.
+inline bool rans_decode_order1(ByteReader& in, std::vector<std::uint8_t>& syms) {
+    syms.clear();
+    const std::uint64_t count = in.varint();
+    if (!in.ok) return false;
+    if (count == 0) return true;
+    if (count > (std::uint64_t(1) << 28)) return false;
+
+    const std::uint64_t K = in.varint();
+    const std::uint64_t mask = in.varint();
+    if (!in.ok || K == 0 || K > 32) return false;
+
+    std::vector<RansModel> models(static_cast<std::size_t>(K));
+    std::vector<std::uint8_t> active(static_cast<std::size_t>(K), 0);
+    for (std::size_t c = 0; c < static_cast<std::size_t>(K); ++c) {
+        if ((mask & (std::uint64_t(1) << c)) != 0) {
+            if (!models[c].read_header(in)) return false;
+            active[c] = 1;
+        }
+    }
+
+    const std::uint64_t payload_bytes = in.varint();
+    if (!in.ok || payload_bytes < 4 || payload_bytes > in.remaining()) return false;
+    const std::size_t payload_end = in.pos + static_cast<std::size_t>(payload_bytes);
+    std::uint32_t state = in.u32();
+    if (!in.ok) return false;
+
+    syms.resize(static_cast<std::size_t>(count));
+    constexpr std::uint32_t kMask = RansModel::kScale - 1u;
+    std::uint8_t prev = 0;
+    for (std::size_t i = 0; i < static_cast<std::size_t>(count); ++i) {
+        if (prev >= K || !active[prev]) return false;
+        const RansModel& m = models[prev];
+        const std::uint32_t slot = state & kMask;
+        const std::uint8_t s = m.slot_to_sym[slot];
+        syms[i] = s;
+        state = static_cast<std::uint32_t>(m.freq[s]) * (state >> RansModel::kScaleBits) +
+                (slot - static_cast<std::uint32_t>(m.cum[s]));
+        while (state < RansModel::kRansL) {
+            if (in.pos >= payload_end) return false;
+            state = (state << 8u) | static_cast<std::uint32_t>(in.data[in.pos++]);
+        }
+        prev = s;
+    }
+    in.pos = payload_end;
+    return true;
+}
+
+/// Compact signed residual codec (v1.1): zigzag u < 32 coded directly in rANS (exact small-value
+/// Shannon entropy), u >= 32 coded as (32 + bit_width - 6) + raw tail bits.
+inline void encode_signed_residuals_compact(const std::vector<std::int64_t>& vals,
+                                            ByteWriter& out) {
+    constexpr std::uint32_t kDirect = 32u;
+    std::vector<std::uint8_t> syms;
+    syms.reserve(vals.size());
+    BitWriter tails;
+
+    for (std::int64_t v : vals) {
+        const std::uint64_t u = zigzag_encode(v);
+        if (u < kDirect) {
+            syms.push_back(static_cast<std::uint8_t>(u));
+        } else {
+            const unsigned bw = static_cast<unsigned>(std::bit_width(u));  // 6..64
+            syms.push_back(static_cast<std::uint8_t>(kDirect + (bw - 6u)));
+            const unsigned tail_bits = bw - 1u;
+            const std::uint64_t tail = u - (std::uint64_t(1) << tail_bits);
+            tails.write(tail, tail_bits);
+        }
+    }
+    tails.flush();
+
+    rans_encode_symbols(syms, kDirect + 59u, out);
+    out.varint(tails.bytes.size());
+    out.bytes(tails.bytes.data(), tails.bytes.size());
+}
+
+inline bool decode_signed_residuals_compact(ByteReader& in, std::vector<std::int64_t>& vals) {
+    constexpr std::uint32_t kDirect = 32u;
+    std::vector<std::uint8_t> syms;
+    if (!rans_decode_symbols(in, syms)) return false;
+
+    const std::uint64_t tail_len = in.varint();
+    if (!in.ok || tail_len > in.remaining()) return false;
+    const std::uint8_t* tail_ptr = in.data + in.pos;
+    in.pos += static_cast<std::size_t>(tail_len);
+
+    BitReader tails(tail_ptr, static_cast<std::size_t>(tail_len));
+    vals.resize(syms.size());
+    for (std::size_t i = 0; i < syms.size(); ++i) {
+        const std::uint8_t s = syms[i];
+        std::uint64_t u = 0;
+        if (s < kDirect) {
+            u = s;
+        } else if (s < kDirect + 59u) {
+            const unsigned bw = static_cast<unsigned>(s - kDirect) + 6u;
+            const unsigned tail_bits = bw - 1u;
+            const std::uint64_t tail = tails.read(tail_bits);
+            if (!tails.ok) return false;
+            u = (std::uint64_t(1) << tail_bits) | tail;
+        } else {
+            return false;
+        }
+        vals[i] = zigzag_decode(u);
+    }
+    return true;
+}
+
 }  // namespace krisite::codec
 
 #endif  // KRISITE_CODEC_RANS_HPP

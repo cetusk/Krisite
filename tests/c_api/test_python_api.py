@@ -23,7 +23,7 @@ def make_box(x0, y0, z0, x1, y1, z1):
 
 class TestKrisitePython(unittest.TestCase):
     def test_version_and_boolean_queries(self):
-        self.assertEqual(krisite.version(), "0.6.1")
+        self.assertEqual(krisite.version(), "0.6.2")
         self.assertEqual(krisite.coord_bits(), 26)
         with make_box(0, 0, 0, 2, 2, 2) as a, make_box(1, 0.5, 0.5, 3, 1.5, 1.5) as b:
             # Fast localized auto path (merge_coplanar=False)

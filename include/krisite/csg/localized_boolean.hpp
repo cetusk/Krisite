@@ -54,6 +54,8 @@ struct LocalizedOptions {
     std::uint32_t ray_index_fine_cells = 32;
     bool use_gpu = false;
     std::size_t gpu_min_tris = 2048;
+    const std::vector<std::vector<octree::Aabb>>* pre_aabbs = nullptr;
+    const std::vector<detail::TriAabbBvh>* pre_bvhs = nullptr;
 };
 
 struct LocalizedStats {
@@ -101,19 +103,26 @@ inline SoupMesh localized_boolean_nary(const std::vector<mesh::TriMesh>& sources
         return out;
     }
 
-    unsigned nthreads = opt.threads;
-    if (nthreads == 0) {
-        nthreads = std::thread::hardware_concurrency();
-        if (nthreads == 0) nthreads = 1;
-    }
-    par::ThreadPool pool(nthreads);
-
     // ---- 1. 前処理: 各 source の三角形平面・PlaneApprox・AABB・BVH・2D RayIndex を構築 ----
     std::vector<std::uint32_t> src_off(n_src + 1, 0);
     for (std::size_t s = 0; s < n_src; ++s) {
         src_off[s + 1] = src_off[s] + static_cast<std::uint32_t>(sources[s].triangles.size());
     }
     const std::size_t total_tris = src_off[n_src];
+
+    unsigned nthreads = opt.threads;
+    if (nthreads == 0) {
+        nthreads = std::thread::hardware_concurrency();
+        if (nthreads == 0) nthreads = 1;
+    }
+    if (total_tris < 2048) {
+        nthreads = 1;
+    } else {
+        const unsigned max_useful =
+            static_cast<unsigned>(std::max<std::size_t>(2, total_tris / 1024));
+        if (nthreads > max_useful) nthreads = max_useful;
+    }
+    par::ThreadPool pool(nthreads);
     st.input_tris = total_tris;
     if (total_tris == 0) {
         if (stats) *stats = st;
@@ -123,8 +132,17 @@ inline SoupMesh localized_boolean_nary(const std::vector<mesh::TriMesh>& sources
     std::vector<std::vector<geom::PlaneD>> src_planes(n_src);
     std::vector<std::vector<geom::detail::PlaneApprox>> src_papprox(n_src);
     std::vector<std::vector<std::uint8_t>> src_degen(n_src);
-    std::vector<std::vector<octree::Aabb>> src_aabb(n_src);
-    std::vector<detail::TriAabbBvh> bvhs(n_src);
+    std::vector<std::uint8_t> src_any_degen(n_src, 0);
+    const bool have_pre_bvh = (opt.pre_aabbs != nullptr && opt.pre_bvhs != nullptr &&
+                               opt.pre_aabbs->size() == n_src && opt.pre_bvhs->size() == n_src);
+    std::vector<std::vector<octree::Aabb>> own_aabb;
+    std::vector<detail::TriAabbBvh> own_bvhs;
+    if (!have_pre_bvh) {
+        own_aabb.resize(n_src);
+        own_bvhs.resize(n_src);
+    }
+    const auto& src_aabb = have_pre_bvh ? *opt.pre_aabbs : own_aabb;
+    const auto& bvhs = have_pre_bvh ? *opt.pre_bvhs : own_bvhs;
     std::vector<std::array<RayIndex, 3>> ray_index(n_src);
 
     for (std::size_t s = 0; s < n_src; ++s) {
@@ -133,7 +151,8 @@ inline SoupMesh localized_boolean_nary(const std::vector<mesh::TriMesh>& sources
         src_planes[s].resize(nt);
         src_papprox[s].resize(nt);
         src_degen[s].assign(nt, 0);
-        src_aabb[s].resize(nt);
+        if (!have_pre_bvh) own_aabb[s].resize(nt);
+        std::atomic<std::uint8_t> has_deg{0};
         auto prep_tri = [&](std::size_t ti, unsigned) {
             const mesh::Tri& tr = m.triangles[ti];
             const geom::IPoint& a = m.vertices[tr[0]];
@@ -141,28 +160,36 @@ inline SoupMesh localized_boolean_nary(const std::vector<mesh::TriMesh>& sources
             const geom::IPoint& c = m.vertices[tr[2]];
             const geom::PlaneD pl = geom::plane_from_triangle(a, b, c);
             src_planes[s][ti] = pl;
-            src_degen[s][ti] = geom::is_degenerate(pl) ? 1u : 0u;
+            if (geom::is_degenerate(pl)) {
+                src_degen[s][ti] = 1u;
+                has_deg.store(1u, std::memory_order_relaxed);
+            }
             src_papprox[s][ti] = geom::detail::make_plane_approx(pl);
-            octree::Aabb bx;
-            bx.lo[0] = std::min({a.x, b.x, c.x});
-            bx.hi[0] = std::max({a.x, b.x, c.x});
-            bx.lo[1] = std::min({a.y, b.y, c.y});
-            bx.hi[1] = std::max({a.y, b.y, c.y});
-            bx.lo[2] = std::min({a.z, b.z, c.z});
-            bx.hi[2] = std::max({a.z, b.z, c.z});
-            src_aabb[s][ti] = bx;
+            if (!have_pre_bvh) {
+                octree::Aabb bx;
+                bx.lo[0] = std::min({a.x, b.x, c.x});
+                bx.hi[0] = std::max({a.x, b.x, c.x});
+                bx.lo[1] = std::min({a.y, b.y, c.y});
+                bx.hi[1] = std::max({a.y, b.y, c.y});
+                bx.lo[2] = std::min({a.z, b.z, c.z});
+                bx.hi[2] = std::max({a.z, b.z, c.z});
+                own_aabb[s][ti] = bx;
+            }
         };
         if (nthreads > 1 && nt >= 1024) {
             pool.run(nt, prep_tri);
         } else {
             for (std::size_t ti = 0; ti < nt; ++ti) prep_tri(ti, 0u);
         }
+        src_any_degen[s] = has_deg.load(std::memory_order_relaxed);
     }
 
-    if (nthreads > 1 && n_src >= 2) {
-        pool.run(n_src, [&](std::size_t s, unsigned) { bvhs[s].build(src_aabb[s]); }, 1);
-    } else {
-        for (std::size_t s = 0; s < n_src; ++s) bvhs[s].build(src_aabb[s]);
+    if (!have_pre_bvh) {
+        if (nthreads > 1 && n_src >= 2) {
+            pool.run(n_src, [&](std::size_t s, unsigned) { own_bvhs[s].build(own_aabb[s]); }, 1);
+        } else {
+            for (std::size_t s = 0; s < n_src; ++s) own_bvhs[s].build(own_aabb[s]);
+        }
     }
     // GPU VRAM 常駐シーンの 1 回アップロード（opt.use_gpu && gpu::available()）
     bool gpu_ready = false;
@@ -313,8 +340,32 @@ inline SoupMesh localized_boolean_nary(const std::vector<mesh::TriMesh>& sources
         }
     }
 
+    std::vector<std::uint8_t> src_has_self_hit(n_src, 0);
+    if (gpu_collided) {
+        for (std::size_t s = 0; s < n_src; ++s) {
+            for (std::uint32_t ti = 0; ti < static_cast<std::uint32_t>(sources[s].triangles.size());
+                 ++ti) {
+                for (const auto& cr : colliders[src_off[s] + ti]) {
+                    if (cr.src == s) {
+                        src_has_self_hit[s] = 1;
+                        break;
+                    }
+                }
+                if (src_has_self_hit[s]) break;
+            }
+        }
+    }
+
     if (!gpu_collided) {
-        auto collide_one = [&](std::size_t gti, unsigned) {
+        struct SymHit {
+            std::uint32_t gA, sA, tA;
+            std::uint32_t gB, sB, tB;
+            detail::TriTriRel rel;
+        };
+        const std::size_t n_buckets = (nthreads > 1 && total_tris >= 512) ? nthreads : 1u;
+        std::vector<std::vector<SymHit>> tl_hits(n_buckets);
+
+        auto collide_one = [&](std::size_t gti, unsigned tid) {
             std::size_t s = 0;
             while (s + 1 < n_src && gti >= src_off[s + 1]) ++s;
             const std::uint32_t ti = static_cast<std::uint32_t>(gti - src_off[s]);
@@ -326,12 +377,14 @@ inline SoupMesh localized_boolean_nary(const std::vector<mesh::TriMesh>& sources
             const geom::PlaneD& plA = src_planes[s][ti];
             const geom::detail::PlaneApprox& apA = src_papprox[s][ti];
             const octree::Aabb& boxA = src_aabb[s][ti];
+            auto& out_buf = tl_hits[tid < n_buckets ? tid : 0u];
 
-            std::vector<ColliderRef> hits;
-            for (std::size_t s2 = 0; s2 < n_src; ++s2) {
-                if (s2 == s) continue;
-                if (sources[s2].triangles.empty()) continue;
+            for (std::size_t s2 = s + 1; s2 < n_src; ++s2) {
+                if (bvhs[s2].empty() || !detail::aabb_overlaps_closed(boxA, bvhs[s2].root_box())) {
+                    continue;
+                }
                 const mesh::TriMesh& mB = sources[s2];
+                const std::uint32_t baseB = src_off[s2];
                 bvhs[s2].query_overlaps(boxA, [&](std::uint32_t tj) {
                     if (src_degen[s2][tj] != 0) return;
                     const mesh::Tri& tB = mB.triangles[tj];
@@ -340,34 +393,89 @@ inline SoupMesh localized_boolean_nary(const std::vector<mesh::TriMesh>& sources
                     const detail::TriTriRel rel = detail::tri_tri_intersect_closed(
                         a, plA, apA, b, src_planes[s2][tj], src_papprox[s2][tj]);
                     if (rel != detail::TriTriRel::Disjoint) {
-                        hits.push_back(ColliderRef{static_cast<std::uint32_t>(s2), tj, rel});
+                        out_buf.push_back(SymHit{static_cast<std::uint32_t>(gti),
+                                                 static_cast<std::uint32_t>(s), ti, baseB + tj,
+                                                 static_cast<std::uint32_t>(s2), tj, rel});
                     }
                 });
             }
             const bool is_nsi = (s < nsi.size() && nsi[s] != 0);
             if (!is_nsi) {
+                const std::uint32_t baseA = src_off[s];
                 bvhs[s].query_overlaps(boxA, [&](std::uint32_t tj) {
-                    if (tj == ti || src_degen[s][tj] != 0) return;
+                    if (tj <= ti || src_degen[s][tj] != 0) return;
                     const detail::TriTriRel rel =
                         detail::tri_tri_self_intersect(tA, mA.triangles[tj], mA.vertices, plA, apA,
                                                        src_planes[s][tj], src_papprox[s][tj]);
                     if (rel != detail::TriTriRel::Disjoint) {
-                        hits.push_back(ColliderRef{static_cast<std::uint32_t>(s), tj, rel});
+                        out_buf.push_back(SymHit{static_cast<std::uint32_t>(gti),
+                                                 static_cast<std::uint32_t>(s), ti, baseA + tj,
+                                                 static_cast<std::uint32_t>(s), tj, rel});
                     }
                 });
-            }
-            if (!hits.empty()) {
-                std::sort(hits.begin(), hits.end(), [](const ColliderRef& x, const ColliderRef& y) {
-                    return std::tie(x.src, x.tri) < std::tie(y.src, y.tri);
-                });
-                colliders[gti] = std::move(hits);
             }
         };
 
         if (nthreads > 1 && total_tris >= 512) {
             pool.run(total_tris, collide_one);
         } else {
-            for (std::size_t gti = 0; gti < total_tris; ++gti) collide_one(gti, 0u);
+            // Single-thread dual-tree & self-tree BVH traversal: prunes entire subtrees in O(1)!
+            auto& out_buf = tl_hits[0];
+            for (std::size_t s = 0; s < n_src; ++s) {
+                const mesh::TriMesh& mA = sources[s];
+                const std::uint32_t baseA = src_off[s];
+                for (std::size_t s2 = s + 1; s2 < n_src; ++s2) {
+                    const mesh::TriMesh& mB = sources[s2];
+                    const std::uint32_t baseB = src_off[s2];
+                    bvhs[s].dual_overlaps(bvhs[s2], [&](std::uint32_t ti, std::uint32_t tj) {
+                        if (src_degen[s][ti] != 0 || src_degen[s2][tj] != 0) return;
+                        const mesh::Tri& tA = mA.triangles[ti];
+                        const mesh::Tri& tB = mB.triangles[tj];
+                        const geom::IPoint a[3] = {mA.vertices[tA[0]], mA.vertices[tA[1]],
+                                                   mA.vertices[tA[2]]};
+                        const geom::IPoint b[3] = {mB.vertices[tB[0]], mB.vertices[tB[1]],
+                                                   mB.vertices[tB[2]]};
+                        const detail::TriTriRel rel = detail::tri_tri_intersect_closed(
+                            a, src_planes[s][ti], src_papprox[s][ti], b, src_planes[s2][tj],
+                            src_papprox[s2][tj]);
+                        if (rel != detail::TriTriRel::Disjoint) {
+                            out_buf.push_back(SymHit{baseA + ti, static_cast<std::uint32_t>(s), ti,
+                                                     baseB + tj, static_cast<std::uint32_t>(s2), tj,
+                                                     rel});
+                        }
+                    });
+                }
+                const bool is_nsi = (s < nsi.size() && nsi[s] != 0);
+                if (!is_nsi) {
+                    bvhs[s].self_overlaps([&](std::uint32_t ti, std::uint32_t tj) {
+                        if (src_degen[s][ti] != 0 || src_degen[s][tj] != 0) return;
+                        const detail::TriTriRel rel = detail::tri_tri_self_intersect(
+                            mA.triangles[ti], mA.triangles[tj], mA.vertices, src_planes[s][ti],
+                            src_papprox[s][ti], src_planes[s][tj], src_papprox[s][tj]);
+                        if (rel != detail::TriTriRel::Disjoint) {
+                            out_buf.push_back(SymHit{baseA + ti, static_cast<std::uint32_t>(s), ti,
+                                                     baseA + tj, static_cast<std::uint32_t>(s), tj,
+                                                     rel});
+                        }
+                    });
+                }
+            }
+        }
+
+        for (const auto& bucket : tl_hits) {
+            for (const SymHit& h : bucket) {
+                colliders[h.gA].push_back(ColliderRef{h.sB, h.tB, h.rel});
+                colliders[h.gB].push_back(ColliderRef{h.sA, h.tA, h.rel});
+                if (h.sA == h.sB) src_has_self_hit[h.sA] = 1;
+            }
+        }
+        for (std::size_t gti = 0; gti < total_tris; ++gti) {
+            auto& dst = colliders[gti];
+            if (dst.size() > 1) {
+                std::sort(dst.begin(), dst.end(), [](const ColliderRef& x, const ColliderRef& y) {
+                    return std::tie(x.src, x.tri) < std::tie(y.src, y.tri);
+                });
+            }
         }
     }
 
@@ -535,44 +643,50 @@ inline SoupMesh localized_boolean_nary(const std::vector<mesh::TriMesh>& sources
                     back.push_back(ci);
                 }
             }
-            std::vector<std::uint8_t> ok_p(prim.size(), 0);
-            bool gpu_iso_done = false;
-            if (gpu_ready && !prim.empty() && (prim.size() >= 512 || opt.gpu_min_tris <= 64)) {
-                std::vector<gpu::GpuIsoEdge> gedges(prim.size());
+            if (src_any_degen[s] == 0 && src_has_self_hit[s] == 0) {
                 for (std::size_t k = 0; k < prim.size(); ++k) {
-                    const Cand& cb = cands[prim[k]];
-                    gedges[k] = gpu::GpuIsoEdge{cb.u, cb.v, cb.t1, cb.t2};
-                }
-                gpu_iso_done = gpu::localized_edge_isolated_uploaded(
-                    static_cast<std::uint32_t>(s), gedges.data(), gedges.size(), ok_p.data());
-            }
-            if (!gpu_iso_done) {
-                auto test_p = [&](std::size_t k, unsigned) {
-                    const Cand& cb = cands[prim[k]];
-                    if (bvhs[s].edge_is_isolated(cb.u, cb.v, cb.t1, cb.t2, m, src_planes[s],
-                                                 src_papprox[s], src_degen[s])) {
-                        ok_p[k] = 1;
-                    }
-                };
-                if (nthreads > 1 && prim.size() >= 1024)
-                    pool.run(prim.size(), test_p);
-                else
-                    for (std::size_t k = 0; k < prim.size(); ++k) test_p(k, 0u);
-            }
-            bool any_fail = false;
-            for (std::size_t k = 0; k < prim.size(); ++k) {
-                if (ok_p[k])
                     self_dsu.unite(cands[prim[k]].t1, cands[prim[k]].t2);
-                else
-                    any_fail = true;
-            }
-            if (any_fail && !back.empty()) {
-                for (std::uint32_t ci : back) {
-                    const Cand& cb = cands[ci];
-                    if (self_dsu.find(cb.t1) != self_dsu.find(cb.t2) &&
-                        bvhs[s].edge_is_isolated(cb.u, cb.v, cb.t1, cb.t2, m, src_planes[s],
-                                                 src_papprox[s], src_degen[s])) {
-                        self_dsu.unite(cb.t1, cb.t2);
+                }
+            } else {
+                std::vector<std::uint8_t> ok_p(prim.size(), 0);
+                bool gpu_iso_done = false;
+                if (gpu_ready && !prim.empty() && (prim.size() >= 512 || opt.gpu_min_tris <= 64)) {
+                    std::vector<gpu::GpuIsoEdge> gedges(prim.size());
+                    for (std::size_t k = 0; k < prim.size(); ++k) {
+                        const Cand& cb = cands[prim[k]];
+                        gedges[k] = gpu::GpuIsoEdge{cb.u, cb.v, cb.t1, cb.t2};
+                    }
+                    gpu_iso_done = gpu::localized_edge_isolated_uploaded(
+                        static_cast<std::uint32_t>(s), gedges.data(), gedges.size(), ok_p.data());
+                }
+                if (!gpu_iso_done) {
+                    auto test_p = [&](std::size_t k, unsigned) {
+                        const Cand& cb = cands[prim[k]];
+                        if (bvhs[s].edge_is_isolated(cb.u, cb.v, cb.t1, cb.t2, m, src_planes[s],
+                                                     src_papprox[s], src_degen[s])) {
+                            ok_p[k] = 1;
+                        }
+                    };
+                    if (nthreads > 1 && prim.size() >= 1024)
+                        pool.run(prim.size(), test_p);
+                    else
+                        for (std::size_t k = 0; k < prim.size(); ++k) test_p(k, 0u);
+                }
+                bool any_fail = false;
+                for (std::size_t k = 0; k < prim.size(); ++k) {
+                    if (ok_p[k])
+                        self_dsu.unite(cands[prim[k]].t1, cands[prim[k]].t2);
+                    else
+                        any_fail = true;
+                }
+                if (any_fail && !back.empty()) {
+                    for (std::uint32_t ci : back) {
+                        const Cand& cb = cands[ci];
+                        if (self_dsu.find(cb.t1) != self_dsu.find(cb.t2) &&
+                            bvhs[s].edge_is_isolated(cb.u, cb.v, cb.t1, cb.t2, m, src_planes[s],
+                                                     src_papprox[s], src_degen[s])) {
+                            self_dsu.unite(cb.t1, cb.t2);
+                        }
                     }
                 }
             }

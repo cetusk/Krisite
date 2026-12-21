@@ -312,26 +312,31 @@ KRISITE_HD inline TriTriRel tri_tri_self_intersect_ptr(
     if (shared == 3) {
         return TriTriRel::Coplanar;
     }
-    const int sA0 = side_fast(plB, apB, a[0]);
-    const int sA1 = side_fast(plB, apB, a[1]);
-    const int sA2 = side_fast(plB, apB, a[2]);
-    if (sA0 == 0 && sA1 == 0 && sA2 == 0) {
+    if (shared == 2) {
+        // 2 shared vertices lie identically on plB (side == 0); only test the 1 unshared vertex!
+        const int ua_only = 3 - sa_idx[0] - sa_idx[1];
+        if (side_fast(plB, apB, a[ua_only]) != 0) return TriTriRel::Disjoint;
         const geom::Axis ax = tri_dominant_axis(plA);
         return tri_tri_2d_interior_overlap(a, b, ax) ? TriTriRel::Coplanar : TriTriRel::Disjoint;
     }
-    if (shared == 2) {
-        return TriTriRel::Disjoint;
-    }
+    // shared == 1: shared vertex a[ua] == b[ub] lies identically on both plA and plB (side == 0).
     const int ua = sa_idx[0];
     const int ub = sb_idx[0];
-    const int sA[3] = {sA0, sA1, sA2};
     const int a_opp1 = (ua + 1) % 3, a_opp2 = (ua + 2) % 3;
+    const int sA1 = side_fast(plB, apB, a[a_opp1]);
+    const int sA2 = side_fast(plB, apB, a[a_opp2]);
+    // If both unshared vertices of ta lie strictly on the same side of plB, ta ∩ plB == {a[ua]}!
+    if ((sA1 > 0 && sA2 > 0) || (sA1 < 0 && sA2 < 0)) return TriTriRel::Disjoint;
+    if (sA1 == 0 && sA2 == 0) {
+        const geom::Axis ax = tri_dominant_axis(plA);
+        return tri_tri_2d_interior_overlap(a, b, ax) ? TriTriRel::Coplanar : TriTriRel::Disjoint;
+    }
     const int b_opp1 = (ub + 1) % 3, b_opp2 = (ub + 2) % 3;
     const int sB1 = side_fast(plA, apA, b[b_opp1]);
     const int sB2 = side_fast(plA, apA, b[b_opp2]);
-    if (sA[a_opp1] * sA[a_opp2] > 0 && sB1 * sB2 > 0) return TriTriRel::Disjoint;
+    if ((sB1 > 0 && sB2 > 0) || (sB1 < 0 && sB2 < 0)) return TriTriRel::Disjoint;
 
-    if (seg_hits_tri_beyond_shared_hd(a[a_opp1], a[a_opp2], sA[a_opp1], sA[a_opp2], b, plB)) {
+    if (seg_hits_tri_beyond_shared_hd(a[a_opp1], a[a_opp2], sA1, sA2, b, plB)) {
         return TriTriRel::Transversal;
     }
     if (seg_hits_tri_beyond_shared_hd(b[b_opp1], b[b_opp2], sB1, sB2, a, plA)) {

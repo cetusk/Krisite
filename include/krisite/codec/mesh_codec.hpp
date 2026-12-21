@@ -82,6 +82,7 @@ static constexpr std::uint8_t kKrsVersion = 1u;
 static constexpr std::uint8_t kModeEdgebreaker = 1u;
 static constexpr std::uint8_t kModeIndexed = 2u;
 static constexpr std::uint8_t kFlagExactIPoint = 1u << 0u;
+static constexpr std::uint8_t kFlagCompactV11 = 1u << 1u;
 
 enum EbOp : std::uint8_t {
     kOpC = 0,
@@ -326,7 +327,7 @@ struct BoundaryState {
 inline bool encode_integer_mesh_edgebreaker(const std::vector<Int3>& qpts,
                                             const std::vector<mesh::Tri>& tris,
                                             const ManifoldHalfEdge& mhe, ByteWriter& out,
-                                            MeshCodecStats& stats) {
+                                            MeshCodecStats& stats, bool compact = true) {
     const std::size_t nv = qpts.size();
     const std::size_t nf = tris.size();
 
@@ -566,22 +567,53 @@ inline bool encode_integer_mesh_edgebreaker(const std::vector<Int3>& qpts,
     const std::size_t topo_start = out.buf.size();
     out.varint(num_components);
     encode_unsigned_ints(comp_tris, out);
-    rans_encode_symbols(ops, 6, out);
+    if (compact) {
+        rans_encode_order1(ops, 6, out);
+    } else {
+        rans_encode_symbols(ops, 6, out);
+    }
     encode_unsigned_ints(extra_u, out);
     stats.topology_bytes = out.buf.size() - topo_start;
 
     const std::size_t geom_start = out.buf.size();
-    encode_signed_residuals(rx, out);
-    encode_signed_residuals(ry, out);
-    encode_signed_residuals(rz, out);
+    if (compact) {
+        // Per-axis automatic 2nd-order strip curvature residual selector (guaranteed <= 1st-order)
+        auto choose_and_encode = [&](std::vector<std::int64_t>& r, std::uint8_t& bit_out) {
+            std::uint64_t cost0 = 0, cost1 = 0;
+            for (std::size_t i = 4; i < r.size(); ++i) {
+                const std::uint64_t u0 = zigzag_encode(r[i]);
+                const std::uint64_t u1 = zigzag_encode(r[i] - r[i - 1]);
+                cost0 += (u0 == 0) ? 1u : static_cast<std::uint64_t>(std::bit_width(u0)) + 1u;
+                cost1 += (u1 == 0) ? 1u : static_cast<std::uint64_t>(std::bit_width(u1)) + 1u;
+            }
+            if (r.size() > 8 && cost1 + 32u < cost0) {
+                bit_out = 1u;
+                for (std::size_t i = r.size(); i-- > 4;) r[i] -= r[i - 1];
+            } else {
+                bit_out = 0u;
+            }
+        };
+        std::uint8_t bx = 0, by = 0, bz = 0;
+        choose_and_encode(rx, bx);
+        choose_and_encode(ry, by);
+        choose_and_encode(rz, bz);
+        out.u8(static_cast<std::uint8_t>(bx | (by << 1u) | (bz << 2u)));
+        encode_signed_residuals_compact(rx, out);
+        encode_signed_residuals_compact(ry, out);
+        encode_signed_residuals_compact(rz, out);
+    } else {
+        encode_signed_residuals(rx, out);
+        encode_signed_residuals(ry, out);
+        encode_signed_residuals(rz, out);
+    }
     stats.geometry_bytes = out.buf.size() - geom_start;
     return true;
 }
 
 inline bool decode_integer_mesh_edgebreaker(ByteReader& in, std::size_t expected_verts,
                                             std::size_t expected_tris, std::vector<Int3>& out_pts,
-                                            std::vector<mesh::Tri>& out_tris,
-                                            MeshCodecStats& stats) {
+                                            std::vector<mesh::Tri>& out_tris, MeshCodecStats& stats,
+                                            bool compact = false) {
     const std::uint64_t num_components = in.varint();
     if (!in.ok || num_components == 0 || num_components > expected_tris) return false;
 
@@ -592,14 +624,32 @@ inline bool decode_integer_mesh_edgebreaker(ByteReader& in, std::size_t expected
 
     const std::size_t topo_start = in.pos;
     if (!decode_unsigned_ints(in, comp_ops) || comp_ops.size() != num_components) return false;
-    if (!rans_decode_symbols(in, ops)) return false;
+    if (compact) {
+        if (!rans_decode_order1(in, ops)) return false;
+    } else {
+        if (!rans_decode_symbols(in, ops)) return false;
+    }
     if (!decode_unsigned_ints(in, extra_u)) return false;
     stats.topology_bytes = in.pos - topo_start;
 
     const std::size_t geom_start = in.pos;
-    if (!decode_signed_residuals(in, rx)) return false;
-    if (!decode_signed_residuals(in, ry)) return false;
-    if (!decode_signed_residuals(in, rz)) return false;
+    if (compact) {
+        const std::uint8_t dmask = in.u8();
+        if (!in.ok) return false;
+        if (!decode_signed_residuals_compact(in, rx)) return false;
+        if (!decode_signed_residuals_compact(in, ry)) return false;
+        if (!decode_signed_residuals_compact(in, rz)) return false;
+        auto undelta = [](std::vector<std::int64_t>& r) {
+            for (std::size_t i = 4; i < r.size(); ++i) r[i] += r[i - 1];
+        };
+        if ((dmask & 1u) != 0) undelta(rx);
+        if ((dmask & 2u) != 0) undelta(ry);
+        if ((dmask & 4u) != 0) undelta(rz);
+    } else {
+        if (!decode_signed_residuals(in, rx)) return false;
+        if (!decode_signed_residuals(in, ry)) return false;
+        if (!decode_signed_residuals(in, rz)) return false;
+    }
     if (rx.size() != ry.size() || rx.size() != rz.size() || rx.size() != expected_verts) {
         return false;
     }
@@ -927,7 +977,7 @@ inline EncodeResult encode_surface_mesh(const ddg::SurfaceMesh& mesh,
 
     ByteWriter payload;
     payload.u8(mode);
-    payload.u8(0u);  // flags: double quantized
+    payload.u8(mode == detail::kModeEdgebreaker ? detail::kFlagCompactV11 : 0u);
     payload.u8(static_cast<std::uint8_t>(qbits));
     payload.varint(compact_v.size());
     payload.varint(compact_t.size());
@@ -946,6 +996,7 @@ inline EncodeResult encode_surface_mesh(const ddg::SurfaceMesh& mesh,
         if (!detail::encode_integer_mesh_edgebreaker(qpts, compact_t, mhe, payload, res.stats)) {
             payload.buf.resize(snap_sz);
             payload.buf[0] = detail::kModeIndexed;
+            payload.buf[1] &= static_cast<std::uint8_t>(~detail::kFlagCompactV11);
             res.stats.op_counts = {};
             detail::encode_integer_mesh_indexed(qpts, compact_t, payload, res.stats);
         }
@@ -1005,7 +1056,8 @@ inline DecodeSurfaceResult decode_surface_mesh(const std::uint8_t* data, std::si
     bool ok = false;
     if (mode == detail::kModeEdgebreaker) {
         ok = detail::decode_integer_mesh_edgebreaker(
-            r, static_cast<std::size_t>(nv), static_cast<std::size_t>(nf), qpts, tris, res.stats);
+            r, static_cast<std::size_t>(nv), static_cast<std::size_t>(nf), qpts, tris, res.stats,
+            (flags & detail::kFlagCompactV11) != 0);
     } else if (mode == detail::kModeIndexed) {
         ok = detail::decode_integer_mesh_indexed(
             r, static_cast<std::size_t>(nv), static_cast<std::size_t>(nf), qpts, tris, res.stats);
@@ -1078,7 +1130,9 @@ inline EncodeResult encode_exact_trimesh(const mesh::TriMesh& mesh, bool use_edg
 
     ByteWriter payload;
     payload.u8(mode);
-    payload.u8(detail::kFlagExactIPoint);
+    payload.u8(static_cast<std::uint8_t>(
+        detail::kFlagExactIPoint |
+        (mode == detail::kModeEdgebreaker ? detail::kFlagCompactV11 : 0u)));
     payload.u8(static_cast<std::uint8_t>(KRISITE_COORD_BITS));
     payload.varint(qpts.size());
     payload.varint(compact_t.size());
@@ -1093,6 +1147,7 @@ inline EncodeResult encode_exact_trimesh(const mesh::TriMesh& mesh, bool use_edg
         if (!detail::encode_integer_mesh_edgebreaker(qpts, compact_t, mhe, payload, res.stats)) {
             payload.buf.resize(snap_sz);
             payload.buf[0] = detail::kModeIndexed;
+            payload.buf[1] &= static_cast<std::uint8_t>(~detail::kFlagCompactV11);
             res.stats.op_counts = {};
             detail::encode_integer_mesh_indexed(qpts, compact_t, payload, res.stats);
         }
@@ -1143,7 +1198,8 @@ inline DecodeExactResult decode_exact_trimesh(const std::uint8_t* data, std::siz
     bool ok = false;
     if (mode == detail::kModeEdgebreaker) {
         ok = detail::decode_integer_mesh_edgebreaker(
-            r, static_cast<std::size_t>(nv), static_cast<std::size_t>(nf), qpts, tris, res.stats);
+            r, static_cast<std::size_t>(nv), static_cast<std::size_t>(nf), qpts, tris, res.stats,
+            (flags & detail::kFlagCompactV11) != 0);
     } else if (mode == detail::kModeIndexed) {
         ok = detail::decode_integer_mesh_indexed(
             r, static_cast<std::size_t>(nv), static_cast<std::size_t>(nf), qpts, tris, res.stats);

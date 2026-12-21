@@ -14,7 +14,7 @@ import sys
 from pathlib import Path
 from typing import Iterable, List, Optional, Sequence, Tuple, Union
 
-__version__ = "0.6.1"
+__version__ = "0.6.2"
 
 OP_UNION = 0
 OP_INTERSECTION = 1

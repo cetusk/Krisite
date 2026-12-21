@@ -66,7 +66,9 @@ namespace router_detail {
 /// 1 三角形あたりの異ソース AABB 重なり度合いを計測し、極端密集（DenseLeaf 等）を検出する。
 inline BoolEngine choose_engine_probe(const std::vector<mesh::TriMesh>& sources,
                                       const AutoBoolOptions& opt, std::size_t* out_max_ov,
-                                      double* out_ov_ratio) {
+                                      double* out_ov_ratio,
+                                      std::vector<std::vector<octree::Aabb>>* out_aabbs = nullptr,
+                                      std::vector<detail::TriAabbBvh>* out_bvhs = nullptr) {
     if (opt.engine != BoolEngine::Auto) return opt.engine;
     const std::size_t n_src = sources.size();
     std::size_t total_tris = 0;
@@ -128,6 +130,8 @@ inline BoolEngine choose_engine_probe(const std::vector<mesh::TriMesh>& sources,
     if (out_max_ov) *out_max_ov = max_ov;
     if (out_ov_ratio) *out_ov_ratio = ratio;
 
+    if (out_aabbs) *out_aabbs = std::move(aabbs);
+    if (out_bvhs) *out_bvhs = std::move(bvhs);
     if (max_ov > opt.max_colliders_per_tri_localized && ratio >= opt.max_dense_ratio_localized) {
         return BoolEngine::Octree;
     }
@@ -145,8 +149,10 @@ inline SoupMesh boolean_mesh_auto(const mesh::TriMesh& A, const mesh::TriMesh& B
     AutoBoolStats st{};
 
     const std::vector<mesh::TriMesh> srcs = {A, B};
-    st.chosen_engine = router_detail::choose_engine_probe(srcs, opt, &st.sampled_max_overlaps,
-                                                          &st.sampled_overlap_ratio);
+    std::vector<std::vector<octree::Aabb>> probe_aabbs;
+    std::vector<detail::TriAabbBvh> probe_bvhs;
+    st.chosen_engine = router_detail::choose_engine_probe(
+        srcs, opt, &st.sampled_max_overlaps, &st.sampled_overlap_ratio, &probe_aabbs, &probe_bvhs);
     st.ms_route = std::chrono::duration<double, std::milli>(Clock::now() - t0).count();
 
     SoupMesh out;
@@ -158,6 +164,10 @@ inline SoupMesh boolean_mesh_auto(const mesh::TriMesh& A, const mesh::TriMesh& B
         lo.ray_index = opt.ray_index;
         lo.use_gpu = opt.use_gpu;
         lo.gpu_min_tris = opt.gpu_min_tris;
+        if (probe_aabbs.size() == 2 && probe_bvhs.size() == 2) {
+            lo.pre_aabbs = &probe_aabbs;
+            lo.pre_bvhs = &probe_bvhs;
+        }
         out = localized_boolean_mesh(A, B, op, nsi_a, nsi_b, lo, &st.localized);
     } else {
         FromMeshOptions fopt;

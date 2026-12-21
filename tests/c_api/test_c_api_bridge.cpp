@@ -22,7 +22,7 @@ static krisite_mesh_t* make_box(double x0, double y0, double z0, double x1, doub
 }
 
 int main() {
-    if (std::strcmp(krisite_version(), "0.6.1") != 0) return 1;
+    if (std::strcmp(krisite_version(), "0.6.2") != 0) return 1;
     if (krisite_coord_bits() != KRISITE_COORD_BITS) return 2;
 
     krisite_mesh_t* a = make_box(0.0, 0.0, 0.0, 2.0, 2.0, 2.0);
