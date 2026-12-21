@@ -310,7 +310,7 @@ inline std::string write_stl_ascii(const ddg::SurfaceMesh& mesh) {
     std::string out;
     out.reserve(mesh.triangles.size() * 190u + 64u);
     out += "solid krisite\n";
-    char buf[256];
+    char buf[384];
     for (const auto& t : mesh.triangles) {
         const geom::Vec3d& a = mesh.vertices[t[0]];
         const geom::Vec3d& b = mesh.vertices[t[1]];
