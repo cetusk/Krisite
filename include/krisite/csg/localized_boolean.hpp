@@ -21,6 +21,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <map>
+#include <optional>
 #include <thread>
 #include <unordered_map>
 #include <utility>
@@ -56,6 +57,7 @@ struct LocalizedOptions {
     std::size_t gpu_min_tris = 2048;
     const std::vector<std::vector<octree::Aabb>>* pre_aabbs = nullptr;
     const std::vector<detail::TriAabbBvh>* pre_bvhs = nullptr;
+    par::ThreadPool* pre_pool = nullptr;
 };
 
 struct LocalizedStats {
@@ -80,10 +82,20 @@ struct LocalizedStats {
 
 /// 複数の世代 0 整数メッシュ `sources` と任意指示関数 `indicator` に対する
 /// 衝突局所化厳密ブール演算（単一パスで 2 項・n 項・連鎖式 `(A ∪ B) \ C` を直接評価）。
-inline SoupMesh localized_boolean_nary(const std::vector<mesh::TriMesh>& sources,
-                                       const std::vector<std::uint8_t>& nsi,
-                                       const Indicator& indicator, const LocalizedOptions& opt = {},
-                                       LocalizedStats* stats = nullptr) {
+namespace loc_detail {
+struct TriMeshPtrView {
+    const std::vector<const mesh::TriMesh*>& ptrs;
+    std::size_t size() const noexcept { return ptrs.size(); }
+    const mesh::TriMesh& operator[](std::size_t i) const noexcept { return *ptrs[i]; }
+};
+}  // namespace loc_detail
+
+inline SoupMesh localized_boolean_nary_ptrs(const std::vector<const mesh::TriMesh*>& source_ptrs,
+                                            const std::vector<std::uint8_t>& nsi,
+                                            const Indicator& indicator,
+                                            const LocalizedOptions& opt = {},
+                                            LocalizedStats* stats = nullptr) {
+    const loc_detail::TriMeshPtrView sources{source_ptrs};
     using Clock = std::chrono::steady_clock;
     const auto t_enter = Clock::now();
     auto t_stage = t_enter;
@@ -122,7 +134,13 @@ inline SoupMesh localized_boolean_nary(const std::vector<mesh::TriMesh>& sources
             static_cast<unsigned>(std::max<std::size_t>(2, total_tris / 1024));
         if (nthreads > max_useful) nthreads = max_useful;
     }
-    par::ThreadPool pool(nthreads);
+    std::optional<par::ThreadPool> own_pool;
+    par::ThreadPool* pool_ptr = opt.pre_pool;
+    if (pool_ptr == nullptr) {
+        own_pool.emplace(nthreads);
+        pool_ptr = &(*own_pool);
+    }
+    par::ThreadPool& pool = *pool_ptr;
     st.input_tris = total_tris;
     if (total_tris == 0) {
         if (stats) *stats = st;
@@ -1377,30 +1395,76 @@ inline SoupMesh localized_boolean_nary(const std::vector<mesh::TriMesh>& sources
     // ---- 5. 大域頂点重複排除 & 閉 2-多様体接触分裂（split_contacts）----
     std::size_t est_tris = untouched_emit.size();
     for (const auto& pv : plane_emits) est_tris += pv.size();
+    out.vertices.reserve(est_tris / 2 + 64);
     out.triangles.reserve(est_tris);
     out.tri_src.reserve(est_tris);
     out.tri_tag.reserve(est_tris);
     std::vector<geom::PlaneD> tri_normal;
     tri_normal.reserve(est_tris);
 
-    // 厳密頂点索引: (a) 整数 IPoint 高速ハッシュ + (b) 一般 HPointD 1/64 量子化 3^3 近傍 +
-    // hpoint_eq
-    struct IPointHash {
-        std::size_t operator()(const geom::IPoint& p) const noexcept {
+    // 厳密頂点索引: (a) 整数 IPoint 高速フラット開番地ハッシュ + (b) 一般 HPointD 1/64 量子化
+    struct FlatIPointMap {
+        enum : std::uint32_t { kEmpty = 0xFFFFFFFFu };
+        struct Slot {
+            geom::IPoint key{0, 0, 0};
+            std::uint32_t val = kEmpty;
+        };
+        std::vector<Slot> tab;
+        std::size_t mask = 0;
+        std::size_t count = 0;
+
+        static std::size_t hash_ip(const geom::IPoint& p) noexcept {
             std::uint64_t h = static_cast<std::uint64_t>(p.x) * 0x9E3779B97F4A7C15ULL;
             h ^= static_cast<std::uint64_t>(p.y) * 0xBF58476D1CE4E5B9ULL;
             h ^= static_cast<std::uint64_t>(p.z) * 0x94D049BB133111EBULL;
             return static_cast<std::size_t>(h ^ (h >> 30));
         }
-    };
-    struct IPointEq {
-        bool operator()(const geom::IPoint& a, const geom::IPoint& b) const noexcept {
-            return a.x == b.x && a.y == b.y && a.z == b.z;
+
+        void reserve(std::size_t expected) {
+            std::size_t cap = 64;
+            while (cap < expected * 2) cap <<= 1;
+            if (cap <= tab.size()) return;
+            std::vector<Slot> old = std::move(tab);
+            tab.assign(cap, Slot{});
+            mask = cap - 1;
+            count = 0;
+            for (const Slot& s : old) {
+                if (s.val != kEmpty) emplace(s.key, s.val);
+            }
+        }
+
+        std::uint32_t find_val(const geom::IPoint& k) const noexcept {
+            if (tab.empty()) return kEmpty;
+            std::size_t idx = hash_ip(k) & mask;
+            while (true) {
+                const Slot& s = tab[idx];
+                if (s.val == kEmpty) return kEmpty;
+                if (s.key.x == k.x && s.key.y == k.y && s.key.z == k.z) return s.val;
+                idx = (idx + 1) & mask;
+            }
+        }
+
+        void emplace(const geom::IPoint& k, std::uint32_t v) {
+            if ((count + 1) * 2 > tab.size()) {
+                reserve(std::max<std::size_t>(32, tab.size()));
+            }
+            std::size_t idx = hash_ip(k) & mask;
+            while (true) {
+                Slot& s = tab[idx];
+                if (s.val == kEmpty) {
+                    s.key = k;
+                    s.val = v;
+                    ++count;
+                    return;
+                }
+                if (s.key.x == k.x && s.key.y == k.y && s.key.z == k.z) return;
+                idx = (idx + 1) & mask;
+            }
         }
     };
-    std::unordered_map<geom::IPoint, std::uint32_t, IPointHash, IPointEq> ip_map;
+    FlatIPointMap ip_map;
     std::unordered_map<std::int64_t, std::vector<std::uint32_t>> hp_grid;
-    ip_map.reserve(est_tris);
+    ip_map.reserve(est_tris / 2 + 64);
 
     auto cell_key = [](std::int64_t qx, std::int64_t qy, std::int64_t qz) noexcept {
         std::uint64_t h = static_cast<std::uint64_t>(qx) * 0x9E3779B97F4A7C15ULL;
@@ -1412,21 +1476,23 @@ inline SoupMesh localized_boolean_nary(const std::vector<mesh::TriMesh>& sources
     auto intern_global = [&](const geom::HPointD& h_in, bool is_ip,
                              const geom::IPoint& ip) -> std::uint32_t {
         if (is_ip) {
-            const auto it = ip_map.find(ip);
-            if (it != ip_map.end()) return it->second;
+            const std::uint32_t hit = ip_map.find_val(ip);
+            if (hit != FlatIPointMap::kEmpty) return hit;
             const geom::HPointD h = geom::to_homogeneous(ip);
-            const std::int64_t qx = static_cast<std::int64_t>(ip.x) * 64;
-            const std::int64_t qy = static_cast<std::int64_t>(ip.y) * 64;
-            const std::int64_t qz = static_cast<std::int64_t>(ip.z) * 64;
-            for (int dx = -1; dx <= 1; ++dx) {
-                for (int dy = -1; dy <= 1; ++dy) {
-                    for (int dz = -1; dz <= 1; ++dz) {
-                        const auto gi = hp_grid.find(cell_key(qx + dx, qy + dy, qz + dz));
-                        if (gi == hp_grid.end()) continue;
-                        for (std::uint32_t id : gi->second) {
-                            if (detail::hpoint_eq(out.vertices[id], h)) {
-                                ip_map.emplace(ip, id);
-                                return id;
+            if (!hp_grid.empty()) {
+                const std::int64_t qx = static_cast<std::int64_t>(ip.x) * 64;
+                const std::int64_t qy = static_cast<std::int64_t>(ip.y) * 64;
+                const std::int64_t qz = static_cast<std::int64_t>(ip.z) * 64;
+                for (int dx = -1; dx <= 1; ++dx) {
+                    for (int dy = -1; dy <= 1; ++dy) {
+                        for (int dz = -1; dz <= 1; ++dz) {
+                            const auto gi = hp_grid.find(cell_key(qx + dx, qy + dy, qz + dz));
+                            if (gi == hp_grid.end()) continue;
+                            for (std::uint32_t id : gi->second) {
+                                if (detail::hpoint_eq(out.vertices[id], h)) {
+                                    ip_map.emplace(ip, id);
+                                    return id;
+                                }
                             }
                         }
                     }
@@ -1450,9 +1516,9 @@ inline SoupMesh localized_boolean_nary(const std::vector<mesh::TriMesh>& sources
             std::abs(rz) <= static_cast<double>(kCoordMax)) {
             const geom::IPoint cand{static_cast<std::int32_t>(rx), static_cast<std::int32_t>(ry),
                                     static_cast<std::int32_t>(rz)};
-            const auto it = ip_map.find(cand);
-            if (it != ip_map.end() && detail::hpoint_eq(out.vertices[it->second], h)) {
-                return it->second;
+            const std::uint32_t hit = ip_map.find_val(cand);
+            if (hit != FlatIPointMap::kEmpty && detail::hpoint_eq(out.vertices[hit], h)) {
+                return hit;
             }
         }
         const std::int64_t qx = static_cast<std::int64_t>(std::floor(x * 64.0));
@@ -1497,9 +1563,9 @@ inline SoupMesh localized_boolean_nary(const std::vector<mesh::TriMesh>& sources
         std::uint32_t& cached = src_vmap[s][lvid];
         if (cached != 0xFFFFFFFFu) return cached;
         const geom::IPoint& ip = sources[s].vertices[lvid];
-        const auto it = ip_map.find(ip);
-        if (it != ip_map.end()) {
-            cached = it->second;
+        const std::uint32_t hit = ip_map.find_val(ip);
+        if (hit != FlatIPointMap::kEmpty) {
+            cached = hit;
             return cached;
         }
         const auto id = static_cast<std::uint32_t>(out.vertices.size());
@@ -1553,12 +1619,24 @@ inline SoupMesh localized_boolean_nary(const std::vector<mesh::TriMesh>& sources
     return out;
 }
 
-/// 2 項整数メッシュ向け 衝突局所化厳密ブール演算（`TriMesh × TriMesh → SoupMesh`）。
+/// 複数の世代 0 整数メッシュ `sources` と任意指示関数 `indicator` に対する
+/// 衝突局所化厳密ブール演算（コピーなしポインタ版への薄いラッパ）。
+inline SoupMesh localized_boolean_nary(const std::vector<mesh::TriMesh>& sources,
+                                       const std::vector<std::uint8_t>& nsi,
+                                       const Indicator& indicator, const LocalizedOptions& opt = {},
+                                       LocalizedStats* stats = nullptr) {
+    std::vector<const mesh::TriMesh*> ptrs;
+    ptrs.reserve(sources.size());
+    for (const auto& m : sources) ptrs.push_back(&m);
+    return localized_boolean_nary_ptrs(ptrs, nsi, indicator, opt, stats);
+}
+
+/// 2 項整数メッシュ向け 衝突局所化厳密ブール演算（`TriMesh × TriMesh → SoupMesh`、ゼロコピー）。
 inline SoupMesh localized_boolean_mesh(const mesh::TriMesh& A, const mesh::TriMesh& B, BoolOp op,
                                        bool nsi_a = false, bool nsi_b = false,
                                        const LocalizedOptions& opt = {},
                                        LocalizedStats* stats = nullptr) {
-    const std::vector<mesh::TriMesh> srcs = {A, B};
+    const std::vector<const mesh::TriMesh*> srcs = {&A, &B};
     const std::vector<std::uint8_t> nsi = {static_cast<std::uint8_t>(nsi_a ? 1u : 0u),
                                            static_cast<std::uint8_t>(nsi_b ? 1u : 0u)};
     Indicator ia, ib;
@@ -1568,7 +1646,7 @@ inline SoupMesh localized_boolean_mesh(const mesh::TriMesh& A, const mesh::TriMe
                         : (op == BoolOp::Intersection) ? Compose::Intersection
                                                        : Compose::Difference;
     const Indicator ind = compose(ia, ib, 1u, how);
-    return localized_boolean_nary(srcs, nsi, ind, opt, stats);
+    return localized_boolean_nary_ptrs(srcs, nsi, ind, opt, stats);
 }
 
 }  // namespace krisite::csg

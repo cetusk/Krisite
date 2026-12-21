@@ -3744,21 +3744,111 @@ KRI_EXPORT void kri_demo_run_geolab(int sub, double p1, double p2, int p3) {
                       studio::g_tet_cache.total_volume, studio::g_tet_min_dih,
                       studio::g_tet_slivers, vis.triangles.size());
     } else {
-        // 10e: Polyhedral Edge Chamfer Bevel & Rolling-Ball Fillet (Phase 19)
-        const double radius = std::clamp(p1, 0.04, 0.44);
+        // 10e: General Non-Convex & Variable-Radius CAD Bevel / Rolling-Ball Fillet (v0.6.4)
+        // p2 preset: 0=Cube, 1=L-Bracket (All), 2=L-Bracket (Concave), 3=L-Bracket (Var-R),
+        //            4=Hollow Frame (Genus-1, chi=0)
+        const double radius = std::clamp(p1, 0.04, 0.36);
+        const int preset = std::clamp(static_cast<int>(std::lround(p2)), 0, 4);
         const int segs = std::clamp(p3, 1, 6);
-        const ddg::SurfaceMesh box = make_box(1.7, 1.7, 1.7);
+
+        auto make_extruded_x = [](const std::vector<std::array<double, 2>>& outer,
+                                  const std::vector<std::array<double, 2>>& hole,
+                                  double hx) -> ddg::SurfaceMesh {
+            ddg::SurfaceMesh sm;
+            const std::size_t no = outer.size();
+            const std::size_t nh = hole.size();
+            for (const auto& p : outer) sm.vertices.push_back({hx, p[0], p[1]});
+            for (const auto& p : outer) sm.vertices.push_back({-hx, p[0], p[1]});
+            const std::size_t hf0 = sm.vertices.size();
+            for (const auto& p : hole) sm.vertices.push_back({hx, p[0], p[1]});
+            const std::size_t hb0 = sm.vertices.size();
+            for (const auto& p : hole) sm.vertices.push_back({-hx, p[0], p[1]});
+            for (std::size_t i = 0; i < no; ++i) {
+                const auto i1 = static_cast<std::uint32_t>((i + 1) % no);
+                const auto f0 = static_cast<std::uint32_t>(i);
+                const auto b0 = static_cast<std::uint32_t>(no + i);
+                const auto b1 = static_cast<std::uint32_t>(no + i1);
+                sm.triangles.push_back({f0, b0, b1});
+                sm.triangles.push_back({f0, b1, i1});
+            }
+            for (std::size_t i = 0; i < nh; ++i) {
+                const auto i1 = static_cast<std::uint32_t>((i + 1) % nh);
+                const auto f0 = static_cast<std::uint32_t>(hf0 + i);
+                const auto f1 = static_cast<std::uint32_t>(hf0 + i1);
+                const auto b0 = static_cast<std::uint32_t>(hb0 + i);
+                const auto b1 = static_cast<std::uint32_t>(hb0 + i1);
+                sm.triangles.push_back({f0, b0, b1});
+                sm.triangles.push_back({f0, b1, f1});
+            }
+            std::vector<std::uint32_t> f_ids, b_ids;
+            std::vector<cad::fillet_detail::Vec2d> f_pts, b_pts;
+            for (std::size_t i = 0; i < no; ++i) {
+                f_ids.push_back(static_cast<std::uint32_t>(i));
+                f_pts.push_back({outer[i][0], outer[i][1]});
+                b_ids.push_back(static_cast<std::uint32_t>(no + i));
+                b_pts.push_back({outer[i][0], outer[i][1]});
+            }
+            if (nh >= 3) {
+                std::vector<std::vector<std::uint32_t>> fh(1), bh(1);
+                std::vector<std::vector<cad::fillet_detail::Vec2d>> fhp(1), bhp(1);
+                for (std::size_t i = 0; i < nh; ++i) {
+                    fh[0].push_back(static_cast<std::uint32_t>(hf0 + i));
+                    fhp[0].push_back({hole[i][0], hole[i][1]});
+                    bh[0].push_back(static_cast<std::uint32_t>(hb0 + i));
+                    bhp[0].push_back({hole[i][0], hole[i][1]});
+                }
+                cad::fillet_detail::splice_holes_2d(f_ids, f_pts, fh, fhp);
+                cad::fillet_detail::splice_holes_2d(b_ids, b_pts, bh, bhp);
+            }
+            std::vector<std::array<std::uint32_t, 3>> ft, bt;
+            cad::fillet_detail::triangulate_polygon_2d(f_ids, f_pts, ft);
+            cad::fillet_detail::triangulate_polygon_2d(b_ids, b_pts, bt);
+            for (const auto& t : ft) sm.triangles.push_back(t);
+            for (const auto& t : bt) sm.triangles.push_back({t[0], t[2], t[1]});
+            return sm;
+        };
+
+        ddg::SurfaceMesh base;
         cad::BevelOptions bopt;
         bopt.radius = radius;
         bopt.segments = segs;
         bopt.sharp_angle_deg = 30.0;
         bopt.round_corners = true;
-        const auto br = cad::bevel_polyhedron(box, bopt);
+        if (preset == 0) {
+            base = make_box(1.7, 1.7, 1.7);
+        } else if (preset == 4) {
+            base =
+                make_extruded_x({{-1.05, -1.05}, {1.05, -1.05}, {1.05, 1.05}, {-1.05, 1.05}},
+                                {{-0.45, -0.45}, {-0.45, 0.45}, {0.45, 0.45}, {0.45, -0.45}}, 0.55);
+            bopt.radius = std::min(radius, 0.18);
+        } else {
+            base = make_extruded_x({{-0.95, -0.95},
+                                    {0.95, -0.95},
+                                    {0.95, -0.05},
+                                    {-0.05, -0.05},
+                                    {-0.05, 0.95},
+                                    {-0.95, 0.95}},
+                                   {}, 0.85);
+            if (preset == 2) {
+                bopt.bevel_convex = false;
+                bopt.bevel_concave = true;
+            } else if (preset == 3) {
+                bopt.variable_radius = true;
+                bopt.radius = std::max(0.04, radius * 0.45);
+                bopt.radius_end = std::min(0.32, radius * 1.45);
+                bopt.var_axis = {1.0, 0.0, 0.0};
+            }
+        }
+        const auto br = cad::bevel_mesh(base, bopt);
         const auto& m = br.mesh;
         bool mf = false;
+        std::int64_t chi = 0;
         double vol = 0.0;
         if (!m.triangles.empty()) {
-            mf = mesh::check_topology(m.triangles).ok();
+            const auto topo = mesh::check_topology(m.triangles);
+            mf = topo.ok();
+            chi = static_cast<std::int64_t>(topo.v) - static_cast<std::int64_t>(topo.e) +
+                  static_cast<std::int64_t>(topo.f);
             for (const auto& t : m.triangles) {
                 const auto& a = m.vertices[t[0]];
                 const auto& b = m.vertices[t[1]];
@@ -3796,12 +3886,13 @@ KRI_EXPORT void kri_demo_run_geolab(int sub, double p1, double p2, int p3) {
         emit_flat_surface(m, trgb, true);
         const double ms = std::chrono::duration<double, std::milli>(Clock::now() - t0).count();
         std::snprintf(jb, sizeof(jb),
-                      "{\"mode\":\"geolab\",\"sub\":4,\"compute_ms\":%.2f,"
+                      "{\"mode\":\"geolab\",\"sub\":4,\"preset\":%d,\"compute_ms\":%.2f,"
                       "\"radius\":%.3f,\"segments\":%d,\"vertices\":%zu,"
-                      "\"triangles\":%zu,\"volume\":%.4f,\"manifold\":%d,"
-                      "\"beveled_edges\":%zu}",
-                      ms, radius, segs, m.vertices.size(), m.triangles.size(), vol, mf ? 1 : 0,
-                      br.sharp_edges_beveled);
+                      "\"triangles\":%zu,\"volume\":%.4f,\"manifold\":%d,\"chi\":%lld,"
+                      "\"beveled_edges\":%zu,\"convex_edges\":%zu,\"concave_edges\":%zu}",
+                      preset, ms, radius, segs, m.vertices.size(), m.triangles.size(), vol,
+                      mf ? 1 : 0, static_cast<long long>(chi), br.sharp_edges_beveled,
+                      br.convex_edges_beveled, br.concave_edges_beveled);
     }
     g_buf.stats_json = jb;
 }

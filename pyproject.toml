@@ -4,8 +4,8 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "krisite"
-version = "0.6.3"
-description = "Zero-dependency exact 3D computational geometry, Boolean CSG, repair, QEM, Exact SDF & KRS mesh codec"
+version = "0.6.4"
+description = "Zero-dependency exact 3D computational geometry, Boolean CSG, repair, QEM, Exact SDF, CAD Fillet & KRS mesh codec"
 readme = "README_en.md"
 license = { text = "MIT" }
 requires-python = ">=3.8"
@@ -20,6 +20,8 @@ keywords = [
     "rans",
     "sdf",
     "qem",
+    "cad",
+    "fillet",
 ]
 classifiers = [
     "Development Status :: 4 - Beta",
@@ -40,3 +42,21 @@ Issues = "https://github.com/cetusk/Krisite/issues"
 
 [project.scripts]
 krisite = "krisite.__main__:main"
+
+[tool.cibuildwheel]
+# Because Krisite ships a pure C11 ABI shared library loaded via ctypes,
+# one py3-none-<platform> build per OS/arch covers all Python 3.8+ versions.
+build = "cp312-*"
+skip = "*-musllinux_* *i686 *win32"
+build-verbosity = 1
+test-command = "python -c \"import krisite; assert krisite.version() == '0.6.4'; m = krisite.Mesh.box(2.0); b = m.bevel(0.15, segments=3); assert b.is_manifold and b.euler_characteristic == 2; d = m.difference(krisite.Mesh.box(1.0), assume_nsi=True); assert d.is_manifold\""
+
+[tool.cibuildwheel.linux]
+manylinux-x86_64-image = "manylinux_2_28"
+before-all = "yum install -y cmake ninja-build || dnf install -y cmake ninja-build || true"
+
+[tool.cibuildwheel.macos]
+archs = ["arm64", "x86_64"]
+
+[tool.cibuildwheel.windows]
+archs = ["AMD64"]

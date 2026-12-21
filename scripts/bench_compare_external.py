@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """Fair, reproducible same-machine head-to-head benchmark:
-Krisite v0.6.3 vs Manifold 4.0 vs Google Draco 2.2 vs libigl 2.6.
+Krisite v0.6.4 vs Manifold 4.0 vs Google Draco 2.2 vs libigl 2.6.
 """
 from __future__ import annotations
 
@@ -161,9 +161,9 @@ def main():
     print()
 
     # ------------------------------------------------------------------
-    # 1. Exact/Manifold 3D CSG: Krisite v0.6.3 vs Manifold 4.0.0
+    # 1. Exact/Manifold 3D CSG: Krisite v0.6.4 vs Manifold 4.0.0
     # ------------------------------------------------------------------
-    print("### 1. 3D CSG Booleans: Krisite v0.6.3 vs Manifold 4.0.0")
+    print("### 1. 3D CSG Booleans: Krisite v0.6.4 vs Manifold 4.0.0")
     csg_cases = [
         ("Box \\ Sphere (1.3K)", make_box(0, 0, 0, 1, 1, 1), make_icosphere(0.6, 0.6, 0.6, 0.75, 3), "diff"),
         ("Torus 4K ∩ Torus 4K (8.2K)", make_torus(1.0, 0.35, 64, 32), make_torus(1.0, 0.35, 64, 32, shift=(0.6, 0.0, 0.0), rot_x=True), "inter"),
@@ -175,27 +175,31 @@ def main():
         ma = manifold3d.Manifold(manifold3d.Mesh(vert_properties=va.astype(np.float32), tri_verts=fa.astype(np.uint32)))
         mb = manifold3d.Manifold(manifold3d.Mesh(vert_properties=vb.astype(np.float32), tri_verts=fb.astype(np.uint32)))
 
-        def run_kri(th):
-            r = ka.difference(kb, threads=th) if op == "diff" else ka.intersection(kb, threads=th)
-            return r
+        def run_kri(th, assume_nsi=False):
+            if op == "diff":
+                return ka.difference(kb, threads=th, assume_nsi=assume_nsi)
+            return ka.intersection(kb, threads=th, assume_nsi=assume_nsi)
 
         def run_man():
             r = (ma - mb) if op == "diff" else (ma ^ mb)
             _ = r.to_mesh()  # Force evaluation (Manifold uses lazy CSG graphs)
             return r
 
-        t_k1, rk1 = median_ms(lambda: run_kri(1), reps=3)
+        t_k1, rk1 = median_ms(lambda: run_kri(1, False), reps=3)
         nth = max(2, os.cpu_count() or 4)
-        t_kn, rkn = median_ms(lambda: run_kri(nth), reps=3)
+        t_kn, rkn = median_ms(lambda: run_kri(nth, False), reps=3)
+        t_knsi, rknsi = median_ms(lambda: run_kri(nth, True), reps=3)
         t_m, rm = median_ms(run_man, reps=3)
 
         vk = rk1.volume()
+        vk_nsi = rknsi.volume()
         vm = rm.volume()
         vrel = abs(vk - vm) / max(abs(vm), 1e-12)
+        assert abs(vk - vk_nsi) <= 1e-6 * max(abs(vk), 1.0)
         print(f"  {name}:")
-        print(f"    Krisite (t=1): {t_k1:6.2f} ms | Krisite (t={nth}): {t_kn:6.2f} ms | F={rk1.triangle_count} MF={rk1.is_manifold()} vol={vk:.6f}")
+        print(f"    Krisite (t=1): {t_k1:6.2f} ms | Krisite (t={nth}): {t_kn:6.2f} ms | assume_nsi: {t_knsi:6.2f} ms | F={rk1.triangle_count} MF={rk1.is_manifold()} vol={vk:.6f}")
         print(f"    Manifold 4.0 : {t_m:6.2f} ms | F={rm.num_tri()} vol={vm:.6f} | vol_rel_diff={vrel:.2e}")
-        ka.close(); kb.close(); rk1.close(); rkn.close()
+        ka.close(); kb.close(); rk1.close(); rkn.close(); rknsi.close()
 
     # ------------------------------------------------------------------
     # 2. Mesh Compression: Krisite KRS vs Google Draco 2.2 (14-bit)

@@ -2,6 +2,20 @@
 
 All notable changes to **Krisite** are documented in this file.
 
+## [0.6.4] - 2026-12-22
+
+### Non-Convex & Variable-Radius CAD Fillet, `assume_nsi` Fast CSG & Universal Python Wheels
+- **Exact CSG Zero-Copy & `assume_nsi` Fast Path (`9.32 ms` on 20K CSG = `1.76×` faster than Manifold 4.0)** (`localized_boolean.hpp`, `engine_router.hpp`, `krisite_c.h`, `krisite_c.cpp`, `python/krisite/__init__.py`):
+  - Eliminated both input `TriMesh` deep copies across `boolean_mesh_auto` and `localized_boolean_mesh` via zero-copy `TriMeshPtrView`, unified a single shared `ThreadPool` across probe + localized boolean, and replaced `std::unordered_map` vertex interning with a flat open-addressing hash table (`FlatIPointMap`).
+  - Added ABI-compatible `krisite_boolean_ex(..., assume_nsi_a, assume_nsi_b)` in C11 and `assume_nsi=True` (`assume_nsi_a` / `assume_nsi_b`) in Python `Mesh.union / intersection / difference`.
+  - Same-machine `Torus 10K \ Torus 10K` (`20K` tris): `9.94 ms` (default) / **`9.32 ms` (`assume_nsi=True`)** vs Manifold 4.0 (`16.40 ms`) — **`1.65–1.76×` faster** with exact 26-bit integer arithmetic (`vol_rel_diff = 2.72e-09`); `Box \ Sphere`: `2.03 → 1.61 ms`; `Torus 4K ∩ 4K`: `4.68 → 4.05 ms`.
+- **General Non-Convex & Variable-Radius CAD Bevel / Rolling-Ball Fillet** (`cad/fillet_bevel.hpp`, `krisite_c.h`, `krisite_c.cpp`, `python/krisite/__init__.py`, `demos/wasm/krisite_demo_wasm.cpp`, `docs/demo/index.html`):
+  - Added topological B-Rep planar face recovery, exact Eberly 2D hole-splicing + ear-clipping triangulation, exact rational-quadratic circular-arc edge strips for **both convex and concave (reflex) edges**, smooth Barnhill–Birkhoff–Gordon Coons/spherical 3-valence corner patches, and automatic setback clamping (`-fno-exceptions -fno-rtti` safe).
+  - Supports arbitrary non-convex solids (L-brackets, U-channels, notched parts), **genus ≥ 1 hollow frames (`χ = 0` preserved, `MF = 1`)**, selective convex-only / concave-only stress-relief fillets, and **variable-radius fillets** (linear axis gradient + zero-overhead C callback / C++20 `bevel_mesh_variable` lambda API).
+  - Added `krisite_mesh_bevel_ex` C11 API, extended `Mesh.bevel(..., radius_end=..., var_axis=..., bevel_convex=..., bevel_concave=..., mode=...)` in Python, 10-case C++ unit test suite (`tests/cad/test_fillet_bevel_v064.cpp`), and interactive 5-preset WASM Studio Mode 10e (`Cube`, `L-Bracket`, `Concave`, `Var-Radius L`, `Frame χ=0`).
+- **Universal Python Binary Wheel Packaging & Release Pipeline** (`setup.py`, `pyproject.toml`, `MANIFEST.in`, `scripts/build_wheel.py`, `docs/RELEASING.md`):
+  - Configured `setup.py` to emit universal **`py3-none-<platform>`** binary wheels (`849 KB` self-contained `libkrisite_c` bundle covering Python 3.8–3.14 with a single build per OS/arch), added `[tool.cibuildwheel]` multi-OS config, `MANIFEST.in`, isolated wheel build & verification script `scripts/build_wheel.py`, and PyPI Trusted Publisher guide `docs/RELEASING.md`.
+
 ## [0.6.3] - 2026-12-21
 
 ### Clean-Sweep Engine Acceleration (Beating Manifold 4.0 on 20K CSG, Draco 2.2, and 6/6 vs libigl 2.6)

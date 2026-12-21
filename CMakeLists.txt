@@ -2,7 +2,7 @@
 #
 # Phase 0: 固定幅厳密整数演算と平面ベース述語（docs/SPEC-phase0.md）
 cmake_minimum_required(VERSION 3.20)
-project(Krisite VERSION 0.6.3 LANGUAGES CXX
+project(Krisite VERSION 0.6.4 LANGUAGES CXX
         DESCRIPTION "Exact, plane-based geometry for point clouds and meshes")
 
 # ---- オプション（README.md「CMake オプション」の表）--------------------------
@@ -114,6 +114,9 @@ if(KRISITE_BUILD_C_API)
         CXX_STANDARD_REQUIRED ON
         CXX_VISIBILITY_PRESET hidden
         VISIBILITY_INLINES_HIDDEN ON)
+    if(MSVC)
+        target_compile_options(krisite_c PRIVATE /bigobj)
+    endif()
 endif()
 
 # ---- GMP（テスト専用。ライブラリ本体には絶対にリンクしない）------------------

@@ -23,7 +23,7 @@ def make_box(x0, y0, z0, x1, y1, z1):
 
 class TestKrisitePython(unittest.TestCase):
     def test_version_and_boolean_queries(self):
-        self.assertEqual(krisite.version(), "0.6.3")
+        self.assertEqual(krisite.version(), "0.6.4")
         self.assertEqual(krisite.coord_bits(), 26)
         with make_box(0, 0, 0, 2, 2, 2) as a, make_box(1, 0.5, 0.5, 3, 1.5, 1.5) as b:
             # Fast localized auto path (merge_coplanar=False)
@@ -182,6 +182,36 @@ class TestKrisitePython(unittest.TestCase):
                 qt = sub.tetrahedralize_quality(grid_res=4, iterations=4)
                 self.assertGreater(qt["tets"], 10)
                 self.assertGreater(qt["mean_radius_ratio"], 0.0)
+
+        # v0.6.4: assume_nsi fast CSG path & non-convex / variable-radius CAD fillet
+        with make_box(0, 0, 0, 2, 2, 2) as ca, make_box(0.5, 0.5, 0.5, 2, 2, 2) as cb:
+            with ca.difference(cb) as d0, ca.difference(cb, assume_nsi=True) as d1:
+                self.assertTrue(d1.is_manifold())
+                self.assertAlmostEqual(d0.volume(), d1.volume(), places=4)
+
+        l_verts = [
+            (1, -1, -1), (1, 1, -1), (1, 1, 0), (1, 0, 0), (1, 0, 1), (1, -1, 1),
+            (-1, -1, -1), (-1, 1, -1), (-1, 1, 0), (-1, 0, 0), (-1, 0, 1), (-1, -1, 1),
+        ]
+        l_tris = [
+            (0, 6, 7), (0, 7, 1), (1, 7, 8), (1, 8, 2), (2, 8, 9), (2, 9, 3),
+            (3, 9, 10), (3, 10, 4), (4, 10, 11), (4, 11, 5), (5, 11, 6), (5, 6, 0),
+            (0, 1, 2), (0, 2, 3), (0, 3, 4), (0, 4, 5),
+            (6, 8, 7), (6, 9, 8), (6, 10, 9), (6, 11, 10),
+        ]
+        with krisite.Mesh.from_lists(l_verts, l_tris) as lbr:
+            self.assertTrue(lbr.is_manifold())
+            self.assertAlmostEqual(lbr.volume(), 6.0, places=4)
+            with lbr.bevel(radius=0.14, segments=3) as lb_all:
+                self.assertTrue(lb_all.is_manifold())
+                self.assertEqual(lb_all.euler_characteristic(), 2)
+            with lbr.bevel(radius=0.22, segments=4, bevel_convex=False, bevel_concave=True) as lb_ccv:
+                self.assertTrue(lb_ccv.is_manifold())
+                self.assertEqual(lb_ccv.euler_characteristic(), 2)
+                self.assertGreater(lb_ccv.volume(), 6.0)
+            with lbr.bevel(radius=0.08, radius_end=0.22, var_axis=(1, 0, 0), segments=3) as lb_var:
+                self.assertTrue(lb_var.is_manifold())
+                self.assertEqual(lb_var.euler_characteristic(), 2)
 
 
 if __name__ == "__main__":

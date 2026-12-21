@@ -14,7 +14,7 @@ import sys
 from pathlib import Path
 from typing import Iterable, List, Optional, Sequence, Tuple, Union
 
-__version__ = "0.6.3"
+__version__ = "0.6.4"
 
 OP_UNION = 0
 OP_INTERSECTION = 1
@@ -131,6 +131,15 @@ def _configure_signatures(lib: ctypes.CDLL) -> None:
 
     lib.krisite_boolean.argtypes = [c_void_p, c_void_p, c_int, ctypes.POINTER(BoolOptions)]
     lib.krisite_boolean.restype = c_void_p
+    lib.krisite_boolean_ex.argtypes = [
+        c_void_p,
+        c_void_p,
+        c_int,
+        ctypes.POINTER(BoolOptions),
+        c_int,
+        c_int,
+    ]
+    lib.krisite_boolean_ex.restype = c_void_p
     lib.krisite_clip_plane.argtypes = [
         c_void_p,
         c_double,
@@ -209,6 +218,22 @@ def _configure_signatures(lib: ctypes.CDLL) -> None:
     lib.krisite_mesh_tetrahedralize_quality.restype = c_int
     lib.krisite_mesh_bevel.argtypes = [c_void_p, c_double, c_int, c_double, c_int]
     lib.krisite_mesh_bevel.restype = c_void_p
+    lib.krisite_mesh_bevel_ex.argtypes = [
+        c_void_p,
+        c_double,
+        c_double,
+        c_int,
+        c_double,
+        c_double,
+        c_double,
+        c_int,
+        c_double,
+        c_int,
+        c_int,
+        c_int,
+        c_int,
+    ]
+    lib.krisite_mesh_bevel_ex.restype = c_void_p
 
 
 _LIB: Optional[ctypes.CDLL] = None
@@ -586,15 +611,39 @@ class Mesh:
         segments: int = 3,
         sharp_angle_deg: float = 30.0,
         round_corners: bool = True,
+        *,
+        radius_end: Optional[float] = None,
+        var_axis: Sequence[float] = (0.0, 0.0, 1.0),
+        bevel_convex: bool = True,
+        bevel_concave: bool = True,
+        mode: str = "auto",
     ) -> "Mesh":
-        """Polyhedral edge chamfer bevel (segments=1) or rolling-ball fillet (segments>=2)."""
+        """Polyhedral edge chamfer bevel (segments=1) or rolling-ball fillet (segments>=2).
+
+        Supports convex & non-convex closed polyhedra (L-brackets, U-channels, genus>=1 frames),
+        selective convex/concave edge filtering, and linear variable-radius fillets (radius_end).
+        """
+        mode_map = {"auto": 0, "convex": 1, "general": 2}
+        if mode not in mode_map:
+            raise ValueError(f"mode must be one of {tuple(mode_map)}, got {mode!r}")
+        ax, ay, az = (float(c) for c in var_axis)
+        var_flag = 1 if radius_end is not None else 0
+        r_end = float(radius_end) if radius_end is not None else float(radius)
         return Mesh(
-            _lib().krisite_mesh_bevel(
+            _lib().krisite_mesh_bevel_ex(
                 self._handle,
                 float(radius),
+                r_end,
+                var_flag,
+                ax,
+                ay,
+                az,
                 int(segments),
                 float(sharp_angle_deg),
                 1 if round_corners else 0,
+                1 if bevel_convex else 0,
+                1 if bevel_concave else 0,
+                mode_map[mode],
             )
         )
 
@@ -605,9 +654,19 @@ class Mesh:
         threads: int = 0,
         use_gpu: bool = False,
         merge_coplanar: bool = False,
+        assume_nsi: bool = False,
+        assume_nsi_a: Optional[bool] = None,
+        assume_nsi_b: Optional[bool] = None,
     ) -> "Mesh":
         opt = BoolOptions(int(threads), int(use_gpu), int(merge_coplanar))
-        handle = _lib().krisite_boolean(self._handle, other._handle, op, ctypes.byref(opt))
+        nsi_a = bool(assume_nsi if assume_nsi_a is None else assume_nsi_a)
+        nsi_b = bool(assume_nsi if assume_nsi_b is None else assume_nsi_b)
+        if nsi_a or nsi_b:
+            handle = _lib().krisite_boolean_ex(
+                self._handle, other._handle, op, ctypes.byref(opt), int(nsi_a), int(nsi_b)
+            )
+        else:
+            handle = _lib().krisite_boolean(self._handle, other._handle, op, ctypes.byref(opt))
         return Mesh(handle)
 
     def union(self, other: "Mesh", **kwargs: object) -> "Mesh":

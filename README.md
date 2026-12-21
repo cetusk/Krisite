@@ -14,7 +14,7 @@
 **Krisite** は、外部依存ゼロ・MIT ライセンスの **C++20 ヘッダオンリー 3D 計算幾何エンジン** です。
 平面の側・向き・交差判定を **固定幅の厳密整数演算** で完結させ、浮動小数点誤差や許容誤差（epsilon）による破綻を原理的に排除します。
 
-現在は **`v0.6.3`**（**Phase 0–20 完了・全 30 モジュール・Lean 4.37.0 全 37/37 定理機械証明済・全 CI 緑**）を正式リリース済みです。
+現在は **`v0.6.4`**（**Phase 0–20 完了・全 30 モジュール・Lean 4.37.0 全 37/37 定理機械証明済・全 28 CI 緑**）を正式リリース済みです。
 
 > **Live Browser Studio（ゼロインストール WASM + WebGL2・10 モード）**: https://cetusk.github.io/Krisite/demo/
 > 厳密 CSG（直接クリック彫り込み／溶着）・3D 凸包/Delaunay・Heat 測地線・点群再構成/穴埋め/QEM・3D Alpha パーシステンスバーコード・ARAP/FEM/NSI 自動修復スカルプト・CAD/Exact SDF・**KRS (`.krs`) メッシュ圧縮 & OBJ/STL/PLY/GLB 入出力**・**`10. Geo Lab`（3D Voronoi/CVT・スペクトル/HKS・Dual Contouring/Loop・3D 四面体断面）**をブラウザ上でそのまま体験できます。
@@ -114,7 +114,7 @@ ctest --test-dir build --output-on-failure
 
 ---
 
-## 最新ベンチマーク（`v0.6.3` 実測）
+## 最新ベンチマーク（`v0.6.4` 実測）
 
 `bench/full_suite_bench.cpp`（GCC 13 `-O3`, `b=26`, 単一スレッド 3 回中央値）：
 
@@ -157,7 +157,8 @@ ctest --test-dir build --output-on-failure
 | `v0.6.0` | Phase 14–17 汎用計算幾何完全網羅（3D Voronoi/CVT・OBB/GJK-EPA・2D 幾何・UV・スペクトル/HKS・ICP・NURBS・細分割・Dual Contouring・3D 四面体化・10 モード Studio） | 完了 |
 | `v0.6.1` | Phase 18–20 弱点徹底補強（属性通貫保持 & KRS v2・SLIM 注入的 UV・3D 四面体品質最適化・多面体フィレット/ベベル・外部定量比較） | 完了 |
 | `v0.6.2` | 外部ベンチマーク徹底高速化・高圧縮化（CSG 2.0–3.8× / KRS 92.5× STL / Nested Dissection LDL^T / QEM 空間グリッド） | 完了 |
-| **`v0.6.3`** | **全ライブラリ圧勝スイープ（厳密 CSG 20K `10.92 ms` で Manifold 4.0 超え・BVH 直接レイキャスト・1-Chord 高速分割・KRS 空間近傍曲率・libigl 比 6/6 全勝）** | **最新リリース** |
+| `v0.6.3` | 全ライブラリ圧勝スイープ（厳密 CSG 20K `10.92 ms` で Manifold 4.0 超え・BVH 直接レイキャスト・1-Chord 高速分割・KRS 空間近傍曲率・libigl 比 6/6 全勝） | 完了 |
+| **`v0.6.4`** | **非凸＆可変半径 CAD フィレット（L-ブラケット／凹辺／種数 1 穴あきフレーム `χ=0`）・`assume_nsi` 高速 CSG（20K `9.32 ms` = Manifold 比 `1.76×`）・ユニバーサル Python wheel（`py3-none`）** | **最新リリース** |
 | `v0.8.0` | PyPI wheel 配布・別プロジェクトで研究中の点群専用圧縮技術の統合・STEP/B-Rep 連携 | 予定 |
 
 ---

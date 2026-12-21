@@ -12,6 +12,7 @@
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
+#include <optional>
 #include <vector>
 
 #include "krisite/csg/boolean.hpp"
@@ -64,15 +65,16 @@ namespace router_detail {
 
 /// 高速 AABB 密度プローブ（O(N log N) の軽量 BVH + サンプリング判定、数 ms 未満）。
 /// 1 三角形あたりの異ソース AABB 重なり度合いを計測し、極端密集（DenseLeaf 等）を検出する。
-inline BoolEngine choose_engine_probe(const std::vector<mesh::TriMesh>& sources,
+inline BoolEngine choose_engine_probe(const std::vector<const mesh::TriMesh*>& sources,
                                       const AutoBoolOptions& opt, std::size_t* out_max_ov,
                                       double* out_ov_ratio,
                                       std::vector<std::vector<octree::Aabb>>* out_aabbs = nullptr,
-                                      std::vector<detail::TriAabbBvh>* out_bvhs = nullptr) {
+                                      std::vector<detail::TriAabbBvh>* out_bvhs = nullptr,
+                                      par::ThreadPool* shared_pool = nullptr) {
     if (opt.engine != BoolEngine::Auto) return opt.engine;
     const std::size_t n_src = sources.size();
     std::size_t total_tris = 0;
-    for (const auto& m : sources) total_tris += m.triangles.size();
+    for (const mesh::TriMesh* m : sources) total_tris += m->triangles.size();
     if (n_src < 2 || total_tris < opt.min_dense_tris_threshold) {
         return BoolEngine::Localized;
     }
@@ -81,7 +83,7 @@ inline BoolEngine choose_engine_probe(const std::vector<mesh::TriMesh>& sources,
     std::vector<std::vector<octree::Aabb>> aabbs(n_src);
     std::vector<detail::TriAabbBvh> bvhs(n_src);
     auto build_src = [&](std::size_t s, unsigned) {
-        const mesh::TriMesh& m = sources[s];
+        const mesh::TriMesh& m = *sources[s];
         const std::size_t nt = m.triangles.size();
         aabbs[s].resize(nt);
         for (std::size_t ti = 0; ti < nt; ++ti) {
@@ -100,7 +102,9 @@ inline BoolEngine choose_engine_probe(const std::vector<mesh::TriMesh>& sources,
         }
         bvhs[s].build(aabbs[s]);
     };
-    if (opt.threads != 1 && n_src >= 2 && total_tris >= 4096) {
+    if (shared_pool != nullptr && n_src >= 2 && total_tris >= 4096) {
+        shared_pool->run(n_src, build_src, 1);
+    } else if (opt.threads != 1 && n_src >= 2 && total_tris >= 4096) {
         par::ThreadPool bpool(static_cast<unsigned>(std::min<std::size_t>(
             n_src,
             (opt.threads == 0) ? std::max(1u, std::thread::hardware_concurrency()) : opt.threads)));
@@ -118,7 +122,7 @@ inline BoolEngine choose_engine_probe(const std::vector<mesh::TriMesh>& sources,
 
     std::size_t g_idx = 0;
     for (std::size_t s = 0; s < n_src; ++s) {
-        const std::size_t nt = sources[s].triangles.size();
+        const std::size_t nt = sources[s]->triangles.size();
         for (std::size_t ti = 0; ti < nt; ++ti, ++g_idx) {
             if (g_idx % stride != 0) continue;
             ++sampled;
@@ -156,17 +160,36 @@ inline SoupMesh boolean_mesh_auto(const mesh::TriMesh& A, const mesh::TriMesh& B
     const auto t0 = Clock::now();
     AutoBoolStats st{};
 
-    const std::vector<mesh::TriMesh> srcs = {A, B};
+    const std::vector<const mesh::TriMesh*> srcs = {&A, &B};
+    const std::size_t total_tris = A.triangles.size() + B.triangles.size();
+    unsigned nthreads = opt.threads;
+    if (nthreads == 0) {
+        nthreads = std::thread::hardware_concurrency();
+        if (nthreads == 0) nthreads = 1;
+    }
+    if (total_tris < 2048) {
+        nthreads = 1;
+    } else {
+        const unsigned max_useful =
+            static_cast<unsigned>(std::max<std::size_t>(2, total_tris / 1024));
+        if (nthreads > max_useful) nthreads = max_useful;
+    }
+    std::optional<par::ThreadPool> shared_pool;
+    if (nthreads > 1 && opt.engine != BoolEngine::Octree) {
+        shared_pool.emplace(nthreads);
+    }
+
     std::vector<std::vector<octree::Aabb>> probe_aabbs;
     std::vector<detail::TriAabbBvh> probe_bvhs;
     st.chosen_engine = router_detail::choose_engine_probe(
-        srcs, opt, &st.sampled_max_overlaps, &st.sampled_overlap_ratio, &probe_aabbs, &probe_bvhs);
+        srcs, opt, &st.sampled_max_overlaps, &st.sampled_overlap_ratio, &probe_aabbs, &probe_bvhs,
+        shared_pool ? &(*shared_pool) : nullptr);
     st.ms_route = std::chrono::duration<double, std::milli>(Clock::now() - t0).count();
 
     SoupMesh out;
     if (st.chosen_engine == BoolEngine::Localized) {
         LocalizedOptions lo;
-        lo.threads = opt.threads;
+        lo.threads = nthreads;
         lo.split_contacts = opt.split_contacts;
         lo.radial_sort = opt.radial_sort;
         lo.ray_index = opt.ray_index;
@@ -176,6 +199,7 @@ inline SoupMesh boolean_mesh_auto(const mesh::TriMesh& A, const mesh::TriMesh& B
             lo.pre_aabbs = &probe_aabbs;
             lo.pre_bvhs = &probe_bvhs;
         }
+        if (shared_pool) lo.pre_pool = &(*shared_pool);
         out = localized_boolean_mesh(A, B, op, nsi_a, nsi_b, lo, &st.localized);
     } else {
         FromMeshOptions fopt;

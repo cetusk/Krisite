@@ -22,7 +22,7 @@ static krisite_mesh_t* make_box(double x0, double y0, double z0, double x1, doub
 }
 
 int main() {
-    if (std::strcmp(krisite_version(), "0.6.3") != 0) return 1;
+    if (std::strcmp(krisite_version(), "0.6.4") != 0) return 1;
     if (krisite_coord_bits() != KRISITE_COORD_BITS) return 2;
 
     krisite_mesh_t* a = make_box(0.0, 0.0, 0.0, 2.0, 2.0, 2.0);
@@ -166,6 +166,48 @@ int main() {
             qt < 10 || qvol <= 0.0 || qrr <= 0.0)
             return 31;
 
+        // v0.6.4: assume_nsi fast CSG path & non-convex / variable-radius CAD fillet
+        krisite_mesh_t* u_nsi = krisite_boolean_ex(a, b, KRISITE_OP_UNION, &opt_fast, 1, 1);
+        if (!u_nsi || !krisite_mesh_is_manifold(u_nsi) ||
+            std::fabs(krisite_mesh_signed_volume(u_nsi) - krisite_mesh_signed_volume(u_fast)) >
+                1e-4)
+            return 32;
+
+        // Non-convex L-bracket (extruded 2D L-shape along X in [-1, 1], vol = 6.0)
+        const double lv[36] = {
+            1,  -1, -1, 1,  1, -1, 1,  1, 0, 1,  0, 0, 1,  0, 1, 1,  -1, 1,
+            -1, -1, -1, -1, 1, -1, -1, 1, 0, -1, 0, 0, -1, 0, 1, -1, -1, 1,
+        };
+        const uint32_t lt[60] = {
+            0,  6, 7,  0, 7, 1,  1,  7, 8,  1, 8, 2,  2, 8, 9, 2,  9, 3, 3,  9,
+            10, 3, 10, 4, 4, 10, 11, 4, 11, 5, 5, 11, 6, 5, 6, 0,  0, 1, 2,  0,
+            2,  3, 0,  3, 4, 0,  4,  5, 6,  8, 7, 6,  9, 8, 6, 10, 9, 6, 11, 10,
+        };
+        krisite_mesh_t* lbr = krisite_mesh_create_double(lv, 12, lt, 20);
+        if (!lbr || !krisite_mesh_is_manifold(lbr) ||
+            std::fabs(krisite_mesh_signed_volume(lbr) - 6.0) > 1e-4)
+            return 33;
+
+        // Concave-only fillet adds material in the inner valley (vol > 6.0, MF=1, chi=2)
+        krisite_mesh_t* lbr_ccv =
+            krisite_mesh_bevel_ex(lbr, 0.22, 0.22, 0, 0, 0, 1, 4, 30.0, 1, 0, 1, 0);
+        if (!lbr_ccv || !krisite_mesh_is_manifold(lbr_ccv) ||
+            krisite_mesh_euler_characteristic(lbr_ccv) != 2 ||
+            krisite_mesh_signed_volume(lbr_ccv) <= 6.0)
+            return 34;
+
+        // Variable-radius fillet across all convex + concave edges
+        krisite_mesh_t* lbr_var =
+            krisite_mesh_bevel_ex(lbr, 0.08, 0.22, 1, 1, 0, 0, 3, 30.0, 1, 1, 1, 0);
+        if (!lbr_var || !krisite_mesh_is_manifold(lbr_var) ||
+            krisite_mesh_euler_characteristic(lbr_var) != 2 ||
+            krisite_mesh_signed_volume(lbr_var) <= 0.0)
+            return 35;
+
+        krisite_mesh_destroy(lbr_var);
+        krisite_mesh_destroy(lbr_ccv);
+        krisite_mesh_destroy(lbr);
+        krisite_mesh_destroy(u_nsi);
         krisite_mesh_destroy(bev);
         krisite_mesh_destroy(skel);
         krisite_mesh_destroy(sub);
