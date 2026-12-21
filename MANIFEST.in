@@ -1,0 +1,4 @@
+include LICENSE README_en.md CMakeLists.txt pyproject.toml setup.py
+recursive-include include *.hpp *.h
+recursive-include src/c_api *.cpp
+recursive-include python *.py

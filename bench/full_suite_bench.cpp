@@ -123,7 +123,7 @@ ddg::SurfaceMesh make_torus(double R, double r, int nu, int nv) {
 }  // namespace
 
 int main() {
-    std::printf("# Krisite v0.6.3 Full-Suite Benchmark (b=%d, single-thread median of 3)\n\n",
+    std::printf("# Krisite v0.6.4 Full-Suite Benchmark (b=%d, single-thread median of 3)\n\n",
                 KRISITE_COORD_BITS);
     std::printf("| Phase / Engine | Workload | Median (ms) | Verification / Metric |\n");
     std::printf("| :--- | :--- | ---: | :--- |\n");

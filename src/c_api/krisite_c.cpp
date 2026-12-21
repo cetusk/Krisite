@@ -1,4 +1,4 @@
-// Krisite — C ABI 実装（Phase 0-20 / v0.6.3）
+// Krisite — C ABI 実装（Phase 0-20 / v0.6.4）
 #include "krisite/krisite_c.h"
 
 #include <algorithm>
@@ -150,7 +150,7 @@ krisite::geom::PlaneD plane_from_world_point_normal(const krisite::geom::GridTra
 extern "C" {
 
 KRISITE_C_API const char* krisite_version(void) {
-    return "0.6.3";
+    return "0.6.4";
 }
 
 KRISITE_C_API int krisite_coord_bits(void) {
@@ -346,9 +346,10 @@ KRISITE_C_API double krisite_mesh_gwn(const krisite_mesh_t* mesh, double x, doub
     }
 }
 
-KRISITE_C_API krisite_mesh_t* krisite_boolean(const krisite_mesh_t* a, const krisite_mesh_t* b,
-                                              krisite_bool_op_t op,
-                                              const krisite_bool_options_t* opt) {
+KRISITE_C_API krisite_mesh_t* krisite_boolean_ex(const krisite_mesh_t* a, const krisite_mesh_t* b,
+                                                 krisite_bool_op_t op,
+                                                 const krisite_bool_options_t* opt,
+                                                 int assume_nsi_a, int assume_nsi_b) {
     clear_error();
     try {
         if (a == nullptr || b == nullptr) {
@@ -357,6 +358,8 @@ KRISITE_C_API krisite_mesh_t* krisite_boolean(const krisite_mesh_t* a, const kri
         }
         const krisite_bool_options_t copt =
             (opt != nullptr) ? *opt : krisite_bool_options_default();
+        const bool nsi_a = (assume_nsi_a != 0);
+        const bool nsi_b = (assume_nsi_b != 0);
 
         const auto xf = krisite::geom::GridTransform::from_point_sets(
             {&a->world_vertices, &b->world_vertices}, 0.9);
@@ -368,10 +371,16 @@ KRISITE_C_API krisite_mesh_t* krisite_boolean(const krisite_mesh_t* a, const kri
             krisite::csg::AutoBoolOptions aopt{};
             aopt.threads = (copt.threads > 1) ? static_cast<unsigned>(copt.threads) : 1;
             aopt.use_gpu = (copt.use_gpu != 0);
-            sm = krisite::csg::boolean_mesh_auto(qa.mesh, qb.mesh, map_op(op), false, false, aopt);
+            sm = krisite::csg::boolean_mesh_auto(qa.mesh, qb.mesh, map_op(op), nsi_a, nsi_b, aopt);
         } else {
             krisite::csg::FromMeshOptions fm_opt{};
             fm_opt.use_gpu = (copt.use_gpu != 0);
+            fm_opt.verify_nsi = false;
+            auto sa = krisite::csg::from_mesh(qa.mesh, fm_opt);
+            auto sb = krisite::csg::from_mesh(qb.mesh, fm_opt);
+            sa.nsi.assign(1, nsi_a ? 1u : 0u);
+            sb.nsi.assign(1, nsi_b ? 1u : 0u);
+
             krisite::csg::BoolOptions b_opt{};
             b_opt.adaptive = true;
             b_opt.depth = 10;
@@ -379,9 +388,7 @@ KRISITE_C_API krisite_mesh_t* krisite_boolean(const krisite_mesh_t* a, const kri
             b_opt.threads = (copt.threads > 1) ? static_cast<unsigned>(copt.threads) : 1;
             b_opt.use_gpu = (copt.use_gpu != 0);
 
-            const auto soup =
-                krisite::csg::boolean(krisite::csg::from_mesh(qa.mesh, fm_opt),
-                                      krisite::csg::from_mesh(qb.mesh, fm_opt), map_op(op), b_opt);
+            const auto soup = krisite::csg::boolean(sa, sb, map_op(op), b_opt);
 
             krisite::csg::ToMeshOptions tm_opt{};
             tm_opt.split_contacts = true;
@@ -408,6 +415,12 @@ KRISITE_C_API krisite_mesh_t* krisite_boolean(const krisite_mesh_t* a, const kri
         set_error("krisite_boolean: unknown exception");
         return nullptr;
     }
+}
+
+KRISITE_C_API krisite_mesh_t* krisite_boolean(const krisite_mesh_t* a, const krisite_mesh_t* b,
+                                              krisite_bool_op_t op,
+                                              const krisite_bool_options_t* opt) {
+    return krisite_boolean_ex(a, b, op, opt, 0, 0);
 }
 
 KRISITE_C_API krisite_mesh_t* krisite_clip_plane(const krisite_mesh_t* mesh, double px, double py,
@@ -1130,23 +1143,39 @@ KRISITE_C_API int krisite_mesh_tetrahedralize_quality(
     }
 }
 
-KRISITE_C_API krisite_mesh_t* krisite_mesh_bevel(const krisite_mesh_t* mesh, double radius,
-                                                 int segments, double sharp_angle_deg,
-                                                 int round_corners) {
+KRISITE_C_API krisite_mesh_t* krisite_mesh_bevel_ex(const krisite_mesh_t* mesh, double radius,
+                                                    double radius_end, int variable_radius,
+                                                    double axis_x, double axis_y, double axis_z,
+                                                    int segments, double sharp_angle_deg,
+                                                    int round_corners, int bevel_convex,
+                                                    int bevel_concave, int mode) {
     clear_error();
     try {
-        if (mesh == nullptr || mesh->triangles.empty() || radius <= 0.0) {
-            set_error("krisite_mesh_bevel: invalid arguments");
+        if (mesh == nullptr || mesh->triangles.empty() ||
+            (radius <= 0.0 && (variable_radius == 0 || radius_end <= 0.0))) {
+            set_error("krisite_mesh_bevel_ex: invalid arguments");
             return nullptr;
         }
         krisite::cad::BevelOptions opt;
         opt.radius = radius;
+        opt.radius_end = radius_end;
+        opt.variable_radius = (variable_radius != 0);
+        opt.var_axis = {axis_x, axis_y, axis_z};
         opt.segments = (segments >= 1) ? segments : 1;
         opt.sharp_angle_deg = (sharp_angle_deg > 0.0) ? sharp_angle_deg : 30.0;
         opt.round_corners = (round_corners != 0);
-        auto r = krisite::cad::bevel_polyhedron(mesh->to_surface(), opt);
+        opt.bevel_convex = (bevel_convex != 0);
+        opt.bevel_concave = (bevel_concave != 0);
+        if (mode == 1) {
+            opt.mode = krisite::cad::BevelMode::ConvexHalfSpace;
+        } else if (mode == 2) {
+            opt.mode = krisite::cad::BevelMode::GeneralMesh;
+        } else {
+            opt.mode = krisite::cad::BevelMode::Auto;
+        }
+        auto r = krisite::cad::bevel_mesh(mesh->to_surface(), opt);
         if (!r.ok || r.mesh.triangles.empty()) {
-            set_error("krisite_mesh_bevel: failed");
+            set_error("krisite_mesh_bevel_ex: failed");
             return nullptr;
         }
         return krisite_mesh::from_surface(std::move(r.mesh)).release();
@@ -1154,9 +1183,16 @@ KRISITE_C_API krisite_mesh_t* krisite_mesh_bevel(const krisite_mesh_t* mesh, dou
         set_error(e.what());
         return nullptr;
     } catch (...) {
-        set_error("krisite_mesh_bevel: unknown exception");
+        set_error("krisite_mesh_bevel_ex: unknown exception");
         return nullptr;
     }
+}
+
+KRISITE_C_API krisite_mesh_t* krisite_mesh_bevel(const krisite_mesh_t* mesh, double radius,
+                                                 int segments, double sharp_angle_deg,
+                                                 int round_corners) {
+    return krisite_mesh_bevel_ex(mesh, radius, radius, 0, 0.0, 0.0, 1.0, segments, sharp_angle_deg,
+                                 round_corners, 1, 1, 0);
 }
 
 }  // extern "C"

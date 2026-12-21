@@ -1,4 +1,4 @@
-/* Krisite — C ABI (Phase 0-17 / v0.6.0)
+/* Krisite — C ABI (Phase 0-17 / v0.6.4)
  *
  * Pure C99/C11 interface for Python, Rust, C#, and CAD/DCC plugins.
  * Enable building the library with -DKRISITE_BUILD_C_API=ON.
@@ -83,6 +83,14 @@ KRISITE_C_API double krisite_mesh_gwn(const krisite_mesh_t* mesh, double x, doub
 KRISITE_C_API krisite_mesh_t* krisite_boolean(const krisite_mesh_t* a, const krisite_mesh_t* b,
                                               krisite_bool_op_t op,
                                               const krisite_bool_options_t* opt);
+
+/* Exact Boolean operation with explicit non-self-intersecting input hints (assume_nsi_a/b != 0
+ * skips self-intersection BVH traversal on clean manifold inputs while preserving exact 26-bit
+ * integer arithmetic and manifold guarantees). */
+KRISITE_C_API krisite_mesh_t* krisite_boolean_ex(const krisite_mesh_t* a, const krisite_mesh_t* b,
+                                                 krisite_bool_op_t op,
+                                                 const krisite_bool_options_t* opt,
+                                                 int assume_nsi_a, int assume_nsi_b);
 
 /* Exact plane clip keeping side (p - origin) . normal >= 0 (keep_positive != 0) or <= 0. */
 KRISITE_C_API krisite_mesh_t* krisite_clip_plane(const krisite_mesh_t* mesh, double px, double py,
@@ -187,10 +195,21 @@ KRISITE_C_API int krisite_mesh_tetrahedralize_quality(
     size_t* out_tet_count, double* out_total_volume, double* out_min_dihedral_deg,
     double* out_mean_radius_ratio, size_t* out_sliver_count);
 
-/* Polyhedral edge chamfer bevel (segments=1) or circular-arc rolling-ball fillet (segments>=2). */
+/* Polyhedral edge chamfer bevel (segments=1) or circular-arc rolling-ball fillet (segments>=2).
+ * Automatically supports both convex and non-convex closed polyhedra (MF=1). */
 KRISITE_C_API krisite_mesh_t* krisite_mesh_bevel(const krisite_mesh_t* mesh, double radius,
                                                  int segments, double sharp_angle_deg,
                                                  int round_corners);
+
+/* Extended general bevel / rolling-ball fillet with non-convex, selective convex/concave edge
+ * filtering, and linear variable-radius interpolation along (axis_x, axis_y, axis_z).
+ * mode: 0 = Auto, 1 = ConvexHalfSpace, 2 = GeneralMesh. */
+KRISITE_C_API krisite_mesh_t* krisite_mesh_bevel_ex(const krisite_mesh_t* mesh, double radius,
+                                                    double radius_end, int variable_radius,
+                                                    double axis_x, double axis_y, double axis_z,
+                                                    int segments, double sharp_angle_deg,
+                                                    int round_corners, int bevel_convex,
+                                                    int bevel_concave, int mode);
 
 #ifdef __cplusplus
 }
