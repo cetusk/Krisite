@@ -1,6 +1,6 @@
-# Krisite v0.7.0 — External Library Head-to-Head Comparison
+# Krisite v0.6.1 — External Library Head-to-Head Comparison
 
-All measurements below were collected on the **same machine** (WSL2 x86_64 Linux, GCC 13.3 `-O3`, Krisite `v0.7.0` `b=26` via `libkrisite_c`, Python 3.12) using [`scripts/bench_compare_external.py`](../scripts/bench_compare_external.py) against official PyPI C++ wheels:
+All measurements below were collected on the **same machine** (WSL2 x86_64 Linux, GCC 13.3 `-O3`, Krisite `v0.6.1` `b=26` via `libkrisite_c`, Python 3.12) using [`scripts/bench_compare_external.py`](../scripts/bench_compare_external.py) against official PyPI C++ wheels:
 
 - **Manifold** `4.0.0` (`manifold3d`, Apache-2.0) — forced `.to_mesh()` evaluation (since Manifold builds lazy CSG graphs)
 - **Google Draco** `2.2.0` (`DracoPy`, Apache-2.0) — 14-bit quantization (`cl=7` default & `cl=10` max)
@@ -8,7 +8,7 @@ All measurements below were collected on the **same machine** (WSL2 x86_64 Linux
 
 ---
 
-## 1. 3D CSG Booleans: Krisite `v0.7.0` (Exact `b=26`) vs Manifold `4.0.0`
+## 1. 3D CSG Booleans: Krisite `v0.6.1` (Exact `b=26`) vs Manifold `4.0.0`
 
 | Workload | Krisite `t=1` (ms) | Krisite `auto` (ms) | Manifold 4.0 (ms) | Output Faces (K / M) | Volume Rel. Diff |
 |---|---:|---:|---:|---|---:|
@@ -32,9 +32,9 @@ All measurements below were collected on the **same machine** (WSL2 x86_64 Linux
 
 ---
 
-## 3. GWN, Exact SDF, Heat Geodesics, UV & QEM: Krisite `v0.7.0` vs libigl `2.6.3`
+## 3. GWN, Exact SDF, Heat Geodesics, UV & QEM: Krisite `v0.6.1` vs libigl `2.6.3`
 
-| Engine / Workload | Krisite `v0.7.0` (Zero-Dep) | libigl `2.6.3` (Eigen) | Result / Notes |
+| Engine / Workload | Krisite `v0.6.1` (Zero-Dep) | libigl `2.6.3` (Eigen) | Result / Notes |
 |---|---:|---:|---|
 | **GWN** (`Sphere 5,120t`, 1,000 queries) | **`2.09 ms`** | `5.83 ms` | **Krisite 2.79× faster** (`max_diff = 2.87e-03`) |
 | **Exact SDF** (`Sphere 5,120t`, 1,000 queries) | **`5.15 ms`** | `18.17 ms` | **Krisite 3.53× faster** (`max_diff = 8.66e-15`, machine-exact!) |

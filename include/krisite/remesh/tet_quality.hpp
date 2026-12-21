@@ -1,5 +1,5 @@
 // Krisite — Phase 19B: 3D Volumetric TetMesh Quality Metrics, Bistellar Flips (2-3 / 3-2)
-// & ODT / Min-Dihedral Boundary-Preserving Optimization (v0.7.0)
+// & ODT / Min-Dihedral Boundary-Preserving Optimization (v0.6.1)
 //
 // Zero-dependency MIT C++20 header-only (-fno-exceptions -fno-rtti safe).
 #ifndef KRISITE_REMESH_TET_QUALITY_HPP

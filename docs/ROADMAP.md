@@ -144,13 +144,13 @@ Krisite は機能を総合計算幾何エンジンへ拡張しても、**MIT ラ
 - **Phase 17（全面統合 & `v0.6.0` — 完了）**:
   - Phase 14–16 全機能の C11 ABI / Python / 10 モード Live Studio（`10. Geo Lab`）・全 16 エンジン総合ベンチマークへ統合完了。
 
-#### Phase 18–20：3 大弱点補強（属性パイプライン・高品質メッシュ生成/CAD・外部定量比較、`v0.7.0` — 完了）
+#### Phase 18–20：3 大弱点補強（属性パイプライン・高品質メッシュ生成/CAD・外部定量比較、`v0.6.1` — 完了）
 - **Phase 18（エンドツーエンド属性パイプライン & KRS v2 — 完了）**:
   - `include/krisite/attr/mesh_attributes.hpp`: 面マテリアル + コーナー（wedge）UV・折れ線法線・RGBA カラー・カスタムチャネルを厳密 CSG ブール・厳密平面クリップ・Certified QEM・**KRS v2** 圧縮（属性付き GLB 比 6.9×、v1 完全互換）・属性付き OBJ/GLB I/O で一貫保持。
 - **Phase 19（高品質メッシュ生成 & CAD フィレット — 完了）**:
   - `parameterize_slim`（局所単射 Symmetric-Dirichlet SLIM UV、反転 0）・`include/krisite/remesh/tet_quality.hpp`（境界保存 2–3 / 3–2 ビステラーフリップ + ODT 最適化、スリバー 0）・`include/krisite/cad/fillet_bevel.hpp`（エッジ面取りベベル & 多分割ローリングボール・フィレット、`MF=1`）。
 - **Phase 20（同一マシン外部ライブラリ実測比較 & 全面統合 — 完了）**:
-  - `scripts/bench_compare_external.py` & `docs/COMPARISON.md` にて **Manifold 4.0.0 / Google Draco 2.2.0 / libigl 2.6.3** との同一マシン実測比較を完備（GWN 2.79×・Exact SDF 3.53×・KRS 符号化 1.1–3.1× / 復号 1.3–2.2× 高速）。C11 ABI / Python / 19 エンジン総合ベンチ / WASM Studio `v0.7.0` 統合完了。
+  - `scripts/bench_compare_external.py` & `docs/COMPARISON.md` にて **Manifold 4.0.0 / Google Draco 2.2.0 / libigl 2.6.3** との同一マシン実測比較を完備（GWN 2.79×・Exact SDF 3.53×・KRS 符号化 1.1–3.1× / 復号 1.3–2.2× 高速）。C11 ABI / Python / 19 エンジン総合ベンチ / WASM Studio `v0.6.1` 統合完了。
 
 ---
 

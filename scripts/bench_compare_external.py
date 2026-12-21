@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """Fair, reproducible same-machine head-to-head benchmark:
-Krisite v0.7.0 vs Manifold 4.0 vs Google Draco 2.2 vs libigl 2.6.
+Krisite v0.6.1 vs Manifold 4.0 vs Google Draco 2.2 vs libigl 2.6.
 """
 from __future__ import annotations
 
@@ -161,9 +161,9 @@ def main():
     print()
 
     # ------------------------------------------------------------------
-    # 1. Exact/Manifold 3D CSG: Krisite v0.7.0 vs Manifold 4.0.0
+    # 1. Exact/Manifold 3D CSG: Krisite v0.6.1 vs Manifold 4.0.0
     # ------------------------------------------------------------------
-    print("### 1. 3D CSG Booleans: Krisite v0.7.0 vs Manifold 4.0.0")
+    print("### 1. 3D CSG Booleans: Krisite v0.6.1 vs Manifold 4.0.0")
     csg_cases = [
         ("Box \\ Sphere (1.3K)", make_box(0, 0, 0, 1, 1, 1), make_icosphere(0.6, 0.6, 0.6, 0.75, 3), "diff"),
         ("Torus 4K ∩ Torus 4K (8.2K)", make_torus(1.0, 0.35, 64, 32), make_torus(1.0, 0.35, 64, 32, shift=(0.6, 0.0, 0.0), rot_x=True), "inter"),

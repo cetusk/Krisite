@@ -2,7 +2,7 @@
 
 All notable changes to **Krisite** are documented in this file.
 
-## [0.7.0] - 2026-12-20
+## [0.6.1] - 2026-12-20
 
 Attribute Preservation, High-Quality Mesh/CAD Reinforcement & Head-to-Head External Comparison Milestone (Phases 18–20).
 
