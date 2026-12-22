@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """Fair, reproducible same-machine head-to-head benchmark:
-Krisite v0.6.4 vs Manifold 4.0 vs Google Draco 2.2 vs libigl 2.6.
+Krisite v0.6.5 vs Manifold 4.0 vs Google Draco 2.2 vs libigl 2.6.
 """
 from __future__ import annotations
 
@@ -161,9 +161,9 @@ def main():
     print()
 
     # ------------------------------------------------------------------
-    # 1. Exact/Manifold 3D CSG: Krisite v0.6.4 vs Manifold 4.0.0
+    # 1. Exact/Manifold 3D CSG: Krisite v0.6.5 vs Manifold 4.0.0
     # ------------------------------------------------------------------
-    print("### 1. 3D CSG Booleans: Krisite v0.6.4 vs Manifold 4.0.0")
+    print("### 1. 3D CSG Booleans: Krisite v0.6.5 vs Manifold 4.0.0")
     csg_cases = [
         ("Box \\ Sphere (1.3K)", make_box(0, 0, 0, 1, 1, 1), make_icosphere(0.6, 0.6, 0.6, 0.75, 3), "diff"),
         ("Torus 4K ∩ Torus 4K (8.2K)", make_torus(1.0, 0.35, 64, 32), make_torus(1.0, 0.35, 64, 32, shift=(0.6, 0.0, 0.0), rot_x=True), "inter"),
@@ -324,6 +324,72 @@ def main():
     print(f"    Krisite Certified QEM (NSI): {t_kq:6.2f} ms | F={kq_m.triangle_count} MF={kq_m.is_manifold()} chi={kq_m.euler_characteristic()}")
     print(f"    libigl decimate (no NSI)   : {t_iq:6.2f} ms | F={len(iq_r[2])}")
     kq_m.close(); ks2.close()
+
+
+
+    # ------------------------------------------------------------------
+    # 7. Point-Cloud Compression (14-bit): Krisite KRPC vs Google Draco 2.2
+    # ------------------------------------------------------------------
+    print("\n### 7. Point-Cloud Compression: Krisite KRPC (.krpc, 14-bit) vs Google Draco 2.2 (14-bit)")
+    def _pc_organic(n=50000):
+        nu = int(math.sqrt(n * 2.0))
+        nv = (n + nu - 1) // nu
+        u = np.linspace(0, 2 * math.pi, nu, endpoint=False)
+        v = np.linspace(0, 2 * math.pi, nv, endpoint=False)
+        uu, vv = np.meshgrid(u, v, indexing="ij")
+        uu, vv = uu.ravel()[:n], vv.ravel()[:n]
+        R = 1.0 + 0.12 * np.sin(3.0 * uu) * np.cos(2.0 * vv)
+        r = 0.35 + 0.05 * np.cos(4.0 * uu + vv)
+        pts = np.ascontiguousarray(np.stack([(R + r * np.cos(vv)) * np.cos(uu), (R + r * np.cos(vv)) * np.sin(uu), r * np.sin(vv)], 1), dtype=np.float64)
+        nrm = np.ascontiguousarray(np.stack([np.cos(vv) * np.cos(uu), np.cos(vv) * np.sin(uu), np.sin(vv)], 1), dtype=np.float64)
+        col = np.ascontiguousarray(np.stack([127.5 + 110 * np.cos(uu), 127.5 + 110 * np.sin(vv), 127.5 + 110 * np.sin(uu + vv)], 1), dtype=np.uint8)
+        return pts, col, nrm
+
+    def _pc_lidar(rings=64, azim=1024):
+        elev = np.deg2rad(np.linspace(-15.0, 10.0, rings))
+        th = np.linspace(0, 2 * math.pi, azim, endpoint=False)
+        ee, tt = np.meshgrid(elev, th, indexing="ij")
+        ee, tt = ee.ravel(), tt.ravel()
+        ct, st = np.abs(np.cos(tt)), np.abs(np.sin(tt))
+        dx = np.where(ct > 1e-4, 12.0 / np.maximum(ct, 1e-4), 40.0)
+        dy = np.where(st > 1e-4, 18.0 / np.maximum(st, 1e-4), 40.0)
+        dist = np.where(ee < -0.02, np.minimum(40.0, 1.7 / np.maximum(np.sin(-ee), 1e-6)), np.minimum(40.0, np.minimum(dx, dy)))
+        return np.ascontiguousarray(np.stack([dist * np.cos(ee) * np.cos(tt), dist * np.cos(ee) * np.sin(tt), dist * np.sin(ee)], 1), dtype=np.float64)
+
+    def _pc_cad(n=32768):
+        rng = np.random.default_rng(42)
+        a, b = rng.uniform(-1, 1, n), rng.uniform(-1, 1, n)
+        pts = np.empty((n, 3), dtype=np.float64)
+        for f in range(6):
+            idx = np.arange(f, n, 6)
+            if f == 0: pts[idx] = np.stack([np.full(len(idx), -1.0), a[idx], b[idx]], 1)
+            elif f == 1: pts[idx] = np.stack([np.full(len(idx), 1.0), a[idx], b[idx]], 1)
+            elif f == 2: pts[idx] = np.stack([a[idx], np.full(len(idx), -1.0), b[idx]], 1)
+            elif f == 3: pts[idx] = np.stack([a[idx], np.full(len(idx), 1.0), b[idx]], 1)
+            elif f == 4: pts[idx] = np.stack([a[idx], b[idx], np.full(len(idx), -1.0)], 1)
+            else: pts[idx] = np.stack([a[idx], b[idx], np.full(len(idx), 1.0)], 1)
+        return np.ascontiguousarray(pts, dtype=np.float64)
+
+    s_pts, s_col, s_nrm = _pc_organic(50000)
+    pc_cases = [
+        ("OrganicSurf 50K (geom)", s_pts, None, None),
+        ("OrganicSurf 50K (XYZ+RGB+N)", s_pts, s_col, s_nrm),
+        ("LiDAR 64x1024 (65K, geom)", _pc_lidar(64, 1024), None, None),
+        ("CAD Planes 32K (geom)", _pc_cad(32768), None, None),
+        ("RandomVol 32K (geom)", np.ascontiguousarray(np.random.default_rng(123).uniform(0, 1, (32768, 3)), dtype=np.float64), None, None),
+    ]
+    for name, pts, col, nrm in pc_cases:
+        te_k, kbuf = median_ms(lambda: krisite.encode_point_cloud(pts, colors=col, normals=nrm, coord_bits=14, color_bits=8, normal_bits=10), reps=3)
+        td_k, _ = median_ms(lambda: krisite.decode_point_cloud(kbuf, as_numpy=True), reps=3)
+        dkw = dict(quantization_bits=14, compression_level=10)
+        if col is not None: dkw["colors"] = col
+        if nrm is not None: dkw["normals"] = nrm; dkw["normal_quantization_bits"] = 10
+        pts32 = pts.astype(np.float32)
+        te_d, dbuf = median_ms(lambda: DracoPy.encode(pts32, **dkw), reps=3)
+        td_d, _ = median_ms(lambda: DracoPy.decode(dbuf), reps=3)
+        print(f"  {name}:")
+        print(f"    Krisite KRPC : {len(kbuf):7d} B ({len(kbuf)*8.0/len(pts):5.2f} bpp) | enc={te_k:5.2f} ms, dec={td_k:5.2f} ms")
+        print(f"    Draco (cl=10): {len(dbuf):7d} B ({len(dbuf)*8.0/len(pts):5.2f} bpp) | enc={te_d:5.2f} ms, dec={td_d:5.2f} ms")
 
 
 if __name__ == "__main__":

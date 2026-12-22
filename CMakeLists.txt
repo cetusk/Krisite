@@ -2,7 +2,7 @@
 #
 # Phase 0: 固定幅厳密整数演算と平面ベース述語（docs/SPEC-phase0.md）
 cmake_minimum_required(VERSION 3.20)
-project(Krisite VERSION 0.6.4 LANGUAGES CXX
+project(Krisite VERSION 0.6.5 LANGUAGES CXX
         DESCRIPTION "Exact, plane-based geometry for point clouds and meshes")
 
 # ---- オプション（README.md「CMake オプション」の表）--------------------------

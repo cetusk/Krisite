@@ -23,7 +23,7 @@ def make_box(x0, y0, z0, x1, y1, z1):
 
 class TestKrisitePython(unittest.TestCase):
     def test_version_and_boolean_queries(self):
-        self.assertEqual(krisite.version(), "0.6.4")
+        self.assertEqual(krisite.version(), "0.6.5")
         self.assertEqual(krisite.coord_bits(), 26)
         with make_box(0, 0, 0, 2, 2, 2) as a, make_box(1, 0.5, 0.5, 3, 1.5, 1.5) as b:
             # Fast localized auto path (merge_coplanar=False)
@@ -212,6 +212,21 @@ class TestKrisitePython(unittest.TestCase):
             with lbr.bevel(radius=0.08, radius_end=0.22, var_axis=(1, 0, 0), segments=3) as lb_var:
                 self.assertTrue(lb_var.is_manifold())
                 self.assertEqual(lb_var.euler_characteristic(), 2)
+
+        # v0.6.5: Dedicated Point-Cloud Codec (KRPC / .krpc)
+        pc_cols = [(i * 20 % 256, (i * 40) % 256, (255 - i * 15) % 256) for i in range(len(l_verts))]
+        pc_norms = [(1.0, 0.0, 0.0) if i < 6 else (-1.0, 0.0, 0.0) for i in range(len(l_verts))]
+        pc_ints = [0.1 * i for i in range(len(l_verts))]
+        krpc = krisite.encode_point_cloud(
+            l_verts, colors=pc_cols, normals=pc_norms, intensities=pc_ints,
+            coord_bits=14, color_bits=8, normal_bits=10, preserve_order=True
+        )
+        self.assertTrue(krpc.startswith(b"KRPC"))
+        dec_pc = krisite.decode_point_cloud(krpc)
+        self.assertEqual(len(dec_pc["points"]), len(l_verts))
+        self.assertEqual(dec_pc["colors"], pc_cols)
+        self.assertEqual(len(dec_pc["normals"]), len(l_verts))
+        self.assertEqual(len(dec_pc["intensities"]), len(l_verts))
 
 
 if __name__ == "__main__":

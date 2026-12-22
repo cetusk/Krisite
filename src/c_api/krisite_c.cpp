@@ -1,4 +1,4 @@
-// Krisite — C ABI 実装（Phase 0-20 / v0.6.4）
+// Krisite — C ABI 実装（Phase 0-20 / v0.6.5）
 #include "krisite/krisite_c.h"
 
 #include <algorithm>
@@ -150,7 +150,7 @@ krisite::geom::PlaneD plane_from_world_point_normal(const krisite::geom::GridTra
 extern "C" {
 
 KRISITE_C_API const char* krisite_version(void) {
-    return "0.6.4";
+    return "0.6.5";
 }
 
 KRISITE_C_API int krisite_coord_bits(void) {
@@ -1193,6 +1193,159 @@ KRISITE_C_API krisite_mesh_t* krisite_mesh_bevel(const krisite_mesh_t* mesh, dou
                                                  int round_corners) {
     return krisite_mesh_bevel_ex(mesh, radius, radius, 0, 0.0, 0.0, 1.0, segments, sharp_angle_deg,
                                  round_corners, 1, 1, 0);
+}
+
+KRISITE_C_API int krisite_point_cloud_encode_krpc(const double* points_xyz, size_t point_count,
+                                                  const uint8_t* colors_rgb_or_null,
+                                                  const double* normals_xyz_or_null,
+                                                  const float* intensities_or_null, int coord_bits,
+                                                  int color_bits, int normal_bits,
+                                                  int intensity_bits, int preserve_order,
+                                                  uint8_t** out_bytes, size_t* out_size) {
+    clear_error();
+    try {
+        if (points_xyz == nullptr || point_count == 0 || out_bytes == nullptr ||
+            out_size == nullptr) {
+            set_error("krisite_point_cloud_encode_krpc: invalid arguments");
+            return 0;
+        }
+        krisite::codec::PointCloud pc;
+        pc.points.resize(point_count);
+        for (size_t i = 0; i < point_count; ++i) {
+            pc.points[i] = {points_xyz[3 * i + 0], points_xyz[3 * i + 1], points_xyz[3 * i + 2]};
+        }
+        if (colors_rgb_or_null != nullptr) {
+            pc.colors.resize(point_count);
+            for (size_t i = 0; i < point_count; ++i) {
+                pc.colors[i] = {colors_rgb_or_null[3 * i + 0], colors_rgb_or_null[3 * i + 1],
+                                colors_rgb_or_null[3 * i + 2]};
+            }
+        }
+        if (normals_xyz_or_null != nullptr) {
+            pc.normals.resize(point_count);
+            for (size_t i = 0; i < point_count; ++i) {
+                pc.normals[i] = {normals_xyz_or_null[3 * i + 0], normals_xyz_or_null[3 * i + 1],
+                                 normals_xyz_or_null[3 * i + 2]};
+            }
+        }
+        if (intensities_or_null != nullptr) {
+            pc.intensities.assign(intensities_or_null, intensities_or_null + point_count);
+        }
+
+        krisite::codec::PointCloudEncodeOptions opt;
+        opt.coord_bits = (coord_bits > 0) ? coord_bits : 14;
+        opt.color_bits = (color_bits > 0) ? color_bits : 8;
+        opt.normal_bits = (normal_bits > 0) ? normal_bits : 10;
+        opt.intensity_bits = (intensity_bits > 0) ? intensity_bits : 8;
+        opt.preserve_order = (preserve_order != 0);
+
+        const auto enc = krisite::codec::encode_point_cloud(pc, opt);
+        if (!enc.ok || enc.bytes.empty()) {
+            set_error("krisite_point_cloud_encode_krpc: encode failed");
+            return 0;
+        }
+        auto* buf = static_cast<uint8_t*>(std::malloc(enc.bytes.size()));
+        if (buf == nullptr) {
+            set_error("krisite_point_cloud_encode_krpc: out of memory");
+            return 0;
+        }
+        std::memcpy(buf, enc.bytes.data(), enc.bytes.size());
+        *out_bytes = buf;
+        *out_size = enc.bytes.size();
+        return 1;
+    } catch (const std::exception& e) {
+        set_error(e.what());
+        return 0;
+    } catch (...) {
+        set_error("krisite_point_cloud_encode_krpc: unknown exception");
+        return 0;
+    }
+}
+
+KRISITE_C_API int krisite_point_cloud_decode_krpc_info(const uint8_t* data, size_t size,
+                                                       size_t* out_point_count, int* out_coord_bits,
+                                                       int* out_has_colors, int* out_has_normals,
+                                                       int* out_has_intensities) {
+    clear_error();
+    try {
+        if (data == nullptr || size < 16) {
+            set_error("krisite_point_cloud_decode_krpc_info: invalid buffer");
+            return 0;
+        }
+        krisite::codec::ByteReader rd(data, size);
+        for (int i = 0; i < 4; ++i) {
+            if (rd.u8() != krisite::codec::pc_detail::kKrpcMagic[i]) return 0;
+        }
+        if (rd.u8() != krisite::codec::pc_detail::kKrpcVersion) return 0;
+        const uint8_t flags = rd.u8();
+        const int qbits = static_cast<int>(rd.u8());
+        (void)rd.u8();
+        (void)rd.u8();
+        (void)rd.u8();
+        (void)rd.u8();
+        const auto n = static_cast<size_t>(rd.varint());
+        if (!rd.ok) return 0;
+        if (out_point_count) *out_point_count = n;
+        if (out_coord_bits) *out_coord_bits = qbits;
+        if (out_has_colors)
+            *out_has_colors = (flags & krisite::codec::pc_detail::kFlagColors) ? 1 : 0;
+        if (out_has_normals)
+            *out_has_normals = (flags & krisite::codec::pc_detail::kFlagNormals) ? 1 : 0;
+        if (out_has_intensities) {
+            *out_has_intensities = (flags & krisite::codec::pc_detail::kFlagIntensities) ? 1 : 0;
+        }
+        return 1;
+    } catch (...) {
+        set_error("krisite_point_cloud_decode_krpc_info: exception");
+        return 0;
+    }
+}
+
+KRISITE_C_API int krisite_point_cloud_decode_krpc(
+    const uint8_t* data, size_t size, double* out_points_xyz, uint8_t* out_colors_rgb_or_null,
+    double* out_normals_xyz_or_null, float* out_intensities_or_null, size_t max_points) {
+    clear_error();
+    try {
+        if (data == nullptr || size < 16 || out_points_xyz == nullptr) {
+            set_error("krisite_point_cloud_decode_krpc: invalid arguments");
+            return 0;
+        }
+        const auto dec = krisite::codec::decode_point_cloud(data, size);
+        if (!dec.ok || dec.cloud.points.size() > max_points) {
+            set_error("krisite_point_cloud_decode_krpc: decode failed or buffer too small");
+            return 0;
+        }
+        const size_t n = dec.cloud.points.size();
+        for (size_t i = 0; i < n; ++i) {
+            out_points_xyz[3 * i + 0] = dec.cloud.points[i].x;
+            out_points_xyz[3 * i + 1] = dec.cloud.points[i].y;
+            out_points_xyz[3 * i + 2] = dec.cloud.points[i].z;
+        }
+        if (out_colors_rgb_or_null != nullptr && dec.cloud.colors.size() == n) {
+            for (size_t i = 0; i < n; ++i) {
+                out_colors_rgb_or_null[3 * i + 0] = dec.cloud.colors[i][0];
+                out_colors_rgb_or_null[3 * i + 1] = dec.cloud.colors[i][1];
+                out_colors_rgb_or_null[3 * i + 2] = dec.cloud.colors[i][2];
+            }
+        }
+        if (out_normals_xyz_or_null != nullptr && dec.cloud.normals.size() == n) {
+            for (size_t i = 0; i < n; ++i) {
+                out_normals_xyz_or_null[3 * i + 0] = dec.cloud.normals[i].x;
+                out_normals_xyz_or_null[3 * i + 1] = dec.cloud.normals[i].y;
+                out_normals_xyz_or_null[3 * i + 2] = dec.cloud.normals[i].z;
+            }
+        }
+        if (out_intensities_or_null != nullptr && dec.cloud.intensities.size() == n) {
+            std::memcpy(out_intensities_or_null, dec.cloud.intensities.data(), n * sizeof(float));
+        }
+        return 1;
+    } catch (const std::exception& e) {
+        set_error(e.what());
+        return 0;
+    } catch (...) {
+        set_error("krisite_point_cloud_decode_krpc: unknown exception");
+        return 0;
+    }
 }
 
 }  // extern "C"

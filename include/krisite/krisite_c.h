@@ -1,4 +1,4 @@
-/* Krisite — C ABI (Phase 0-17 / v0.6.4)
+/* Krisite — C ABI (Phase 0-17 / v0.6.5)
  *
  * Pure C99/C11 interface for Python, Rust, C#, and CAD/DCC plugins.
  * Enable building the library with -DKRISITE_BUILD_C_API=ON.
@@ -210,6 +210,30 @@ KRISITE_C_API krisite_mesh_t* krisite_mesh_bevel_ex(const krisite_mesh_t* mesh, 
                                                     int segments, double sharp_angle_deg,
                                                     int round_corners, int bevel_convex,
                                                     int bevel_concave, int mode);
+
+/* Dedicated Point-Cloud Compression Codec (KRPC / .krpc, v0.6.5):
+ * Adaptive 3D Morton octree + MPEG G-PCC Planar Mode + 6-neighbor binary arithmetic coding +
+ * IDCM + optional RGB8 (YCoCg-R), octahedral normals & LiDAR scalar intensities.
+ * Caller owns *out_bytes and must release via krisite_free_bytes(). Returns 1 on success. */
+KRISITE_C_API int krisite_point_cloud_encode_krpc(const double* points_xyz, size_t point_count,
+                                                  const uint8_t* colors_rgb_or_null,
+                                                  const double* normals_xyz_or_null,
+                                                  const float* intensities_or_null, int coord_bits,
+                                                  int color_bits, int normal_bits,
+                                                  int intensity_bits, int preserve_order,
+                                                  uint8_t** out_bytes, size_t* out_size);
+
+/* Inspect header metadata of a .krpc buffer without full decoding. Returns 1 on success. */
+KRISITE_C_API int krisite_point_cloud_decode_krpc_info(const uint8_t* data, size_t size,
+                                                       size_t* out_point_count, int* out_coord_bits,
+                                                       int* out_has_colors, int* out_has_normals,
+                                                       int* out_has_intensities);
+
+/* Decode a .krpc buffer into caller-owned buffers (optional attribute outputs may be NULL).
+ * Returns 1 on success. */
+KRISITE_C_API int krisite_point_cloud_decode_krpc(
+    const uint8_t* data, size_t size, double* out_points_xyz, uint8_t* out_colors_rgb_or_null,
+    double* out_normals_xyz_or_null, float* out_intensities_or_null, size_t max_points);
 
 #ifdef __cplusplus
 }

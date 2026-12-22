@@ -14,7 +14,7 @@ import sys
 from pathlib import Path
 from typing import Iterable, List, Optional, Sequence, Tuple, Union
 
-__version__ = "0.6.4"
+__version__ = "0.6.5"
 
 OP_UNION = 0
 OP_INTERSECTION = 1
@@ -234,6 +234,44 @@ def _configure_signatures(lib: ctypes.CDLL) -> None:
         c_int,
     ]
     lib.krisite_mesh_bevel_ex.restype = c_void_p
+
+    # v0.6.5: Dedicated Point-Cloud Codec (KRPC / .krpc)
+    c_float_p = ctypes.POINTER(ctypes.c_float)
+    lib.krisite_point_cloud_encode_krpc.argtypes = [
+        c_double_p,
+        c_size_t,
+        c_uint8_p,
+        c_double_p,
+        c_float_p,
+        c_int,
+        c_int,
+        c_int,
+        c_int,
+        c_int,
+        ctypes.POINTER(c_uint8_p),
+        ctypes.POINTER(c_size_t),
+    ]
+    lib.krisite_point_cloud_encode_krpc.restype = c_int
+    lib.krisite_point_cloud_decode_krpc_info.argtypes = [
+        c_uint8_p,
+        c_size_t,
+        ctypes.POINTER(c_size_t),
+        ctypes.POINTER(c_int),
+        ctypes.POINTER(c_int),
+        ctypes.POINTER(c_int),
+        ctypes.POINTER(c_int),
+    ]
+    lib.krisite_point_cloud_decode_krpc_info.restype = c_int
+    lib.krisite_point_cloud_decode_krpc.argtypes = [
+        c_uint8_p,
+        c_size_t,
+        c_double_p,
+        c_uint8_p,
+        c_double_p,
+        c_float_p,
+        c_size_t,
+    ]
+    lib.krisite_point_cloud_decode_krpc.restype = c_int
 
 
 _LIB: Optional[ctypes.CDLL] = None
@@ -693,6 +731,183 @@ class Mesh:
         return Mesh(handle)
 
 
+
+
+def _as_c_double_xyz(seq: object) -> Tuple[ctypes.POINTER(ctypes.c_double), int, object]:
+    """Accept either a C-contiguous NumPy float64 (N, 3) array (zero-copy!) or a Python sequence."""
+    if hasattr(seq, "__array_interface__") and getattr(seq, "ndim", 0) == 2 and seq.shape[1] == 3:
+        arr = seq
+        if arr.dtype != "float64" or not arr.flags["C_CONTIGUOUS"]:
+            import numpy as np  # type: ignore[import-not-found]
+            arr = np.ascontiguousarray(arr, dtype=np.float64)
+        ptr = arr.ctypes.data_as(ctypes.POINTER(ctypes.c_double))
+        return ptr, int(arr.shape[0]), arr
+    pts = list(seq)  # type: ignore[arg-type]
+    n = len(pts)
+    flat = (ctypes.c_double * (3 * n))()
+    for i, (x, y, z) in enumerate(pts):
+        flat[3 * i] = float(x)
+        flat[3 * i + 1] = float(y)
+        flat[3 * i + 2] = float(z)
+    return ctypes.cast(flat, ctypes.POINTER(ctypes.c_double)), n, flat
+
+
+def _as_c_uint8_rgb(seq: object, expected_n: int) -> Tuple[ctypes.POINTER(ctypes.c_uint8), object]:
+    if hasattr(seq, "__array_interface__") and getattr(seq, "ndim", 0) == 2 and seq.shape[1] == 3:
+        arr = seq
+        if arr.dtype != "uint8" or not arr.flags["C_CONTIGUOUS"]:
+            import numpy as np  # type: ignore[import-not-found]
+            arr = np.ascontiguousarray(arr, dtype=np.uint8)
+        if int(arr.shape[0]) != expected_n:
+            raise ValueError("colors length must match points length")
+        return arr.ctypes.data_as(ctypes.POINTER(ctypes.c_uint8)), arr
+    cols = list(seq)  # type: ignore[arg-type]
+    if len(cols) != expected_n:
+        raise ValueError("colors length must match points length")
+    flat = (ctypes.c_uint8 * (3 * expected_n))()
+    for i, (r, g, b) in enumerate(cols):
+        flat[3 * i] = int(r)
+        flat[3 * i + 1] = int(g)
+        flat[3 * i + 2] = int(b)
+    return ctypes.cast(flat, ctypes.POINTER(ctypes.c_uint8)), flat
+
+
+def _as_c_float_1d(seq: object, expected_n: int) -> Tuple[ctypes.POINTER(ctypes.c_float), object]:
+    if hasattr(seq, "__array_interface__") and getattr(seq, "ndim", 0) == 1:
+        arr = seq
+        if arr.dtype != "float32" or not arr.flags["C_CONTIGUOUS"]:
+            import numpy as np  # type: ignore[import-not-found]
+            arr = np.ascontiguousarray(arr, dtype=np.float32)
+        if int(arr.shape[0]) != expected_n:
+            raise ValueError("intensities length must match points length")
+        return arr.ctypes.data_as(ctypes.POINTER(ctypes.c_float)), arr
+    vals = list(seq)  # type: ignore[arg-type]
+    if len(vals) != expected_n:
+        raise ValueError("intensities length must match points length")
+    flat = (ctypes.c_float * expected_n)(*(float(v) for v in vals))
+    return ctypes.cast(flat, ctypes.POINTER(ctypes.c_float)), flat
+
+
+def encode_point_cloud(
+    points: object,
+    *,
+    colors: Optional[object] = None,
+    normals: Optional[object] = None,
+    intensities: Optional[object] = None,
+    coord_bits: int = 14,
+    color_bits: int = 8,
+    normal_bits: int = 10,
+    intensity_bits: int = 8,
+    preserve_order: bool = False,
+) -> bytes:
+    """Encode a 3D point cloud (with optional RGB8 colors, normals, and intensities) to .krpc bytes."""
+    p_ptr, n, _keep_p = _as_c_double_xyz(points)
+    if n == 0:
+        raise ValueError("points must be non-empty")
+    c_ptr = ctypes.POINTER(ctypes.c_uint8)()
+    _keep_c = None
+    if colors is not None:
+        c_ptr, _keep_c = _as_c_uint8_rgb(colors, n)
+    n_ptr = ctypes.POINTER(ctypes.c_double)()
+    _keep_n = None
+    if normals is not None:
+        n_ptr, nn, _keep_n = _as_c_double_xyz(normals)
+        if nn != n:
+            raise ValueError("normals length must match points length")
+    i_ptr = ctypes.POINTER(ctypes.c_float)()
+    _keep_i = None
+    if intensities is not None:
+        i_ptr, _keep_i = _as_c_float_1d(intensities, n)
+
+    out_ptr = ctypes.POINTER(ctypes.c_uint8)()
+    out_sz = ctypes.c_size_t(0)
+    ok = _lib().krisite_point_cloud_encode_krpc(
+        p_ptr,
+        n,
+        c_ptr,
+        n_ptr,
+        i_ptr,
+        int(coord_bits),
+        int(color_bits),
+        int(normal_bits),
+        int(intensity_bits),
+        1 if preserve_order else 0,
+        ctypes.byref(out_ptr),
+        ctypes.byref(out_sz),
+    )
+    if not ok:
+        raise RuntimeError(f"krisite_point_cloud_encode_krpc failed: {_last_error()}")
+    try:
+        return ctypes.string_at(out_ptr, out_sz.value)
+    finally:
+        _lib().krisite_free_bytes(out_ptr)
+
+
+def decode_point_cloud(data: bytes, *, as_numpy: bool = False) -> dict:
+    """Decode a .krpc buffer into a dict with points and optional colors/normals/intensities."""
+    raw = bytes(data)
+    buf = (ctypes.c_uint8 * len(raw)).from_buffer_copy(raw)
+    n_out = ctypes.c_size_t(0)
+    qbits = ctypes.c_int(0)
+    has_c = ctypes.c_int(0)
+    has_n = ctypes.c_int(0)
+    has_i = ctypes.c_int(0)
+    if not _lib().krisite_point_cloud_decode_krpc_info(
+        buf, len(raw), ctypes.byref(n_out), ctypes.byref(qbits),
+        ctypes.byref(has_c), ctypes.byref(has_n), ctypes.byref(has_i)
+    ):
+        raise RuntimeError(f"Invalid KRPC buffer: {_last_error()}")
+
+    n = int(n_out.value)
+    if as_numpy:
+        import numpy as np  # type: ignore[import-not-found]
+        pts_arr = np.empty((n, 3), dtype=np.float64)
+        col_arr = np.empty((n, 3), dtype=np.uint8) if has_c.value else None
+        nrm_arr = np.empty((n, 3), dtype=np.float64) if has_n.value else None
+        int_arr = np.empty((n,), dtype=np.float32) if has_i.value else None
+        ok = _lib().krisite_point_cloud_decode_krpc(
+            buf,
+            len(raw),
+            pts_arr.ctypes.data_as(ctypes.POINTER(ctypes.c_double)),
+            col_arr.ctypes.data_as(ctypes.POINTER(ctypes.c_uint8)) if col_arr is not None else ctypes.POINTER(ctypes.c_uint8)(),
+            nrm_arr.ctypes.data_as(ctypes.POINTER(ctypes.c_double)) if nrm_arr is not None else ctypes.POINTER(ctypes.c_double)(),
+            int_arr.ctypes.data_as(ctypes.POINTER(ctypes.c_float)) if int_arr is not None else ctypes.POINTER(ctypes.c_float)(),
+            n,
+        )
+        if not ok:
+            raise RuntimeError(f"krisite_point_cloud_decode_krpc failed: {_last_error()}")
+        return {
+            "points": pts_arr,
+            "colors": col_arr,
+            "normals": nrm_arr,
+            "intensities": int_arr,
+            "coord_bits": int(qbits.value),
+        }
+
+    p_buf = (ctypes.c_double * (3 * n))()
+    c_buf = (ctypes.c_uint8 * (3 * n))() if has_c.value else None
+    n_buf = (ctypes.c_double * (3 * n))() if has_n.value else None
+    i_buf = (ctypes.c_float * n)() if has_i.value else None
+    ok = _lib().krisite_point_cloud_decode_krpc(
+        buf,
+        len(raw),
+        p_buf,
+        c_buf if c_buf is not None else ctypes.POINTER(ctypes.c_uint8)(),
+        n_buf if n_buf is not None else ctypes.POINTER(ctypes.c_double)(),
+        i_buf if i_buf is not None else ctypes.POINTER(ctypes.c_float)(),
+        n,
+    )
+    if not ok:
+        raise RuntimeError(f"krisite_point_cloud_decode_krpc failed: {_last_error()}")
+    return {
+        "points": [(p_buf[3 * i], p_buf[3 * i + 1], p_buf[3 * i + 2]) for i in range(n)],
+        "colors": [(c_buf[3 * i], c_buf[3 * i + 1], c_buf[3 * i + 2]) for i in range(n)] if c_buf is not None else None,
+        "normals": [(n_buf[3 * i], n_buf[3 * i + 1], n_buf[3 * i + 2]) for i in range(n)] if n_buf is not None else None,
+        "intensities": [float(i_buf[i]) for i in range(n)] if i_buf is not None else None,
+        "coord_bits": int(qbits.value),
+    }
+
+
 __all__ = [
     "__version__",
     "OP_UNION",
@@ -704,6 +919,8 @@ __all__ = [
     "gjk_epa",
     "minkowski_sum",
     "icp_rigid",
+    "encode_point_cloud",
+    "decode_point_cloud",
     "version",
     "coord_bits",
     "gpu_available",

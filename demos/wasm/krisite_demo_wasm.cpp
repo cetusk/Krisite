@@ -3153,6 +3153,108 @@ KRI_EXPORT void kri_demo_run_codec(int preset, int quant_bits, int view_mode) {
     g_buf.clear();
     const int qbits = std::clamp(quant_bits, 8, 26);
 
+    // Preset 5 (v0.6.5): Dedicated Point-Cloud Compression Codec (KRPC / .krpc)
+    if (preset == 5) {
+        const int pc_q = std::clamp(quant_bits, 8, 24);
+        codec::PointCloud pc;
+        const std::size_t N = 16384;
+        pc.points.reserve(N);
+        constexpr double kPiLocal = 3.14159265358979323846;
+        if (view_mode == 1) {
+            // 64x256 LiDAR Street Scan (ground + buildings + intensity)
+            pc.intensities.reserve(N);
+            const std::size_t rings = 64, azim = 256;
+            for (std::size_t r = 0; r < rings; ++r) {
+                const double elev =
+                    (-15.0 + 25.0 * static_cast<double>(r) / 63.0) * kPiLocal / 180.0;
+                for (std::size_t a = 0; a < azim; ++a) {
+                    const double th =
+                        2.0 * kPiLocal * static_cast<double>(a) / static_cast<double>(azim);
+                    double dist = 25.0;
+                    if (elev < -0.02) {
+                        dist = std::min(35.0, 1.7 / std::sin(-elev));
+                    } else {
+                        const double dx =
+                            std::abs(std::cos(th)) > 1e-4 ? (12.0 / std::abs(std::cos(th))) : 35.0;
+                        const double dy =
+                            std::abs(std::sin(th)) > 1e-4 ? (16.0 / std::abs(std::sin(th))) : 35.0;
+                        dist = std::min({35.0, dx, dy});
+                    }
+                    // Scale down to studio [-1.2, 1.2] viewport
+                    const double sc = 0.055;
+                    pc.points.push_back({dist * std::cos(elev) * std::cos(th) * sc,
+                                         dist * std::sin(elev) * sc,
+                                         dist * std::cos(elev) * std::sin(th) * sc});
+                    pc.intensities.push_back(
+                        static_cast<float>(0.2 + 0.6 * std::exp(-dist / 25.0)));
+                }
+            }
+        } else {
+            // Organic Sculpted Torus 16,384 pts (XYZ + lossless RGB8 + normals)
+            pc.colors.reserve(N);
+            pc.normals.reserve(N);
+            const std::size_t nu = 128, nv = 128;
+            for (std::size_t i = 0; i < nu; ++i) {
+                const double u = 2.0 * kPiLocal * static_cast<double>(i) / static_cast<double>(nu);
+                for (std::size_t j = 0; j < nv; ++j) {
+                    const double v =
+                        2.0 * kPiLocal * static_cast<double>(j) / static_cast<double>(nv);
+                    const double R = 0.92 + 0.11 * std::sin(3.0 * u) * std::cos(2.0 * v);
+                    const double r = 0.34 + 0.05 * std::cos(4.0 * u + v);
+                    pc.points.push_back({(R + r * std::cos(v)) * std::cos(u), r * std::sin(v),
+                                         (R + r * std::cos(v)) * std::sin(u)});
+                    pc.normals.push_back(
+                        {std::cos(v) * std::cos(u), std::sin(v), std::cos(v) * std::sin(u)});
+                    pc.colors.push_back(
+                        {static_cast<std::uint8_t>(127.5 + 110.0 * std::cos(u)),
+                         static_cast<std::uint8_t>(127.5 + 110.0 * std::sin(v)),
+                         static_cast<std::uint8_t>(127.5 + 110.0 * std::sin(u + v))});
+                }
+            }
+        }
+
+        codec::PointCloudEncodeOptions popt;
+        popt.coord_bits = pc_q;
+        popt.color_bits = 8;
+        popt.normal_bits = 10;
+        popt.intensity_bits = 8;
+        const auto t_e0 = Clock::now();
+        const auto enc = codec::encode_point_cloud(pc, popt);
+        const double enc_ms =
+            std::chrono::duration<double, std::milli>(Clock::now() - t_e0).count();
+        const auto t_d0 = Clock::now();
+        const auto dec = codec::decode_point_cloud(enc.bytes);
+        const double dec_ms =
+            std::chrono::duration<double, std::milli>(Clock::now() - t_d0).count();
+
+        const auto& pts = dec.ok ? dec.cloud.points : pc.points;
+        g_buf.points.reserve(pts.size() * 3);
+        for (const auto& p : pts) {
+            g_buf.points.push_back(static_cast<float>(p.x));
+            g_buf.points.push_back(static_cast<float>(p.y));
+            g_buf.points.push_back(static_cast<float>(p.z));
+        }
+        const std::size_t raw_xyz = pts.size() * 12u;
+        const std::size_t raw_ply = pts.size() * (view_mode == 1 ? 16u : 27u);
+        const double ratio_ply = (enc.bytes.size() > 0) ? static_cast<double>(raw_ply) /
+                                                              static_cast<double>(enc.bytes.size())
+                                                        : 0.0;
+        char jb[1024];
+        std::snprintf(jb, sizeof(jb),
+                      "{\"mode\":\"codec\",\"is_point_cloud\":1,\"preset\":5,\"quant_bits\":%d,"
+                      "\"view_mode\":%d,\"encode_ms\":%.2f,\"decode_ms\":%.2f,\"compute_ms\":%.2f,"
+                      "\"points\":%zu,\"krpc_bytes\":%zu,\"geom_bytes\":%zu,\"color_bytes\":%zu,"
+                      "\"normal_bytes\":%zu,\"intensity_bytes\":%zu,\"bpp_geom\":%.2f,"
+                      "\"bpp_total\":%.2f,\"raw_xyz_bytes\":%zu,\"raw_ply_bytes\":%zu,"
+                      "\"ratio_ply\":%.1f}",
+                      pc_q, view_mode, enc_ms, dec_ms, enc_ms + dec_ms, pts.size(),
+                      enc.bytes.size(), enc.geom_bytes, enc.color_bytes, enc.normal_bytes,
+                      enc.intensity_bytes, enc.bpp_geom, enc.bpp_total, raw_xyz, raw_ply,
+                      ratio_ply);
+        g_buf.stats_json = jb;
+        return;
+    }
+
     if (preset == 4 && studio::g_codec_custom.empty()) {
         preset = 0;
     }
